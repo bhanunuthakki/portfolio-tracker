@@ -148,3 +148,73 @@ def test_daily_refresh_reports_partial_benchmark_endpoint_coverage(
     assert "benchmarks: PARTIAL" in output
     assert "7 rows upserted" in output
     assert "1 endpoint mark(s) unavailable" in output
+
+
+def test_benchmark_refresh_end_date_steps_back_before_us_market_close() -> None:
+    from datetime import UTC, datetime
+
+    # EST Tuesday 05:00 PT = 08:00 ET (13:00 UTC): session not closed -> Monday
+    pre_close = datetime(2026, 12, 1, 13, 0, tzinfo=UTC)
+    assert daily_refresh._benchmark_refresh_end_date(pre_close) == date(2026, 11, 30)  # pyright: ignore[reportPrivateUsage]
+
+    # Exact 16:30 EST boundary (21:30 UTC): session settled -> Tuesday
+    exact_close = datetime(2026, 12, 1, 21, 30, tzinfo=UTC)
+    assert daily_refresh._benchmark_refresh_end_date(exact_close) == date(2026, 12, 1)  # pyright: ignore[reportPrivateUsage]
+
+    # EDT summer Tuesday 16:00 EDT (20:00 UTC) vs 16:30 EDT (20:30 UTC)
+    assert daily_refresh._benchmark_refresh_end_date(
+        datetime(2026, 7, 7, 20, 0, tzinfo=UTC)
+    ) == date(2026, 7, 6)  # pyright: ignore[reportPrivateUsage]
+    assert daily_refresh._benchmark_refresh_end_date(
+        datetime(2026, 7, 7, 20, 30, tzinfo=UTC)
+    ) == date(2026, 7, 7)  # pyright: ignore[reportPrivateUsage]
+
+    # Sunday 22:00 PT = Monday 01:00 ET (06:00 UTC): steps back to Sunday
+    sunday_night_pt = datetime(2026, 12, 7, 6, 0, tzinfo=UTC)
+    assert daily_refresh._benchmark_refresh_end_date(sunday_night_pt) == date(2026, 12, 6)  # pyright: ignore[reportPrivateUsage]
+
+    # Naive datetime is treated as UTC
+    assert daily_refresh._benchmark_refresh_end_date(datetime(2026, 12, 1, 13, 0)) == date(  # pyright: ignore[reportPrivateUsage]
+        2026, 11, 30
+    )
+
+    # Saturday 08:00 ET (13:00 UTC): weekend -> Saturday (resolved to Friday by source date)
+    weekend = datetime(2026, 12, 5, 13, 0, tzinfo=UTC)
+    assert daily_refresh._benchmark_refresh_end_date(weekend) == date(2026, 12, 5)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_benchmarks_run_with_coverage_flushes_new_rows_before_assessing(
+    monkeypatch,
+) -> None:
+    from decimal import Decimal
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from portfolio_tracker.models import Base, Benchmark
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(benchmarks, "SessionLocal", session_factory)
+
+    target = date(2026, 12, 1)
+
+    def fake_fetch(session, symbol: str, _start: date, _end: date) -> int:
+        if symbol in {"SPY", "QQQ"}:
+            session.add(
+                Benchmark(
+                    symbol=symbol,
+                    date=target,
+                    close=Decimal("100"),
+                    total_return_close=Decimal("100"),
+                )
+            )
+            return 1
+        return 0
+
+    monkeypatch.setattr(benchmarks, "_fetch_symbol", fake_fetch)
+    result = benchmarks.run_with_coverage(target, target)
+    assert result.rows_written == 2
+    assert result.status == "complete"
+    assert result.endpoint_coverage.is_complete

@@ -26,7 +26,8 @@ Schedule daily (Windows, see `scripts/run_daily_refresh.bat`):
 from __future__ import annotations
 
 import traceback
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 
@@ -40,6 +41,27 @@ from portfolio_tracker.jobs import (
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderTransactionConflictError,
 )
+
+_US_MARKET_CLOSE_SETTLE_ET = time(16, 30)
+
+
+def _benchmark_refresh_end_date(now_utc: datetime | None = None) -> date:
+    """Latest calendar date whose US market close can already exist.
+
+    Scheduled morning refreshes run before the US equity session closes, so
+    requesting today's close on a weekday always reports a spurious partial gap.
+    """
+    current_utc = datetime.now(UTC) if now_utc is None else now_utc
+    if current_utc.tzinfo is None:
+        current_utc = current_utc.replace(tzinfo=UTC)
+    try:
+        eastern_tz = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        eastern_tz = timezone(timedelta(hours=-5))
+    eastern = current_utc.astimezone(eastern_tz)
+    if eastern.weekday() < 5 and eastern.timetz().replace(tzinfo=None) < _US_MARKET_CLOSE_SETTLE_ET:
+        return eastern.date() - timedelta(days=1)
+    return eastern.date()
 
 
 def run() -> int:
@@ -159,7 +181,8 @@ def run() -> int:
         # A 30-day rolling pull keeps current revisions fresh. When a policy
         # revision is still required, run_with_coverage automatically expands
         # the one-time fetch/validation to the canonical two-year return horizon.
-        result = benchmarks.run_with_coverage(today - _td(days=30), today)
+        bench_end = _benchmark_refresh_end_date()
+        result = benchmarks.run_with_coverage(bench_end - _td(days=30), bench_end)
         if result.status == "partial":
             print(
                 "[daily_refresh]   benchmarks: PARTIAL "

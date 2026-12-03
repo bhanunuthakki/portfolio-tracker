@@ -577,7 +577,15 @@ def _provenance_state(
         elif decision.confidence == "provisional":
             code = "provenance_current_decision_provisional"
         if code == "provenance_current_decision_unresolved":
-            resolution = resolve_by_rule(session, event, attestation, decision, accounts)
+            resolution = resolve_by_rule(
+                session,
+                event,
+                attestation,
+                decision,
+                accounts,
+                window_start=start_date,
+                window_end=end_date,
+            )
             if resolution is not None:
                 # The record stays on the ordinary transaction path; the
                 # ledger verifies below that it is treated as the rule says.
@@ -745,6 +753,11 @@ def build_external_flow_ledger(
     seen_managed_targets: set[str] = set()
     provenance_classifications: dict[str, str] = {}
 
+    rsu_delivery_ids = frozenset(
+        resolution.record_transaction_id
+        for resolution in rule_resolutions
+        if resolution.rule == "rsu_net_share_delivery"
+    )
     superseded = superseded_share_transfer_ids([row[0] for row in rows])
     for transaction, account, item, security in rows:
         transaction_id = transaction.plaid_investment_transaction_id
@@ -884,7 +897,7 @@ def build_external_flow_ledger(
             continue
         subtype = (transaction.subtype or "").lower().strip()
         override = overrides.get(transaction_id)
-        if _is_share_transfer_candidate(transaction):
+        if _is_share_transfer_candidate(transaction) or transaction_id in rsu_delivery_ids:
             component_decision = classify_transaction_cashflow(
                 transaction.type,
                 transaction.subtype,
@@ -981,7 +994,7 @@ def build_external_flow_ledger(
         )
 
     synthesized, synthesized_issues = _synthesized_share_transfer_entries(
-        session, transfer_components, end_date
+        session, transfer_components, end_date, rsu_delivery_ids=rsu_delivery_ids
     )
     entries.extend(synthesized)
     issues.extend(synthesized_issues)
@@ -1023,7 +1036,10 @@ def _rule_resolution_mismatches(
         else:
             consistent = (
                 len(touching) == 1
-                and touching[0].transaction_id == record
+                and (
+                    touching[0].transaction_id == record
+                    or record in touching[0].component_transaction_ids
+                )
                 and touching[0].classification == resolution.classification
             )
         if not consistent:
@@ -1061,11 +1077,16 @@ def effective_transaction_classifications(
         account_ids=account_ids,
     )
     canonical = dict(ledger.provenance_transaction_classifications)
+    for resolution in ledger.rule_resolutions:
+        canonical.setdefault(resolution.record_transaction_id, resolution.classification)
+    managed_ids = ledger.provenance_target_ids | frozenset(
+        resolution.record_transaction_id for resolution in ledger.rule_resolutions
+    )
     overrides = load_transaction_overrides(session)
     return {
         transaction.plaid_investment_transaction_id: (
             canonical.get(transaction.plaid_investment_transaction_id)
-            if transaction.plaid_investment_transaction_id in ledger.provenance_target_ids
+            if transaction.plaid_investment_transaction_id in managed_ids
             else effective_classification(
                 transaction.type,
                 transaction.subtype,
@@ -1082,6 +1103,8 @@ def _synthesized_share_transfer_entries(
     session: Session,
     components: list[_ShareTransferComponent],
     end_date: date,
+    *,
+    rsu_delivery_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[ExternalFlowEntry], list[ExternalFlowIssue]]:
     grouped: dict[tuple[date, str], list[_ShareTransferComponent]] = defaultdict(list)
     for component in components:
@@ -1189,6 +1212,9 @@ def _synthesized_share_transfer_entries(
         providers = sorted({component.provider for component in group})
         ticker = next((component.ticker for component in group if component.ticker), None)
         grouped_security_ids = tuple(sorted({component.security_id for component in group}))
+        pure_rsu = bool(transaction_ids) and all(
+            tx_id in rsu_delivery_ids for tx_id in transaction_ids
+        )
         out.append(
             ExternalFlowEntry(
                 flow_id=f"share-transfer:{flow_date.isoformat()}:{security_key}",
@@ -1200,16 +1226,28 @@ def _synthesized_share_transfer_entries(
                 classification_source=(
                     "override" if owner_override_applied else "derived_share_transfer_net"
                 ),
-                classification_rule="share_transfer.net_quantity_valued_at_available_price",
+                classification_rule=(
+                    "rsu.net_share_delivery_valued_at_available_price"
+                    if pure_rsu and signed_amount > 0
+                    else "share_transfer.net_quantity_valued_at_available_price"
+                ),
                 currency="USD",
                 component_transaction_ids=transaction_ids,
                 account_ids=account_ids,
                 security_id=valuation_security_id,
                 security_ids=grouped_security_ids,
                 ticker=ticker,
-                name=f"Unmatched share transfer{f' ({ticker})' if ticker else ''}",
+                name=(
+                    f"RSU net share delivery{f' ({ticker})' if ticker else ''}"
+                    if pure_rsu and signed_amount > 0
+                    else f"Unmatched share transfer{f' ({ticker})' if ticker else ''}"
+                ),
                 type="derived",
-                subtype="unmatched_share_transfer",
+                subtype=(
+                    "rsu_net_share_delivery"
+                    if pure_rsu and signed_amount > 0
+                    else "unmatched_share_transfer"
+                ),
                 valuation_price=valuation_price,
                 valuation_price_date=valuation_date,
                 valuation_price_source=valuation_source,

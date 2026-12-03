@@ -13,6 +13,14 @@ module resolves exactly those patterns, and nothing else:
 * ``paired_in_kind_transfer``: an in-kind share transfer whose equal and
   opposite ACATS leg is recorded in another account of the same return
   universe moved shares inside the portfolio, so it is internal.
+* ``rsu_vest_lapse``: a zero-dollar ``lapse`` row in an owner-ruled zero-value
+  flow-through vesting account (e.g., Schwab Equity Awards) records gross RSU
+  vesting before tax withholding and share delivery, so it contributes no
+  external cash flow itself.
+* ``rsu_net_share_delivery``: a zero-dollar positive-quantity ``other`` share
+  delivery corroborated by an equal-or-larger ``lapse`` of the same security
+  in a sibling owner-ruled vesting account at the same institution within seven
+  days is a net RSU compensation inflow valued at the delivery-date close.
 
 A rule never overrides an owner or statement decision, never invents an
 amount, and requires the provider record to resolve to exactly one stored
@@ -33,22 +41,32 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
+    Account,
     CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
     CashFlowSourceEvent,
     InvestmentTransaction,
 )
+from portfolio_tracker.services.owner_rulings import zero_value_account_ids
 
-RuleCode = Literal["contribution_inflow", "zero_economics", "paired_in_kind_transfer"]
+RuleCode = Literal[
+    "contribution_inflow",
+    "zero_economics",
+    "paired_in_kind_transfer",
+    "rsu_vest_lapse",
+    "rsu_net_share_delivery",
+]
 RuleClassification = Literal["external_in", "internal"]
 
 _CONTRIBUTION_ASSUMPTIONS = frozenset({"provider_transfer_classification_unresolved"})
+_ACTIVITY_TYPE_ASSUMPTIONS = frozenset({"provider_activity_type_unresolved"})
 _IN_KIND_ASSUMPTIONS = frozenset(
     {"provider_in_kind_requires_reconciliation", "provider_external_cash_amount_zero"}
 )
 _ACATS_IN = "external_asset_transfer_in"
 _ACATS_OUT = "external_asset_transfer_out"
 _PAIR_WINDOW = timedelta(days=5)
+_RSU_VEST_WINDOW = timedelta(days=7)
 _QUANTITY_TOLERANCE = Decimal("0.000001")
 
 
@@ -98,12 +116,98 @@ def _has_opposite_leg(
     )
 
 
+def _is_rsu_lapse_tx(transaction: InvestmentTransaction) -> bool:
+    return (transaction.type or "").strip().lower() == "lapse" or (
+        transaction.subtype or ""
+    ).strip().lower() == "lapse"
+
+
+def _has_sibling_rsu_lapse(
+    session: Session,
+    transaction: InvestmentTransaction,
+    universe: frozenset[int],
+    *,
+    ruling_start: date,
+    ruling_end: date,
+) -> bool:
+    if transaction.security_id is None:
+        return False
+    quantity = Decimal(transaction.quantity or 0)
+    if quantity <= 0:
+        return False
+    account = session.get(Account, transaction.account_id)
+    if account is None:
+        return False
+    window_start = transaction.date - _RSU_VEST_WINDOW
+    check_start = min(ruling_start, window_start)
+    check_end = max(ruling_end, transaction.date)
+    ruled_zero = zero_value_account_ids(session, check_start, check_end)
+    if transaction.account_id in ruled_zero:
+        return False
+    sibling_vest_accounts = session.scalars(
+        select(Account.account_id)
+        .where(Account.item_id == account.item_id)
+        .where(Account.account_id != transaction.account_id)
+        .where(Account.account_id.in_(universe & ruled_zero))
+    ).all()
+    if not sibling_vest_accounts:
+        return False
+    lapses = [
+        row
+        for row in session.scalars(
+            select(InvestmentTransaction)
+            .where(InvestmentTransaction.account_id.in_(sibling_vest_accounts))
+            .where(InvestmentTransaction.security_id == transaction.security_id)
+            .where(InvestmentTransaction.date >= window_start)
+            .where(InvestmentTransaction.date <= transaction.date)
+        ).all()
+        if _is_rsu_lapse_tx(row)
+    ]
+    if not lapses:
+        return False
+    total_lapsed = sum((abs(Decimal(row.quantity or 0)) for row in lapses), Decimal(0))
+    # Cap cumulative deliveries across the overlapping vest window so one lapse
+    # cannot corroborate multiple deliveries whose combined shares exceed it.
+    earliest_lapse = min(row.date for row in lapses)
+    latest_lapse = max(row.date for row in lapses)
+    recipient_accounts = session.scalars(
+        select(Account.account_id)
+        .where(Account.item_id == account.item_id)
+        .where(Account.account_id.in_(universe - ruled_zero))
+    ).all()
+    deliveries = session.scalars(
+        select(InvestmentTransaction)
+        .where(InvestmentTransaction.account_id.in_(recipient_accounts))
+        .where(InvestmentTransaction.security_id == transaction.security_id)
+        .where(InvestmentTransaction.date >= earliest_lapse)
+        .where(InvestmentTransaction.date <= latest_lapse + _RSU_VEST_WINDOW)
+    ).all()
+    total_delivered = sum(
+        (
+            Decimal(row.quantity or 0)
+            for row in deliveries
+            if (row.type or "").strip().lower() == "other"
+            and (row.subtype or "").strip().lower() == "other"
+            and Decimal(row.amount or 0) == 0
+            and Decimal(row.quantity or 0) > 0
+        ),
+        Decimal(0),
+    )
+    return (
+        total_lapsed + _QUANTITY_TOLERANCE >= quantity
+        and total_lapsed + _QUANTITY_TOLERANCE >= total_delivered
+    )
+
+
 def resolve(
     session: Session,
     event: CashFlowSourceEvent,
     attestation: CashFlowSourceAttestation,
     decision: CashFlowReconciliationDecision,
     universe: frozenset[int],
+    *,
+    window_start: date | None = None,
+    window_end: date | None = None,
 ) -> RuleResolution | None:
     """Return the deterministic resolution for one current unresolved decision."""
     if decision.resolution_kind != "unresolved" or decision.decision_authority != "provider":
@@ -116,6 +220,11 @@ def resolve(
     amount = Decimal(transaction.amount or 0)
     quantity = Decimal(transaction.quantity or 0)
     source_amount = Decimal(event.source_amount)
+    resolved_date = (
+        event.activity_date or event.process_date or event.settlement_date or transaction.date
+    )
+    ruling_start = resolved_date if window_start is None else min(window_start, resolved_date)
+    ruling_end = resolved_date if window_end is None else max(window_end, resolved_date)
 
     def found(rule: RuleCode, classification: RuleClassification) -> RuleResolution:
         return RuleResolution(
@@ -123,12 +232,7 @@ def resolve(
             rule=rule,
             classification=classification,
             record_transaction_id=transaction.plaid_investment_transaction_id,
-            event_date=(
-                event.activity_date
-                or event.process_date
-                or event.settlement_date
-                or transaction.date
-            ),
+            event_date=resolved_date,
         )
 
     if amount == 0 and quantity == 0 and source_amount == 0:
@@ -147,6 +251,29 @@ def resolve(
         and _has_opposite_leg(session, transaction, universe)
     ):
         return found("paired_in_kind_transfer", "internal")
+    if (
+        decision.assumption_code in _ACTIVITY_TYPE_ASSUMPTIONS
+        and amount == 0
+        and source_amount == 0
+        and quantity > 0
+        and transaction.security_id is not None
+    ):
+        if _is_rsu_lapse_tx(transaction) and transaction.account_id in zero_value_account_ids(
+            session, ruling_start, ruling_end
+        ):
+            return found("rsu_vest_lapse", "internal")
+        if (
+            (transaction.type or "").strip().lower() == "other"
+            and (transaction.subtype or "").strip().lower() == "other"
+            and _has_sibling_rsu_lapse(
+                session,
+                transaction,
+                universe,
+                ruling_start=ruling_start,
+                ruling_end=ruling_end,
+            )
+        ):
+            return found("rsu_net_share_delivery", "external_in")
     return None
 
 

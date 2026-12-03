@@ -613,7 +613,15 @@ def assess_cashflow_source_coverage(
         if row.superseded_at is None and row.superseded_by_attestation_id is None
         for event_id, event in event_map_by_attestation[row.attestation_id].items()
         if len(current_decisions.get(event_id, ())) == 1
-        and resolve_by_rule(session, event, row, current_decisions[event_id][0], account_ids)
+        and resolve_by_rule(
+            session,
+            event,
+            row,
+            current_decisions[event_id][0],
+            account_ids,
+            window_start=start_date,
+            window_end=end_date,
+        )
         is not None
     )
     evidence: list[SourceAttestationEvidence] = []
