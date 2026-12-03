@@ -266,6 +266,7 @@ def run_with_coverage(start_date: date, end_date: date) -> BenchmarkRefreshResul
         fetch_start_date = benchmark_source_date(coverage_start_date)
         for symbol in symbols:
             rows_written += _fetch_symbol(session, symbol, fetch_start_date, end_date)
+        session.flush()
         endpoint_coverage = assess_endpoint_coverage(
             session,
             start_date,

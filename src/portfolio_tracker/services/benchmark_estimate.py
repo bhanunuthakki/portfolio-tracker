@@ -275,9 +275,10 @@ def _compare_window(
     earliest_observed: date | None,
 ) -> LookbackComparison:
     end = end_point[0].as_of
+    target_start = end - timedelta(days=lookback_days)
     opening_points = _boundary(
-        points, end - timedelta(days=lookback_days), holding_accounts, _BASIS_PREFERENCE
-    )
+        points, target_start, holding_accounts, _OBSERVED_BASES
+    ) or _boundary(points, target_start, holding_accounts, ("legacy_cached_model",))
     empty = LookbackComparison(
         lookback_days=lookback_days,
         tier="unavailable",

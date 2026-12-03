@@ -80,7 +80,10 @@ from portfolio_tracker.services.cashflow_source_coverage import (
     source_coverage_out,
 )
 from portfolio_tracker.services.option_contracts import occ_has_adjusted_root, option_from_occ
-from portfolio_tracker.services.owner_rulings import zero_value_account_ids
+from portfolio_tracker.services.owner_rulings import (
+    build_zero_value_date_rules,
+    zero_value_account_ids,
+)
 from portfolio_tracker.services.policy import load_policy_weights
 from portfolio_tracker.services.splits import load_split_factors
 
@@ -163,15 +166,13 @@ def _complete_portfolio_observation_dates(session: Session) -> set[date]:
     the provider omitted an effective timestamp. Downstream certification
     retains that temporal limitation separately.
     """
-    valuation_universe = performance_account_ids(session, date.min, date.max)
+    all_accounts = performance_account_ids(session, date.min, date.max)
     account_valuations = _complete_account_valuations_by_date(
-        session, date.min, date.max, account_ids=valuation_universe
+        session, date.min, date.max, account_ids=all_accounts
     )
-    snapshot_candidates = _snapshot_dates(
-        session, date.min, date.max, account_ids=valuation_universe
-    )
+    snapshot_candidates = _snapshot_dates(session, date.min, date.max, account_ids=all_accounts)
     snapshot_dates = _complete_snapshot_dates(
-        session, snapshot_candidates, account_ids=valuation_universe
+        session, snapshot_candidates, account_ids=all_accounts
     )
     return set(snapshot_dates) | set(account_valuations)
 
@@ -2049,10 +2050,16 @@ def _complete_account_valuations_by_date(
         if observation.account_id in invalid_by_date[observation.as_of_date]:
             continue
         selected_by_date[observation.as_of_date].setdefault(observation.account_id, observation)
+    date_rules = build_zero_value_date_rules(session, end_date)
     complete: dict[date, tuple[AccountValuationObservation, ...]] = {}
     for candidate, selected in selected_by_date.items():
-        if set(selected) == set(account_ids) and all(row.is_complete for row in selected.values()):
-            complete[candidate] = tuple(selected[account_id] for account_id in sorted(account_ids))
+        if invalid_by_date[candidate] & account_ids:
+            continue
+        required = date_rules.required_on(account_ids, candidate)
+        if not required:
+            continue
+        if required <= set(selected) and all(selected[aid].is_complete for aid in required):
+            complete[candidate] = tuple(selected[account_id] for account_id in sorted(required))
     return complete
 
 
@@ -2073,13 +2080,17 @@ def _provider_valuation_uses_capture_date(
 def _has_account_valuation_on_date(
     session: Session, boundary_date: date, account_ids: frozenset[int] | None = None
 ) -> bool:
-    account_ids = account_ids or performance_account_ids(session, boundary_date, boundary_date)
-    if not account_ids:
+    resolved_accounts = (
+        performance_account_ids(session, boundary_date, boundary_date)
+        if account_ids is None
+        else account_ids
+    )
+    if not resolved_accounts:
         return False
     return (
         session.scalar(
             select(AccountValuationObservation.valuation_observation_id)
-            .where(AccountValuationObservation.account_id.in_(account_ids))
+            .where(AccountValuationObservation.account_id.in_(resolved_accounts))
             .where(AccountValuationObservation.as_of_date == boundary_date)
             .limit(1)
         )
@@ -2168,14 +2179,16 @@ def _daily_portfolio_value_assessment(
     flow_accounts = performance_account_ids(session, start_date, end_date)
     # An owner-ruled zero-value flow-through account keeps its flows in the
     # ledger (``valuation_account_ids`` below) but contributes no value of its
-    # own, so it cannot make every date look like missing holdings.
+    # own on dates covered by its ruling. Per-date valuation completeness is
+    # evaluated inside `_complete_account_valuations_by_date` and
+    # `partial_snapshot_dates` using `build_zero_value_date_rules`.
     value_accounts = flow_accounts - zero_value_account_ids(session, start_date, end_date)
     complete_account_valuations = _complete_account_valuations_by_date(
-        session, start_date, end_date, account_ids=value_accounts
+        session, start_date, end_date, account_ids=flow_accounts
     )
     account_ids = tuple(sorted(flow_accounts))
     forward = _forward_values_from_snapshots(
-        session, start_date, end_date, account_ids=value_accounts
+        session, start_date, end_date, account_ids=flow_accounts
     )
     has_total_start = start_date in complete_account_valuations
     has_total_end = end_date in complete_account_valuations
@@ -2214,12 +2227,12 @@ def _daily_portfolio_value_assessment(
         ):
             certification_reasons.add(_PROVIDER_VALUATION_AS_OF_UNASSERTED)
 
-    snapshot_candidates = _snapshot_dates(session, start_date, end_date, account_ids=value_accounts)
+    snapshot_candidates = _snapshot_dates(session, start_date, end_date, account_ids=flow_accounts)
     partial: dict[date, frozenset[int]] = partial_snapshot_dates(
-        session, snapshot_candidates, account_ids=value_accounts
+        session, snapshot_candidates, account_ids=flow_accounts, rulings_end_date=end_date
     )
     unpriceable: set[date] = unpriceable_snapshot_dates(
-        session, snapshot_candidates, account_ids=value_accounts
+        session, snapshot_candidates, account_ids=flow_accounts
     )
     if use_account_total_basis:
         partial = {}
@@ -2238,7 +2251,7 @@ def _daily_portfolio_value_assessment(
         snapshot_candidates
         and start_date < min(snapshot_candidates)
         and start_date not in complete_account_valuations
-        and _reconstruction_anchor_date(session, account_ids=value_accounts) is None
+        and _reconstruction_anchor_date(session, account_ids=flow_accounts) is None
     ):
         reasons.add(_MODELED_OPENING_ACCOUNT_COVERAGE_INCOMPLETE)
 
@@ -2249,7 +2262,7 @@ def _daily_portfolio_value_assessment(
         backfill_end = (
             earliest_known - timedelta(days=1) if earliest_known is not None else end_date
         )
-        anchor_date = _reconstruction_anchor_date(session, account_ids=value_accounts)
+        anchor_date = _reconstruction_anchor_date(session, account_ids=flow_accounts)
         if _has_option_reconstruction_evidence(
             session, start_date, anchor_date or end_date, value_accounts
         ):
@@ -2261,7 +2274,7 @@ def _daily_portfolio_value_assessment(
             )
         if (
             start_date
-            < (_reconstruction_anchor_date(session, account_ids=value_accounts) or start_date)
+            < (_reconstruction_anchor_date(session, account_ids=flow_accounts) or start_date)
             and start_date not in backfill
         ):
             reasons.add(_MODELED_OPENING_VALUATION_COVERAGE_INCOMPLETE)
@@ -2279,7 +2292,7 @@ def _daily_portfolio_value_assessment(
 
     if (
         provenance.get(start_date) == _MODELED_VALUE
-        and _reconstruction_anchor_date(session, account_ids=value_accounts) is None
+        and _reconstruction_anchor_date(session, account_ids=flow_accounts) is None
     ):
         reasons.add(_MODELED_OPENING_ACCOUNT_COVERAGE_INCOMPLETE)
         merged.pop(start_date, None)
@@ -2288,35 +2301,37 @@ def _daily_portfolio_value_assessment(
     # Incomplete or integrity-invalid account totals matter only when no
     # complete holdings/reconstruction boundary survived. A rejected optional
     # total must not poison an independently complete matched basis.
+    date_rules = build_zero_value_date_rules(session, end_date)
+    start_required = date_rules.required_on(flow_accounts, start_date)
+    end_required = date_rules.required_on(flow_accounts, end_date)
     if start_date not in merged and _has_account_valuation_on_date(
-        session, start_date, value_accounts
+        session, start_date, start_required
     ):
         reasons.add(_PARTIAL_ACCOUNT_VALUATION_START_DATE)
-    if end_date not in merged and _has_account_valuation_on_date(session, end_date, value_accounts):
+    if end_date not in merged and _has_account_valuation_on_date(session, end_date, end_required):
         reasons.add(_PARTIAL_ACCOUNT_VALUATION_END_DATE)
     if (
         start_date not in merged
-        and _has_invalid_account_valuation_on_date(session, start_date, value_accounts)
+        and _has_invalid_account_valuation_on_date(session, start_date, flow_accounts)
     ) or (
         end_date not in merged
         and end_date != start_date
-        and _has_invalid_account_valuation_on_date(session, end_date, value_accounts)
+        and _has_invalid_account_valuation_on_date(session, end_date, flow_accounts)
     ):
         reasons.add(_ACCOUNT_VALUATION_INTEGRITY_INVALID)
-    if value_accounts and (
-        (
-            start_date not in merged
-            and (
-                start_date in snapshot_candidates
-                or _has_account_valuation_on_date(session, start_date, value_accounts)
-            )
+    if (
+        start_required
+        and start_date not in merged
+        and (
+            start_date in snapshot_candidates
+            or _has_account_valuation_on_date(session, start_date, start_required)
         )
-        or (
-            end_date not in merged
-            and (
-                end_date in snapshot_candidates
-                or _has_account_valuation_on_date(session, end_date, value_accounts)
-            )
+    ) or (
+        end_required
+        and end_date not in merged
+        and (
+            end_date in snapshot_candidates
+            or _has_account_valuation_on_date(session, end_date, end_required)
         )
     ):
         reasons.add(_ACCOUNT_UNIVERSE_COVERAGE_INCOMPLETE)
@@ -2359,6 +2374,7 @@ def partial_snapshot_dates(
     candidates: set[date],
     *,
     account_ids: frozenset[int] | None = None,
+    rulings_end_date: date | None = None,
 ) -> dict[date, frozenset[int]]:
     """Return snapshot dates missing one or more valued accounts."""
     if not candidates:
@@ -2372,10 +2388,14 @@ def partial_snapshot_dates(
         .distinct()
     ).all():
         reported[on_date].add(account_id)
+    check_end = (
+        max(candidates) if rulings_end_date is None else max(max(candidates), rulings_end_date)
+    )
+    date_rules = build_zero_value_date_rules(session, check_end)
     return {
-        on_date: frozenset(accts - reported.get(on_date, set()))
+        on_date: frozenset(date_rules.required_on(accts, on_date) - reported.get(on_date, set()))
         for on_date in candidates
-        if accts - reported.get(on_date, set())
+        if date_rules.required_on(accts, on_date) - reported.get(on_date, set())
     }
 
 
@@ -2384,11 +2404,26 @@ def _complete_snapshot_dates(
     candidates: set[date],
     *,
     account_ids: frozenset[int] | None = None,
+    rulings_end_date: date | None = None,
 ) -> frozenset[date]:
+    if not candidates:
+        return frozenset()
+    accts = account_ids if account_ids is not None else valued_account_ids(session)
+    check_end = (
+        max(candidates) if rulings_end_date is None else max(max(candidates), rulings_end_date)
+    )
+    date_rules = build_zero_value_date_rules(session, check_end)
+    non_empty_required = {
+        on_date for on_date in candidates if date_rules.required_on(accts, on_date)
+    }
     return frozenset(
-        candidates
-        - set(partial_snapshot_dates(session, candidates, account_ids=account_ids))
-        - unpriceable_snapshot_dates(session, candidates, account_ids=account_ids)
+        non_empty_required
+        - set(
+            partial_snapshot_dates(
+                session, candidates, account_ids=accts, rulings_end_date=rulings_end_date
+            )
+        )
+        - unpriceable_snapshot_dates(session, candidates, account_ids=accts)
     )
 
 
@@ -2456,6 +2491,7 @@ def _forward_values_from_snapshots(
         session,
         {d for d, _v, _q, _p, _a in rows},
         account_ids=accts,
+        rulings_end_date=end_date,
     )
 
     totals: dict[date, Decimal] = defaultdict(lambda: Decimal(0))

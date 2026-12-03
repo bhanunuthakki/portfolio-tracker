@@ -297,3 +297,77 @@ def test_non_positive_denominator_is_unavailable(session):
     assert window.tier == "unavailable"
     assert window.unavailable_reason == "non_positive_modified_dietz_denominator"
     assert window.portfolio_return_pct is None and window.benchmarks == []
+
+
+def test_observed_statement_opening_beats_newer_modeled_cache_within_tolerance(session):
+    """A month-end observed whole_account value within 6 days beats a stale legacy_cached_model."""
+    from datetime import UTC, datetime
+
+    from portfolio_tracker.models import AccountValuationSourceKind
+    from portfolio_tracker.services.account_valuations import (
+        NewAccountValuationObservation,
+        record_account_valuation_observation,
+    )
+
+    account = _account(session, "a")
+    stmt_day = date(2025, 11, 30)
+    stale_day = date(2025, 12, 1)
+    end_day = date(2026, 12, 1)
+
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=account.account_id,
+            as_of_date=stmt_day,
+            as_of_at=None,
+            total_value=Decimal("1000.00"),
+            cash_value=None,
+            currency="USD",
+            source_kind=AccountValuationSourceKind.BROKERAGE_STATEMENT,
+            source_provider="schwab",
+            source_reference="2025-11 stmt",
+            source_record_id="rec-stmt-2025-11",
+            source_payload_sha256="b" * 64,
+            fetched_at=datetime(2026, 12, 3, tzinfo=UTC),
+            is_complete=True,
+            is_empty=False,
+        ),
+    )
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=account.account_id,
+            as_of_date=end_day,
+            as_of_at=None,
+            total_value=Decimal("1200.00"),
+            cash_value=None,
+            currency="USD",
+            source_kind=AccountValuationSourceKind.PROVIDER_API,
+            source_provider="schwab",
+            source_reference="2026-12-01 sync",
+            source_record_id="rec-api-2026-12-01",
+            source_payload_sha256="c" * 64,
+            fetched_at=datetime(2026, 12, 2, tzinfo=UTC),
+            is_complete=True,
+            is_empty=False,
+        ),
+    )
+    session.add(
+        PortfolioValueDaily(date=stale_day, total_value=Decimal("900.00"), source="backfill")
+    )
+    _benchmark(session, "VOO", {stmt_day: "100", stale_day: "101", end_day: "110"})
+    session.commit()
+
+    window = build_benchmark_estimate(
+        session, end_date=end_day, lookback_days=[365], benchmarks=["VOO"]
+    ).windows[0]
+
+    assert window.start_date == stmt_day
+    assert window.opening_is_modeled is False
+    assert window.opening_error_fraction == Decimal(0)
+    assert window.opening[0].basis == "whole_account"
+    assert window.opening[0].value == Decimal("1000.00")
+    assert window.portfolio_return_pct is not None
+    assert window.portfolio_return_pct.central == pytest.approx(
+        Decimal("20"), abs=Decimal("0.0001")
+    )

@@ -31,7 +31,10 @@ from portfolio_tracker.models import (
 from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.option_direction import Verdict, examine_option_rows
-from portfolio_tracker.services.owner_rulings import zero_value_ruling_contradictions
+from portfolio_tracker.services.owner_rulings import (
+    inception_ruling_contradictions,
+    zero_value_ruling_contradictions,
+)
 from portfolio_tracker.services.performance import (
     _ABNORMAL_DAILY_RETURN,  # pyright: ignore[reportPrivateUsage]
     _daily_external_cashflows,  # pyright: ignore[reportPrivateUsage]
@@ -566,27 +569,50 @@ def _find_overlapping_broker_connections(
 
 def _find_contradicted_owner_rulings(session: Session, today: date) -> list[DataQualityFindingOut]:
     """Report an owner ruling that stored evidence now contradicts."""
+    findings: list[DataQualityFindingOut] = []
     contradictions = zero_value_ruling_contradictions(session, date.min, today)
-    return [
-        DataQualityFindingOut(
-            category=OWNER_RULING_CONTRADICTED,
-            severity=ERROR,
-            title=f"Account #{account_id}: zero-value ruling contradicted ({reason})",
-            detail=(
-                f"Account #{account_id} is ruled a zero-value flow-through account, but "
-                f"the stored evidence shows {reason.replace('_', ' ')}. Returns for any "
-                f"window with that evidence fail closed until the ruling is reviewed."
-            ),
-            recommended_action=(
-                "Confirm whether the account now holds value, then update or remove "
-                "its entry in services/owner_rulings.py."
-            ),
-            context={"account_id": str(account_id), "reason": reason},
+    for account_id, reason in sorted(contradictions.items()):
+        if reason == "account_missing":
+            continue
+        findings.append(
+            DataQualityFindingOut(
+                category=OWNER_RULING_CONTRADICTED,
+                severity=ERROR,
+                title=f"Account #{account_id}: zero-value ruling contradicted ({reason})",
+                detail=(
+                    f"Account #{account_id} is ruled a zero-value flow-through account, but "
+                    f"the stored evidence shows {reason.replace('_', ' ')}. Returns for any "
+                    f"window with that evidence fail closed until the ruling is reviewed."
+                ),
+                recommended_action=(
+                    "Confirm whether the account now holds value, then update or remove "
+                    "its entry in services/owner_rulings.py."
+                ),
+                context={"account_id": str(account_id), "reason": reason},
+            )
         )
-        for account_id, reason in sorted(contradictions.items())
-        # An absent account means the ruling has nothing to apply to.
-        if reason != "account_missing"
-    ]
+    inception_contradictions = inception_ruling_contradictions(session)
+    for account_id, reason in sorted(inception_contradictions.items()):
+        if reason == "account_missing":
+            continue
+        findings.append(
+            DataQualityFindingOut(
+                category=OWNER_RULING_CONTRADICTED,
+                severity=ERROR,
+                title=f"Account #{account_id}: inception ruling contradicted ({reason})",
+                detail=(
+                    f"Account #{account_id} has an owner-ruled open date, but stored evidence "
+                    f"shows {reason.replace('_', ' ')}. Pre-inception zero-value exemptions "
+                    f"fail closed until the ruling is reviewed."
+                ),
+                recommended_action=(
+                    "Verify the account's actual open date, then update or remove "
+                    "its entry in services/owner_rulings.py."
+                ),
+                context={"account_id": str(account_id), "reason": reason},
+            )
+        )
+    return findings
 
 
 def _find_missing_policy_benchmarks(
