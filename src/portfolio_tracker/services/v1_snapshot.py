@@ -1,7 +1,7 @@
 """`GET /api/v1/portfolio-snapshot` — the consumer-optimized bulk read model.
 
 One consistent read carrying what both consumers need for a starting position
-(`docs/design/portfolio_data_service_prd.md` §7.2): normalized accounts with
+(`docs/api/v1-overview.md`): normalized accounts with
 canonical identity + detailed Tax treatment, consolidated positions with
 per-lot treatment, five-way tax-bucket totals, and the SC-3 equity-fraction
 Positioning fact — all under the shared envelope.

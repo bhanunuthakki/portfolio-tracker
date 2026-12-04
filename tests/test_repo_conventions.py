@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "portfolio_tracker"
 
 # The always-loaded agent rulebook. Raise this only with a reason that a check cannot carry.
-ROOT_RULEBOOK_BYTE_BUDGET = 2600
+ROOT_RULEBOOK_BYTE_BUDGET = 2000
 
 # Files a document may name that stay on the owner's machine (gitignored).
 LOCAL_ONLY_PATHS = {
@@ -28,15 +28,6 @@ LOCAL_ONLY_PATHS = {
     "data/plaid_short_calls.json",
 }
 
-# Dated decision records. They describe other repositories and code that was later removed,
-# so they are not held to the current tree. Do not add a living document here.
-DECISION_RECORDS = {
-    "docs/design/cross_project_execution_plan.md",
-    "docs/design/headless_capability_layer_scope.md",
-    "docs/design/phase0_decision_addendum.md",
-    "docs/design/portfolio_data_service_prd.md",
-}
-
 _PATH_SUFFIXES = (
     "py|md|json|sh|ps1|bat|cmd|ts|tsx|css|js|toml|ini|yml|yaml"  # file kinds this repo tracks
 )
@@ -45,6 +36,7 @@ _BACKTICKED = re.compile(r"`([^`\n]+)`")
 _MODULE = re.compile(r"\bportfolio_tracker((?:\.[a-z_][a-z0-9_]*)+)")
 _SHORT_JOB = re.compile(r"^jobs\.([a-z_][a-z0-9_]*)")
 _ROUTE = re.compile(r"^(?:(?:GET|POST|PUT|PATCH|DELETE) )?(/api/[\w/{}.-]*)")
+_LINK = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
 
 
 def _tracked(*patterns: str) -> list[Path]:
@@ -102,8 +94,7 @@ def test_documents_name_only_paths_modules_and_routes_that_exist() -> None:
     documents = [
         path
         for path in _tracked("*.md", "scripts")
-        if path.relative_to(ROOT).as_posix() not in DECISION_RECORDS
-        and path.suffix in {".md", ".bat", ".cmd", ".ps1", ".sh"}
+        if path.suffix in {".md", ".bat", ".cmd", ".ps1", ".sh"}
     ]
     tracked_names = {path.name for path in _tracked()}
     routes = _served_routes()
@@ -116,6 +107,11 @@ def test_documents_name_only_paths_modules_and_routes_that_exist() -> None:
         for match in _MODULE.finditer(text):
             if not _module_resolves(match.group(1)):
                 stale.append(f"{where}:{_line_of(text, match.start())} module {match.group(0)}")
+
+        for match in _LINK.finditer(text):
+            target = match.group(1)
+            if "://" not in target and not (document.parent / target).exists():
+                stale.append(f"{where}:{_line_of(text, match.start())} link {target}")
 
         for match in _BACKTICKED.finditer(text):
             line = _line_of(text, match.start())

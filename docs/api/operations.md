@@ -1,8 +1,7 @@
 # Governed operations
 
 One contract for work that changes state: **catalog → preview (plan digest) → run →
-receipt**. Code: `services/operations.py`. It is WP2 of
-[the headless capability scope](../design/headless_capability_layer_scope.md).
+receipt**. Code: `services/operations.py`.
 
 ## Surfaces
 

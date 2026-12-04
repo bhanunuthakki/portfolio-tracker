@@ -1,9 +1,8 @@
 # Portfolio Data Service — `/api/v1` consumer guide
 
 The versioned read contract for portfolio facts, consumed by `earnings-summary`
-and `wealthplan`. Governing documents: `docs/design/portfolio_data_service_prd.md`
-(requirements) and `docs/design/phase0_decision_addendum.md` (ratified contract
-decisions, cited below as SC-n).
+and `wealthplan`. SC-n below cites a ratified shared-contract decision; this guide and
+`openapi.v1.json` state each one in full.
 
 **Compatibility artifacts** (both checked in, drift-gated by pytest):
 

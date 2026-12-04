@@ -9,8 +9,7 @@ locally — by joining `GET /api/portfolio/holdings` with `GET /api/plaid/items`
     (``taxable`` / ``pretax`` / ``roth`` / ``hsa`` / ``unknown``) inferred from
     the account ``type`` + ``subtype``.
 
-The five-way enum is the Phase 0 SC-1 ruling
-(`docs/design/phase0_decision_addendum.md`): Roth and HSA stay distinct because
+The five-way enum is the Phase 0 SC-1 ruling: Roth and HSA stay distinct because
 wealthplan models their cash-flow and withdrawal behavior separately. This is
 intentionally NOT the coarser ``services.positioning.classify_tax_treatment``
 (one collapsed tax-advantaged display slice) — the v1 contract needs the finer
