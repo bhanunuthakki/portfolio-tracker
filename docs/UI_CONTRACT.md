@@ -40,8 +40,6 @@ ownership boundary.
   accounts, dates, and row counts before the user confirms them.
 - Keep the common operational action visible. Put diagnostic detail and uncommon controls behind
   labeled progressive disclosure.
-- Every data table uses the shared sortable-header behavior for all columns; editable configuration
-  grids are the documented exception.
 - Preserve visible keyboard focus, native control semantics, and readable overflow at narrow
   widths. Light and dark themes must communicate the same semantic states.
 
@@ -49,6 +47,6 @@ ownership boundary.
 
 For a material frontend change, render the affected route and its closest shipped sibling at
 1440 × 900, then inspect the affected task at 390 × 844. Exercise the primary interaction and
-its failure or empty state, check keyboard focus and overflow, and inspect browser errors. Run the
-TypeScript and production-build gate named in `AGENTS.md`; report any state that could not be
+its failure or empty state, check keyboard focus and overflow, and inspect browser errors. Run
+`bash scripts/check.sh frontend`; report any state that could not be
 exercised with real or fixture data.

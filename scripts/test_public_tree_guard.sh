@@ -87,3 +87,22 @@ if (cd "$fixture_root" && bash scripts/check_public_tree.sh >/dev/null 2>&1); th
   echo "guard accepted an uninspected binary artifact" >&2
   exit 1
 fi
+
+git -C "$fixture_root" rm -q -f private.xlsx
+
+# Each private path below must be refused when it is tracked.
+for private_path in .env .env.production portfolio.db.2026.bak tax_forms/form.txt \
+  backups/latest.txt scripts/private/import.py CIO_CONTEXT.md notes.local.md; do
+  mkdir -p "$fixture_root/$(dirname "$private_path")"
+  printf 'synthetic\n' > "$fixture_root/$private_path"
+  git -C "$fixture_root" add -f "$private_path"
+  if (cd "$fixture_root" && bash scripts/check_public_tree.sh >/dev/null 2>&1); then
+    echo "guard accepted tracked private path: $private_path" >&2
+    exit 1
+  fi
+  git -C "$fixture_root" rm -q -f "$private_path"
+done
+
+printf 'PLAID_CLIENT_ID=\n' > "$fixture_root/.env.example"
+git -C "$fixture_root" add -f .env.example
+(cd "$fixture_root" && bash scripts/check_public_tree.sh)

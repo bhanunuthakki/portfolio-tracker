@@ -228,7 +228,10 @@ function Row({ h, focus }: { h: ConsolidatedHoldingOut; focus: boolean }): JSX.E
       {open && (
         <tr className="bg-slate-50/60">
           <td colSpan={8} className="px-4 py-3 cursor-default" onClick={(e) => e.stopPropagation()}>
-            <table className="min-w-full text-xs">
+            <table
+              className="min-w-full text-xs"
+              data-sort-exempt="per-account breakdown of one position; not sortable yet"
+            >
               <thead className="text-slate-500 uppercase tracking-wide">
                 <tr>
                   <th className="pb-1 text-left font-medium">Account</th>
