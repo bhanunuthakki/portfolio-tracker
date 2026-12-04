@@ -2,8 +2,8 @@
 
 Self-hosted, single-user personal investment tracker. Aggregates holdings and
 transactions from Plaid + SnapTrade, snapshots them daily, computes risk and
-return metrics against multiple benchmarks, and provides a structured journal
-for trade decisions.
+return metrics against multiple benchmarks, and serves them through a versioned
+`/api/v1` contract (`docs/api/v1-overview.md`).
 
 Runs entirely on localhost. No multi-tenant auth, no cloud dependencies except
 your aggregator(s) and yfinance.
@@ -17,7 +17,7 @@ portfolio.
 > in either the current tree or its git history (history was rewritten to
 > purge it). All portfolio-specific data and one-off scripts live locally
 > (gitignored); the repo ships generic templates instead (`.env.example`,
-> `CIO_CONTEXT.example.md`, `scripts/import_1099_example.py`). See
+> `scripts/import_1099_example.py`). See
 > **Privacy — what stays local** below. If you fork it, keep it that way —
 > never commit PII.
 
@@ -61,25 +61,10 @@ portfolio.
   Information Ratio, tracking error, annualized σ. Same carve-out toggles
   apply.
 
-**Trade analysis & journaling**
+**Trade analysis**
 - Per-ticker lifetime P&L (winners / losers / open). Detects ACATS-in /
   pre-history shares and flags rows as `cost_basis_unreliable` so the
   numbers aren't trusted past their data.
-- **Pre-trade decision log** — write a thesis before clicking buy/sell;
-  attach an outcome later.
-- **Trade tags** — curated vocabulary (`panic_sold`, `held_too_long`,
-  `thesis_validated`, etc.) attached to per-ticker holding windows for
-  pattern mining.
-- **CIO coaching panel** (`/api/coaching/tips`) — deterministic
-  red-flag tips against the rubric in
-  [`CIO_CONTEXT.example.md`](CIO_CONTEXT.example.md): IRR below the 10–12% bar on
-  3+ year holds, concentration against human-capital buckets
-  (Big-Tech/Ads, Startup/VC), stale theses, multiples-detachment trim
-  candidates, drawdowns without thesis audits. Edit `CIO_CONTEXT.md`
-  to retrain the agent; numeric thresholds live in
-  `services/coaching.py`.
-- **Earnings calendar** — yfinance pull, color-banded by proximity, only
-  for held tickers.
 
 **Data quality** (`/api/portfolio/data-quality`)
 - Surfaces missing cost basis, untickered securities, missing prices,
@@ -89,7 +74,7 @@ portfolio.
 
 **Operations**
 - One-shot `daily_refresh` orchestrates Plaid snapshot → Plaid activity capture → SnapTrade sync →
-  cache rebuild → benchmarks pull → earnings refresh.
+  cache rebuild → benchmarks pull.
 - `dedupe_securities` merges duplicate `securities` rows that arose from
   Plaid + SnapTrade ingesting the same ticker under different opaque IDs.
 - `migrate_broker_to_snaptrade` repoints accounts from Plaid to SnapTrade
@@ -103,7 +88,7 @@ portfolio.
 backend  (FastAPI + SQLite)             frontend  (Vite + React + TS)
 ─────────────────────────────────       ────────────────────────────────
 src/portfolio_tracker/                  frontend/src/
-  api/routes/   REST endpoints            pages/        Dashboard, Holdings, …
+  api/routes/   REST endpoints            pages/        Accounts, Holdings, Transactions
   jobs/         Daily ingest CLIs         components/   Chart, ui primitives, …
   services/     Performance + DQ          api/          typed fetch wrapper
   models.py     SQLAlchemy schema         types.ts      mirrors Pydantic
@@ -113,14 +98,9 @@ src/portfolio_tracker/                  frontend/src/
 alembic/        DB migrations
 ```
 
-**Table convention**: every data table is sortable on every column, ascending
-and descending. Headers use the shared `<SortableTh>` primitive
-(`frontend/src/components/ui.tsx`) backed by the `useTableSort` hook — never a
-bespoke clickable `<th>`. This holds for all current data tables (Holdings,
-Transactions, Contributions, Trade analysis, Trade timeline, the Dashboard's
-per-position alpha) and is a standing requirement for any table added later.
-The two editable config grids (policy weights, human-capital buckets) are the
-deliberate exception — their rows are inputs, not data.
+**Table convention**: a labeled table header is the shared `<SortableTh>`
+(`frontend/src/components/ui.tsx`). `tests/test_repo_conventions.py` enforces it and
+names the exemption marker for a table that is not a sortable data table.
 
 ## How the V series actually gets built
 
@@ -185,10 +165,6 @@ Kept local (never committed):
 - **`.env`** — Plaid/SnapTrade credentials, Fernet key. Template: `.env.example`.
 - **`portfolio.db`**, **`backups/`** — your holdings, transactions, balances.
 - **`tax_forms/`** — source 1099 PDFs (SSN digits, account numbers, addresses).
-- **`CIO_CONTEXT.local.md`** — your CIO persona (name, employer, income).
-  Template: `CIO_CONTEXT.example.md`. The advisor reads
-  `CIO_CONTEXT.local.md` → `CIO_CONTEXT.md` → `CIO_CONTEXT.example.md`, so a
-  fresh clone works on the generic example until you add your own.
 - **`scripts/private/`** — one-shot importers hardcoded to your accounts
   (e.g. broker 1099 transcriptions). Template: `scripts/import_1099_example.py`.
 
@@ -282,7 +258,6 @@ python -m portfolio_tracker.jobs.snapshot         # today's Plaid holdings
 python -m portfolio_tracker.jobs.backfill         # 24mo of Plaid transactions
 python -m portfolio_tracker.jobs.benchmarks --start 2024-01-01
 python -m portfolio_tracker.jobs.prices --start 2024-01-01
-python -m portfolio_tracker.jobs.earnings_calendar
 python -m portfolio_tracker.jobs.scrub            # drop any non-investment accounts
 ```
 
@@ -328,25 +303,16 @@ python -m portfolio_tracker.jobs.dedupe_securities --commit
 python -m portfolio_tracker.jobs.migrate_broker_to_snaptrade --commit
 ```
 
-## Pre-push checklist
+## Checks
 
 ```bash
-ruff format src && ruff check --fix src
-pyright
-cd frontend && npm run typecheck && npm run build
+bash scripts/check.sh            # ruff, strict pyright, pytest, frontend build, public-tree guard
+bash scripts/check.sh python     # one group: python | frontend | public
 ```
 
-`pyright` runs in **strict** mode (`[tool.pyright]` in `pyproject.toml`) and
-resolves third-party imports from the project virtualenv. With the conventional
-`.venv` at the repo root this works out of the box (`venvPath` / `venv` are set
-in config). If your venv lives elsewhere — e.g. inside a `git worktree`, where
-`.venv` only exists in the main checkout — point pyright at the interpreter
-explicitly:
-
-```bash
-pyright --pythonpath /path/to/.venv/Scripts/python.exe   # Windows
-pyright --pythonpath /path/to/.venv/bin/python           # macOS / Linux
-```
+The pre-push hook (`.githooks/pre-push`) and CI run the same script. It finds the
+interpreter in `.venv`, in the main checkout's `.venv` when you are in a git worktree,
+or in `PYTHON_BIN`.
 
 ## Troubleshooting
 

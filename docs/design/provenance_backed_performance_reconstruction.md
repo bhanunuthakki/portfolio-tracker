@@ -304,8 +304,8 @@ close fallback remains eligible.
 
 Provider snapshot jobs append account-valuation observations; they never infer
 a broker total from the sum of holdings. Historical statement or provider-export
-totals enter only through the strict manifest importer documented in
-`docs/account_valuation_import.md`. Its dry-run plan binds the exact source
+totals enter only through the strict manifest importer
+`portfolio_tracker.jobs.import_account_valuation_manifest`. Its dry-run plan binds the exact source
 bytes, account mapping, row locators, values, completeness status, current
 database state, and affected row count. Apply requires a verified restorable
 backup, the approved plan digest, locked revalidation, and an atomic append-only

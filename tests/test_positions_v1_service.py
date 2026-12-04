@@ -1,7 +1,6 @@
 """Unit tests for the pure positions-v1 math (no DB).
 
-Covers the detailed five-way `tax_treatment` mapping (the SC-1 ruling in
-docs/design/phase0_decision_addendum.md) and the `build_positions_result`
+Covers the detailed five-way `tax_treatment` mapping (the SC-1 ruling) and the `build_positions_result`
 assembler: percent-of-portfolio, lot-level tax bucketing, and edge cases.
 """
 

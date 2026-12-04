@@ -4,7 +4,7 @@ Every v1 decision-support response carries a :class:`V1Meta` block so a
 consumer can always answer: what data was observed, which provider supplied
 it, which accounts were covered, when each source last succeeded, whether the
 result is stale or partial, and which deterministic methodology produced it
-(`docs/design/portfolio_data_service_prd.md` §7.3).
+(`docs/api/v1-overview.md`, the response envelope).
 
 Warning codes are stable machine-readable strings — consumers may branch on
 ``code``; ``message`` is for humans and may change wording freely.

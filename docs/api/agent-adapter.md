@@ -1,8 +1,7 @@
 # Agent adapter (read-only MCP server)
 
 `portfolio_tracker.agent.mcp_server` exposes every `/api/v1` GET resource as one MCP
-tool over stdio. It is the WP3 part of
-[the headless capability scope](../design/headless_capability_layer_scope.md).
+tool over stdio.
 
 ## What it does
 

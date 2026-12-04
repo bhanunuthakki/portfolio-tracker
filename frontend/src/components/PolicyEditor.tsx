@@ -120,7 +120,10 @@ export function PolicyEditor(): JSX.Element {
         <div className="px-4 py-6 text-xs text-slate-500">Loading…</div>
       ) : (
         <>
-          <table className="min-w-full divide-y divide-slate-200">
+          <table
+            className="min-w-full divide-y divide-slate-200"
+            data-sort-exempt="editable configuration grid"
+          >
             <thead className="bg-slate-50">
               <tr>
                 <Th>Ticker</Th>

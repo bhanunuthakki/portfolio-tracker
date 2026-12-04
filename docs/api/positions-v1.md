@@ -8,8 +8,7 @@ locally — by joining `GET /api/portfolio/holdings` with `GET /api/plaid/items`
 - each position's **`percent_of_portfolio`** (market value ÷ total book), and
 - a per-account-lot **`tax_treatment`** in the detailed five-way enum
   (`taxable` / `pretax` / `roth` / `hsa` / `unknown`) inferred from the
-  account `type` + `subtype` (Phase 0 ruling SC-1,
-  `docs/design/phase0_decision_addendum.md`).
+  account `type` + `subtype` (ruling SC-1).
 
 This is the additive `/api/v1` namespace: it does not change or replace the
 existing `/api/portfolio/holdings` and `/api/plaid/items` endpoints, which keep
@@ -172,4 +171,4 @@ provider refresh supplies unit evidence. New descriptors persist with the
 security; units persist with each holding snapshot. Contract quantities remain
 null when unit or multiplier evidence is missing. Non-option holdings retain
 their existing share meaning. The adapters provide no holding delta, so this
-contract does not invent one. See [covered-call reporting](../covered_call_reporting.md).
+contract does not invent one.

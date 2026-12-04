@@ -1,7 +1,7 @@
 """`GET /api/v1/accounts` — normalized accounts with canonical identity,
 detailed Tax treatment, inclusion state, value, and freshness.
 
-The SC-2 canonical-account contract (`docs/design/phase0_decision_addendum.md`):
+The SC-2 canonical-account contract (`docs/api/v1-overview.md`):
 consumers never deduplicate by comparing balances. Today the tracker models
 cross-provider duplication at the Item level (`Item.is_data_active` retires a
 redundant aggregator connection), so:

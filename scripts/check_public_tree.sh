@@ -22,8 +22,16 @@ if git grep -I -l -i -E '(bhanu|nuthakki)[A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za
   echo "Personal email found in tracked content" >&2
   exit 1
 fi
-if git ls-files | grep -E '(^|/)(credentials\.json|token\.json|.*\.db|.*\.sqlite3?|.*\.pem|.*\.key)$'; then
+if git ls-files | grep -E '(^|/)(credentials\.json|token\.json|.*\.db|.*\.sqlite3?|.*\.pem|.*\.key|.*\.bak)$'; then
   echo "Credential or local-data artifact is tracked" >&2
+  exit 1
+fi
+if git ls-files | grep -E '(^|/)\.env(\.|$)' | grep -v -E '\.env\.(example|sample|template)$'; then
+  echo "Environment file with keys is tracked" >&2
+  exit 1
+fi
+if git ls-files | grep -E '(^|/)(tax_forms|backups|scripts/private)/|(^|/)CIO_CONTEXT\.md$|\.local\.md$'; then
+  echo "Private owner file is tracked" >&2
   exit 1
 fi
 if git ls-files | grep -E '(^|/)(exports|reports|imports|snapshots)/|\.jsonl$'; then

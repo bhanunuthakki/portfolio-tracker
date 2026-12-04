@@ -1,9 +1,8 @@
 # Ad-hoc views from v1 responses
 
 Use this procedure when an agent or a person builds a one-time view (a table, a chart,
-a short report) from tracker data. It is the WP5 part of
-[the headless capability scope](../design/headless_capability_layer_scope.md). A view
-that you keep moves into Earnings Summary (single-dashboard rule).
+a short report) from tracker data. A view that you keep moves into Earnings Summary
+(single-dashboard rule).
 
 ## 1. Get the data
 

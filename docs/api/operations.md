@@ -1,8 +1,7 @@
 # Governed operations
 
 One contract for work that changes state: **catalog → preview (plan digest) → run →
-receipt**. Code: `services/operations.py`. It is WP2 of
-[the headless capability scope](../design/headless_capability_layer_scope.md).
+receipt**. Code: `services/operations.py`.
 
 ## Surfaces
 
@@ -42,7 +41,7 @@ The fast, tested path for schema changes:
 
 1. **Develop.** Add the model and an Alembic revision. `tests/test_schema_drift.py`
    fails if the migrated schema and the models disagree. Add a focused migration test
-   only when the revision moves data.
+   only when the revision moves data. Use `alembic upgrade head` only on disposable state.
 2. **Preview.** `preview schema_migrate --database-path <db>` copies the database into
    memory, runs every pending revision on the copy, and compares before and after. The
    live file is opened read-only.
@@ -64,6 +63,4 @@ The fast, tested path for schema changes:
 On a failed post-check the run is `refused` with `post_check_failed`, and the receipt
 names the backup file to restore from. Nothing is restored automatically.
 
-Authority: `AGENTS.md` lets an agent run an `additive` plan for work the owner asked
-for, after it reports the preview. Every other plan needs the owner's approval of that
-exact preview.
+Authority to run a plan is in `AGENTS.md` (Schema and data changes).

@@ -61,9 +61,7 @@ standardized.
   source-data corrections, provenance, freshness, and deterministic portfolio
   calculations exposed through the versioned `/api/v1` HTTP contract consumed
   by `earnings-summary` and `wealthplan`. It does not own research, valuation,
-  portfolio judgment, recommendations, or the Owner Decision journal. Defined
-  by `docs/design/portfolio_data_service_prd.md`; Phase 0 rulings in
-  `docs/design/phase0_decision_addendum.md`.
+  portfolio judgment, recommendations, or the Owner Decision journal.
 
 - **Tax treatment (detailed, v1 API)** — the five-way account tax location the
   `/api/v1` contract preserves distinctly: `taxable`, `pretax`, `roth`, `hsa`,
