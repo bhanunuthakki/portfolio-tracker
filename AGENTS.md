@@ -15,12 +15,9 @@ No check can make these calls, and no eval run could exercise them.
   Remote Mac access goes through the Earnings Summary HTTPS origin printed by live Windows
   `tailscale serve status`, never a Mac loopback, a raw Tailnet IP, or a new listener. A
   request to edit code does not authorize a live run.
-- **Schema and data changes.** Live schema changes go through `jobs.operations`
-  (`docs/api/operations.md`). Run an `additive` plan for work the owner asked for after you
-  report its preview. Any other plan, backfill, relink, or destructive correction needs a
-  verified backup and the owner's approval of the exact preview: accounts, dates, row counts.
-- **Product boundary.** Earnings Summary owns the consolidated analysis experience. A second
-  analytical dashboard here needs an owner decision.
+- **Schema changes.** Live schema changes go through `jobs.operations`
+  (`docs/api/operations.md`), never a direct `alembic` run. Run an `additive` plan for work
+  the owner asked for after you report its preview; every other plan waits for the owner.
 
 ## Interface
 
