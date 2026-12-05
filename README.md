@@ -187,7 +187,7 @@ source .venv/bin/activate
 # Windows PowerShell
 .\.venv\Scripts\Activate.ps1
 
-pip install -e ".[dev]"
+pip install -e ".[dev]" -c constraints.txt   # the versions the checks are verified on
 ```
 
 ### 2. Aggregator credentials

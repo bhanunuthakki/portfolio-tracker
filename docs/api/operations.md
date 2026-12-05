@@ -63,4 +63,4 @@ The fast, tested path for schema changes:
 On a failed post-check the run is `refused` with `post_check_failed`, and the receipt
 names the backup file to restore from. Nothing is restored automatically.
 
-Authority to run a plan is in `AGENTS.md` (Schema and data changes).
+Authority to run a plan is in `AGENTS.md` (Schema changes).

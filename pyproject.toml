@@ -14,7 +14,10 @@ dependencies = [
     "alembic>=1.13",
     "pydantic>=2.9",
     "pydantic-settings>=2.5",
-    "plaid-python>=25",
+    # v48 is a rewritten SDK: `plaid.api` and `plaid.model` no longer exist, so every
+    # Plaid call fails at import. Stay below it until that migration is designed and
+    # proven against the live connection.
+    "plaid-python>=25,<48",
     # v12+ changed the client authentication constructor. Keep the verified
     # commercial-user contract until that migration is designed and tested.
     "snaptrade-python-sdk==11.0.196",
