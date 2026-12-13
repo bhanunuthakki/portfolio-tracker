@@ -46,7 +46,9 @@ from sqlalchemy.orm import Session
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.models import HoldingSnapshot, PortfolioValueDaily
 from portfolio_tracker.services.performance import (
-    _daily_portfolio_value,  # pyright: ignore[reportPrivateUsage]
+    _complete_account_valuations_by_date,  # pyright: ignore[reportPrivateUsage]
+    _daily_portfolio_value_assessment,  # pyright: ignore[reportPrivateUsage]
+    _is_observed_value,  # pyright: ignore[reportPrivateUsage]
 )
 
 # Maximum bootstrap span — match Plaid's investment-transaction retention
@@ -91,13 +93,16 @@ def run(
             apply_modeled_cache_rebuild(session, preview)
             session.flush()
 
-        # `_daily_portfolio_value` already prefers snapshots and falls back
-        # to the (now cash-adjusted) transaction walk-back. Tag each row's
-        # `source` based on whether a snapshot exists for that date.
-        values = _daily_portfolio_value(session, start_date, end_date)
-        snapshot_dates = _dates_with_snapshots(session, start_date, end_date)
+        # `_daily_portfolio_value_assessment` already resolves whole-account
+        # valuation observations, complete snapshots, and walk-back fallback.
+        # Tag every observed date (complete account valuations OR complete
+        # holdings snapshots) as `"snapshot"` so modeled rebuilds preserve it.
+        assessment = _daily_portfolio_value_assessment(session, start_date, end_date)
+        observed_dates = {
+            day for day, prov in assessment.provenance.items() if _is_observed_value(prov)
+        } | _dates_with_snapshots(session, start_date, end_date)
 
-        rows_written = _upsert(session, values, snapshot_dates)
+        rows_written = _upsert(session, assessment.values, observed_dates)
         session.commit()
         return rows_written
 
@@ -134,7 +139,9 @@ def _dates_with_snapshots(session: Session, start_date: date, end_date: date) ->
         .scalars()
         .all()
     )
-    return set(_complete_snapshot_dates(session, set(rows)))
+    return set(_complete_snapshot_dates(session, set(rows))) | set(
+        _complete_account_valuations_by_date(session, start_date, end_date)
+    )
 
 
 @dataclass(frozen=True)

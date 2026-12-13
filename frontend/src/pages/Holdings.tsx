@@ -41,7 +41,7 @@ export function Holdings(): JSX.Element {
   const focusTicker = (searchParams.get("ticker") ?? "").toUpperCase();
   const { data, isLoading, isError } = useQuery({
     queryKey: ["holdings"],
-    queryFn: () => api.latestHoldings(),
+    queryFn: ({ signal }) => api.latestHoldings({ signal }),
   });
 
   const accessors = useMemo(
@@ -77,46 +77,63 @@ export function Holdings(): JSX.Element {
     );
   }
 
+  const snapshotDate = data[0]?.snapshot_date ?? null;
+
   return (
     <div className="space-y-4">
       <DataQualityReport />
       <PositioningSection />
       <Card className="overflow-hidden">
-        <table className="min-w-full divide-y divide-slate-200">
-          <thead className="bg-slate-50">
-            <tr>
-              <SortableTh column="ticker" sort={sort}>Ticker</SortableTh>
-              <SortableTh column="name" sort={sort}>Name</SortableTh>
-              <SortableTh column="quantity" align="right" sort={sort}>
-                Quantity
-              </SortableTh>
-              <SortableTh column="avg_cost" align="right" sort={sort}>
-                Avg cost / share
-              </SortableTh>
-              <SortableTh column="cost" align="right" sort={sort}>
-                Cost basis
-              </SortableTh>
-              <SortableTh column="value" align="right" sort={sort}>
-                Value
-              </SortableTh>
-              <SortableTh column="unrealized" align="right" sort={sort}>
-                Unrealized
-              </SortableTh>
-              <SortableTh column="accounts" align="right" sort={sort}>
-                Accounts
-              </SortableTh>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {sort.sortedRows.map((h) => (
-              <Row
-                key={h.security_id}
-                h={h}
-                focus={focusTicker !== "" && (h.ticker ?? "").toUpperCase() === focusTicker}
-              />
-            ))}
-          </tbody>
-        </table>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Consolidated holdings
+          </h2>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            {snapshotDate && (
+              <span className="tabular-nums">
+                Broker snapshot as of <strong className="font-medium text-slate-700">{snapshotDate}</strong>
+              </span>
+            )}
+            <span>· {data.length} {data.length === 1 ? "position" : "positions"}</span>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-200">
+            <thead className="bg-slate-50">
+              <tr>
+                <SortableTh column="ticker" sort={sort}>Ticker</SortableTh>
+                <SortableTh column="name" sort={sort}>Name</SortableTh>
+                <SortableTh column="quantity" align="right" sort={sort}>
+                  Quantity
+                </SortableTh>
+                <SortableTh column="avg_cost" align="right" sort={sort}>
+                  Avg cost / share
+                </SortableTh>
+                <SortableTh column="cost" align="right" sort={sort}>
+                  Cost basis
+                </SortableTh>
+                <SortableTh column="value" align="right" sort={sort}>
+                  Value
+                </SortableTh>
+                <SortableTh column="unrealized" align="right" sort={sort}>
+                  Unrealized
+                </SortableTh>
+                <SortableTh column="accounts" align="right" sort={sort}>
+                  Accounts
+                </SortableTh>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {sort.sortedRows.map((h) => (
+                <Row
+                  key={h.security_id}
+                  h={h}
+                  focus={focusTicker !== "" && (h.ticker ?? "").toUpperCase() === focusTicker}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
         <p className="border-t border-slate-100 bg-slate-50 px-4 py-2.5 text-xs text-slate-500">
           Positions consolidated by ticker. Click any header to sort; click any
           row to expand the per-account drill-down. Avg cost = total cost basis ÷
@@ -337,7 +354,7 @@ function AccountRow({
               quantity={parseFloat(a.quantity)}
               currentValue={aValue}
               currentCost={aCost}
-              existingOverride={a.cost_basis_source === "manual" || a.cost_basis_source === "inferred_acats"}
+              existingOverride={a.cost_basis_source !== null}
               onDone={() => setEditing(false)}
             />
           </td>

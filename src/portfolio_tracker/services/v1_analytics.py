@@ -234,21 +234,67 @@ def benchmark_estimate_meta(
 
 
 def position_performance_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
+    session: Session,
+    *,
+    result: PositionAlphaResult | None = None,
+    today: date | None = None,
+    generated_at: datetime | None = None,
 ) -> V1Meta:
+    warnings = (
+        [
+            V1Warning(
+                code=W_CALCULATION_UNAVAILABLE,
+                message=(
+                    "Position performance is unavailable: "
+                    + ", ".join(result.calculation_reason_codes)
+                ),
+                scope="position_performance",
+            )
+        ]
+        if result is not None and result.calculation_status == "unavailable"
+        else []
+    )
     return _analytics_meta(
         session,
         methodology="position_alpha.split_normalized_price_trade_modified_dietz",
         methodology_version="3",
         links={"performance": "/api/v1/analytics/performance"},
+        warnings=warnings,
         today=today,
         generated_at=generated_at,
     )
 
 
 def risk_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
+    session: Session,
+    *,
+    beta: BetaResult | None = None,
+    drawdown: DrawdownResult | None = None,
+    today: date | None = None,
+    generated_at: datetime | None = None,
 ) -> V1Meta:
+    warnings: list[V1Warning] = []
+    if beta is not None and beta.calculation_status == "unavailable":
+        warnings.append(
+            V1Warning(
+                code=W_CALCULATION_UNAVAILABLE,
+                message=(
+                    "Beta metrics are unavailable: " + ", ".join(beta.calculation_reason_codes)
+                ),
+                scope="beta",
+            )
+        )
+    if drawdown is not None and drawdown.calculation_status == "unavailable":
+        warnings.append(
+            V1Warning(
+                code=W_CALCULATION_UNAVAILABLE,
+                message=(
+                    "Drawdown metrics are unavailable: "
+                    + ", ".join(drawdown.calculation_reason_codes)
+                ),
+                scope="drawdown",
+            )
+        )
     return _analytics_meta(
         session,
         methodology="risk.beta_drawdown",
@@ -257,6 +303,7 @@ def risk_meta(
             "performance": "/api/v1/analytics/performance",
             "positioning": "/api/v1/analytics/positioning",
         },
+        warnings=warnings,
         today=today,
         generated_at=generated_at,
     )
@@ -275,8 +322,26 @@ def after_tax_meta(
 
 
 def attribution_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
+    session: Session,
+    *,
+    attribution: BrinsonResult | None = None,
+    today: date | None = None,
+    generated_at: datetime | None = None,
 ) -> V1Meta:
+    warnings = (
+        [
+            V1Warning(
+                code=W_CALCULATION_UNAVAILABLE,
+                message=(
+                    "Sector attribution is unavailable: "
+                    + ", ".join(attribution.calculation_reason_codes)
+                ),
+                scope="attribution",
+            )
+        ]
+        if attribution is not None and attribution.calculation_status == "unavailable"
+        else []
+    )
     return _analytics_meta(
         session,
         methodology="attribution.brinson_fachler_sector",
@@ -284,6 +349,7 @@ def attribution_meta(
             "position_performance": "/api/v1/analytics/position-performance",
             "securities": "/api/v1/securities",
         },
+        warnings=warnings,
         today=today,
         generated_at=generated_at,
     )

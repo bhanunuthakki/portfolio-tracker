@@ -443,7 +443,9 @@ def analytics_attribution(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "start_date must be before end_date"
         )
     result = compute_brinson(session, resolved_start, resolved_end)
-    return AttributionV1Result(meta=attribution_meta(session), attribution=result)
+    return AttributionV1Result(
+        meta=attribution_meta(session, attribution=result), attribution=result
+    )
 
 
 @router.get("/settings/benchmark-policy", response_model=BenchmarkPolicyV1Result)
@@ -494,7 +496,9 @@ def analytics_position_performance(
     result = compute_position_alpha(
         session, start_date, end_date, exclude_broad_index=exclude_broad_index
     )
-    return PositionPerformanceV1Result(meta=position_performance_meta(session), result=result)
+    return PositionPerformanceV1Result(
+        meta=position_performance_meta(session, result=result), result=result
+    )
 
 
 @router.get("/analytics/risk", response_model=RiskV1Result)
@@ -527,7 +531,9 @@ def analytics_risk(
     drawdown = compute_drawdown(
         session, start_date, end_date, Decimal(str(reserve_amount)), exclude_index_etfs
     )
-    return RiskV1Result(meta=risk_meta(session), beta=beta, drawdown=drawdown)
+    return RiskV1Result(
+        meta=risk_meta(session, beta=beta, drawdown=drawdown), beta=beta, drawdown=drawdown
+    )
 
 
 @router.get("/analytics/beta", response_model=BetaV1Result)
@@ -562,7 +568,7 @@ def analytics_beta(
         exclude_index_etfs,
         Decimal(str(reserve_amount)),
     )
-    return BetaV1Result(meta=risk_meta(session), beta=beta)
+    return BetaV1Result(meta=risk_meta(session, beta=beta), beta=beta)
 
 
 @router.get("/analytics/drawdown", response_model=DrawdownV1Result)
@@ -588,7 +594,7 @@ def analytics_drawdown(
     drawdown = compute_drawdown(
         session, start_date, end_date, Decimal(str(reserve_amount)), exclude_index_etfs
     )
-    return DrawdownV1Result(meta=risk_meta(session), drawdown=drawdown)
+    return DrawdownV1Result(meta=risk_meta(session, drawdown=drawdown), drawdown=drawdown)
 
 
 @router.get("/analytics/exit-quality", response_model=ExitQualityV1Result)

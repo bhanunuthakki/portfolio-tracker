@@ -597,6 +597,12 @@ class TransactionOverrideIn(BaseModel):
     notes: str | None = None
 
 
+class BulkTransactionOverrideIn(BaseModel):
+    """Set / replace cashflow classifications for a batch of transactions."""
+
+    items: list[TransactionOverrideIn] = Field(min_length=1, max_length=500)
+
+
 class TransactionOverrideOut(BaseModel):
     plaid_investment_transaction_id: str
     classification: str

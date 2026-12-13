@@ -27,7 +27,7 @@ export function PolicyEditor(): JSX.Element {
   const queryClient = useQueryClient();
   const { data, isLoading } = useQuery({
     queryKey: ["policy"],
-    queryFn: () => api.getPolicy(),
+    queryFn: ({ signal }) => api.getPolicy({ signal }),
   });
 
   const [rows, setRows] = useState<Row[]>([]);
@@ -64,9 +64,10 @@ export function PolicyEditor(): JSX.Element {
     onSuccess: () => {
       setError(null);
       queryClient.invalidateQueries({ queryKey: ["policy"] });
-      // Positioning's correlation/beta-vs-policy table depends on these
-      // weights for the synthetic POLICY benchmark.
+      // Positioning's correlation/beta-vs-policy table and data-quality
+      // benchmark coverage findings depend on these weights.
       queryClient.invalidateQueries({ queryKey: ["positioning"] });
+      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
     },
     onError: (err) => setError(err instanceof Error ? err.message : "Save failed"),
   });
@@ -120,6 +121,7 @@ export function PolicyEditor(): JSX.Element {
         <div className="px-4 py-6 text-xs text-slate-500">Loading…</div>
       ) : (
         <>
+          <div className="overflow-x-auto">
           <table
             className="min-w-full divide-y divide-slate-200"
             data-sort-exempt="editable configuration grid"
@@ -173,6 +175,7 @@ export function PolicyEditor(): JSX.Element {
               ))}
             </tbody>
           </table>
+          </div>
 
           {error && (
             <div className="px-4 py-2">

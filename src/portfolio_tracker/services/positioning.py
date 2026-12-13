@@ -28,11 +28,12 @@ from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
     Account,
+    Benchmark,
     HoldingSnapshot,
     PolicyWeight,
     Price,
@@ -401,8 +402,22 @@ def _build_correlations(
     the names that have one, and the count of positions with no usable price
     history.
     """
-    spy_returns = _benchmark_daily_returns_for(session, "SPY", start_date, end_date)
-    qqq_returns = _benchmark_daily_returns_for(session, "QQQ", start_date, end_date)
+    bench_closes: dict[str, dict[date, Decimal]] = defaultdict(dict)
+    for sym, bdate, bclose in session.execute(
+        select(
+            Benchmark.symbol,
+            Benchmark.date,
+            func.coalesce(Benchmark.total_return_close, Benchmark.close),
+        )
+        .where(Benchmark.symbol.in_(("SPY", "QQQ")))
+        .where(Benchmark.date >= start_date)
+        .where(Benchmark.date <= end_date)
+    ).all():
+        close_dec = Decimal(bclose)
+        if close_dec > 0:
+            bench_closes[sym][bdate] = close_dec
+    spy_returns = _benchmark_daily_returns(bench_closes.get("SPY", {}))
+    qqq_returns = _benchmark_daily_returns(bench_closes.get("QQQ", {}))
     policy_returns = (
         _benchmark_daily_returns_for(session, "POLICY", start_date, end_date) if has_policy else {}
     )
@@ -414,6 +429,7 @@ def _build_correlations(
             session.execute(
                 select(Price)
                 .where(Price.security_id.in_(security_ids))
+                .where(Price.close > 0)
                 .where(Price.date >= start_date)
                 .where(Price.date <= end_date)
             )

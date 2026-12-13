@@ -102,6 +102,7 @@ function ClassificationEditor({
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ["positioning"] });
     queryClient.invalidateQueries({ queryKey: ["holdings"] });
+    queryClient.invalidateQueries({ queryKey: ["data-quality"] });
   };
 
   const save = useMutation({
@@ -161,6 +162,7 @@ function ClassificationEditor({
           <option value="">— unset —</option>
           <option value="US">US</option>
           <option value="International">International</option>
+          <option value="Global">Global</option>
         </select>
       </label>
       <button
@@ -327,7 +329,7 @@ function CorrelationTable({
 export function PositioningSection(): JSX.Element | null {
   const { data, isLoading, isError } = useQuery({
     queryKey: ["positioning"],
-    queryFn: () => api.positioning(),
+    queryFn: ({ signal }) => api.positioning(undefined, { signal }),
   });
 
   if (isLoading) {
@@ -344,17 +346,23 @@ export function PositioningSection(): JSX.Element | null {
 
   return (
     <section className="space-y-3" aria-label="Portfolio positioning">
-      <div className="flex items-center gap-2">
-        <h2 className="text-base font-semibold text-slate-900">Positioning</h2>
-        <InfoButton
-          label="Positioning"
-          explainer={{
-            definition:
-              "How the current book splits across asset type, sector, region, and account tax-treatment — plus concentration and correlation. Value-weighted over the latest snapshot.",
-            interpretation:
-              "Sector/region come from yfinance and can be corrected per security via 'Classify'. Funds show as their own ETF/Fund sector bucket.",
-          }}
-        />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2 className="text-base font-semibold text-slate-900">Positioning</h2>
+          <InfoButton
+            label="Positioning"
+            explainer={{
+              definition:
+                "How the current book splits across asset type, sector, region, and account tax-treatment — plus concentration and correlation. Value-weighted over the latest snapshot.",
+              interpretation:
+                "Sector/region come from yfinance and can be corrected per security via 'Classify'. Funds show as their own ETF/Fund sector bucket.",
+            }}
+          />
+        </div>
+        <div className="text-xs text-slate-500 tabular-nums">
+          Snapshot as of <strong className="font-medium text-slate-700">{data.snapshot_date}</strong> ·
+          correlations {data.start_date} – {data.end_date}
+        </div>
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

@@ -1224,10 +1224,13 @@ def _value_subset_with_prices(
         .all()
     )
     sec_meta: dict[int, Security] = {s.security_id: s for s in securities}
+    split_factors = load_split_factors(session, security_ids)
 
     price_rows = session.execute(
         select(Price.security_id, Price.date, Price.close)
         .where(Price.security_id.in_(security_ids))
+        .where(Price.position_price_trade_eligibility_clause())
+        .where(Price.close > 0)
         .where(Price.date >= start_date - timedelta(days=14))
         .where(Price.date <= end_date)
     ).all()
@@ -1251,7 +1254,8 @@ def _value_subset_with_prices(
             entry = cursor.advance_to(current_date) if cursor is not None else None
             if entry is None:
                 continue
-            total += quantity * entry[1]
+            adjusted_qty = quantity * split_factors.factor_after(security_id, current_date)
+            total += adjusted_qty * entry[1]
         totals[current_date] = total
     return totals
 
