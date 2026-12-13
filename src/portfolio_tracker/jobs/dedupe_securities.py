@@ -35,6 +35,8 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
+from sqlalchemy.engine import make_url
+
 from portfolio_tracker.config import get_settings
 
 
@@ -191,6 +193,63 @@ def reassign(cur: sqlite3.Cursor, dup_sid: int, canonical: int) -> dict[str, int
     )
     counts["ticker_overrides_repointed"] = cur.rowcount
 
+    # security_classifications: PK is security_id. Preserve manual overrides
+    # over auto rows when both canonical and dup have a classification.
+    cur.execute(
+        """
+        UPDATE security_classifications
+        SET sector = (SELECT sector FROM security_classifications WHERE security_id = ?),
+            region = (SELECT region FROM security_classifications WHERE security_id = ?),
+            source = (SELECT source FROM security_classifications WHERE security_id = ?),
+            notes = (SELECT notes FROM security_classifications WHERE security_id = ?)
+        WHERE security_id = ?
+          AND source != 'manual'
+          AND EXISTS (
+              SELECT 1 FROM security_classifications
+              WHERE security_id = ? AND source = 'manual'
+          )
+        """,
+        (dup_sid, dup_sid, dup_sid, dup_sid, canonical, dup_sid),
+    )
+    counts["classifications_upgraded_manual"] = cur.rowcount
+    cur.execute(
+        """
+        DELETE FROM security_classifications
+        WHERE security_id = ?
+          AND EXISTS (SELECT 1 FROM security_classifications WHERE security_id = ?)
+        """,
+        (dup_sid, canonical),
+    )
+    counts["classifications_collision_dropped"] = cur.rowcount
+    cur.execute(
+        "UPDATE security_classifications SET security_id = ? WHERE security_id = ?",
+        (canonical, dup_sid),
+    )
+    counts["classifications_repointed"] = cur.rowcount
+
+    # stock_splits: PK is (security_id, split_date).
+    cur.execute(
+        """
+        INSERT OR IGNORE INTO stock_splits (security_id, split_date, ratio)
+        SELECT ?, split_date, ratio FROM stock_splits WHERE security_id = ?
+        """,
+        (canonical, dup_sid),
+    )
+    counts["stock_splits_merged"] = cur.rowcount
+    cur.execute("DELETE FROM stock_splits WHERE security_id = ?", (dup_sid,))
+
+    # 1099-B realized lots & 1099-DIV rows (nullable FK, SET NULL on delete).
+    cur.execute(
+        "UPDATE tax_form_realized_lots SET security_id = ? WHERE security_id = ?",
+        (canonical, dup_sid),
+    )
+    counts["tax_form_lots_repointed"] = cur.rowcount
+    cur.execute(
+        "UPDATE tax_form_dividends SET security_id = ? WHERE security_id = ?",
+        (canonical, dup_sid),
+    )
+    counts["tax_form_dividends_repointed"] = cur.rowcount
+
     return counts
 
 
@@ -204,11 +263,15 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = get_settings()
-    db_path = Path(settings.database_url.replace("sqlite:///", ""))
+    parsed = make_url(settings.resolved_database_url)
+    if not parsed.drivername.startswith("sqlite") or not parsed.database:
+        raise SystemExit(f"Unsupported database URL: {settings.resolved_database_url}")
+    db_path = Path(parsed.database)
     if not db_path.exists():
         raise SystemExit(f"DB not found: {db_path}")
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
     cur = conn.cursor()
 

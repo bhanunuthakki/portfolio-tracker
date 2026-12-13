@@ -152,6 +152,7 @@ def _snapshot_item(session: Session, item: Item, snapshot_date: date) -> int:
             delete(HoldingSnapshot)
             .where(HoldingSnapshot.snapshot_date == snapshot_date)
             .where(HoldingSnapshot.account_id.in_(account_ids))
+            .where(HoldingSnapshot.origin == "broker")
         )
 
     rows_written = 0

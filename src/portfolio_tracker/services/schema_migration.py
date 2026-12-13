@@ -220,7 +220,9 @@ def _upgrade(conn: sqlite3.Connection) -> None:
 def _open_read_only(db_path: Path) -> sqlite3.Connection:
     if not db_path.is_file():
         raise MigrationRefusedError("database_not_found")
-    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 
 def _finish(plan: MigrationPlan) -> MigrationPlan:
@@ -297,7 +299,8 @@ def take_verified_backup(db_path: Path, backup_dir: Path, *, label: str) -> Back
     target = backup_dir / f"portfolio_{stamp}_{label}.db"
     source = _open_read_only(db_path)
     try:
-        dest = sqlite3.connect(str(target))
+        dest = sqlite3.connect(str(target), timeout=30.0)
+        dest.execute("PRAGMA busy_timeout = 30000")
         try:
             source.backup(dest)
         finally:
@@ -339,7 +342,8 @@ def apply(
     )
     if backup.revision != plan.from_revision:
         raise MigrationRefusedError("backup_revision_mismatch")
-    live = sqlite3.connect(str(db_path))
+    live = sqlite3.connect(str(db_path), timeout=30.0)
+    live.execute("PRAGMA busy_timeout = 30000")
     try:
         _upgrade(live)
         after = snapshot(live)

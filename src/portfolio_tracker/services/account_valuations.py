@@ -362,7 +362,6 @@ def latest_complete_account_valuations_on_or_before(
         select(AccountValuationObservation)
         .where(AccountValuationObservation.account_id.in_(requested_accounts))
         .where(AccountValuationObservation.as_of_date <= boundary_date)
-        .where(AccountValuationObservation.is_complete.is_(True))
     )
     if earliest_date is not None:
         statement = statement.where(AccountValuationObservation.as_of_date >= earliest_date)
@@ -378,6 +377,10 @@ def latest_complete_account_valuations_on_or_before(
     )
     selected: dict[int, AccountValuationObservation] = {}
     invalid_accounts: set[int] = set()
+    # Track the winning (latest) observation per (account_id, as_of_date) so a
+    # newer incomplete observation on a date never falls back to a superseded
+    # older complete observation for that same (account_id, as_of_date).
+    seen_account_dates: set[tuple[int, date]] = set()
     for observation in session.scalars(statement):
         try:
             stored_account_valuation_observation_payload(observation)
@@ -386,6 +389,12 @@ def latest_complete_account_valuations_on_or_before(
             selected.pop(observation.account_id, None)
             continue
         if observation.account_id in invalid_accounts:
+            continue
+        date_key = (observation.account_id, observation.as_of_date)
+        if date_key in seen_account_dates:
+            continue
+        seen_account_dates.add(date_key)
+        if not observation.is_complete:
             continue
         selected.setdefault(observation.account_id, observation)
     return selected

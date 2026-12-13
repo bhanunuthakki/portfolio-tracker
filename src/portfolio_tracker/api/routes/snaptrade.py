@@ -272,42 +272,31 @@ def sync_with_transaction_correction_approvals(
                         is_empty=is_empty,
                     ),
                 )
+            holdings_security_to_id: dict[str, int] = {}
             for sec in holdings_resp.securities:
-                upsert_security(session, sec)
+                stored_sec = upsert_security(session, sec)
+                holdings_security_to_id[sec.plaid_security_id] = stored_sec.security_id
             session.flush()
 
-            # Clear today's snapshot rows for this account before writing the
-            # fresh set (mirrors jobs/snapshot.py). A merge-only upsert would
-            # leave a phantom row for any position the user fully exited
-            # between two same-day syncs — the new response never names it, so
-            # the stale row would survive and inflate today's value.
+            # Clear today's broker snapshot rows for this account before writing
+            # the fresh set (mirrors jobs/snapshot.py) while preserving manual
+            # gap-fill rows.
             if holdings_available:
                 session.execute(
                     delete(HoldingSnapshot)
                     .where(HoldingSnapshot.snapshot_date == today)
                     .where(HoldingSnapshot.account_id == account.account_id)
+                    .where(HoldingSnapshot.origin == "broker")
                 )
 
             for h in holdings_resp.holdings if holdings_available else ():
-                security = next(
-                    (
-                        s
-                        for s in holdings_resp.securities
-                        if s.plaid_security_id == h.plaid_security_id
-                    ),
-                    None,
-                )
-                if security is None:
+                stored_security_id = holdings_security_to_id.get(h.plaid_security_id)
+                if stored_security_id is None:
                     continue
-                from portfolio_tracker.models import Security
-
-                stored_security = session.execute(
-                    select(Security).where(Security.plaid_security_id == security.plaid_security_id)
-                ).scalar_one()
                 snap = HoldingSnapshot(
                     snapshot_date=today,
                     account_id=account.account_id,
-                    security_id=stored_security.security_id,
+                    security_id=stored_security_id,
                     quantity=h.quantity,
                     quantity_unit=h.quantity_unit,
                     institution_price=h.institution_price,
@@ -330,15 +319,11 @@ def sync_with_transaction_correction_approvals(
                 snaptrade_security_to_id[sec.plaid_security_id] = stored_security.security_id
             session.flush()
             for tx in activities.transactions:
-                from portfolio_tracker.models import Security as Sec
-
-                security_id: int | None = None
-                if tx.plaid_security_id is not None:
-                    stored = session.execute(
-                        select(Sec).where(Sec.plaid_security_id == tx.plaid_security_id)
-                    ).scalar_one_or_none()
-                    if stored is not None:
-                        security_id = stored.security_id
+                security_id: int | None = (
+                    snaptrade_security_to_id.get(tx.plaid_security_id)
+                    if tx.plaid_security_id is not None
+                    else None
+                )
                 existing = session.get(InvestmentTransaction, tx.plaid_investment_transaction_id)
                 if existing is not None:
                     continue
@@ -409,13 +394,8 @@ def _ensure_user_registered(
     session: Session, profile: SnapTradeProfile
 ) -> SnapTradeUserCredentials:
     """Register the SnapTrade user for `profile` if needed and persist the
-    secret IMMEDIATELY. Without persistence, opening the portal generates
-    a secret we never see again and `sync` later 404s.
-
-    If a previous run registered the user but lost the secret (early bug
-    pre-`snaptrade_users` table), `register_user` will fail with "user
-    already exists". We auto-recover by deleting and re-registering — but
-    this WIPES brokerage connections, so the user must re-link via portal.
+    secret IMMEDIATELY. Never auto-deletes an existing remote user on 400/409
+    because deleting a SnapTrade user wipes all remote brokerage connections.
     """
     existing = _load_credentials(session, profile)
     if existing is not None:
@@ -426,11 +406,26 @@ def _ensure_user_registered(
         creds = snaptrade_client.register_user(target_user_id)
     except SnapTradeNotConfiguredError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    except snaptrade_client.SnapTradeUserAlreadyExistsError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            (
+                "SnapTrade user already exists remotely without a local secret. "
+                "Automatic deletion is disabled to protect linked brokerage connections; "
+                "restore the local snaptrade_users record or confirm manual recovery."
+            ),
+        ) from exc
     except Exception as exc:
-        if not snaptrade_client.is_user_already_exists_error(exc):
-            raise
-        # Lost-secret recovery path. Destructive on SnapTrade's side.
-        creds = snaptrade_client.recover_user(target_user_id)
+        if snaptrade_client.is_user_already_exists_error(exc):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                (
+                    "SnapTrade user already exists remotely without a local secret. "
+                    "Automatic deletion is disabled to protect linked brokerage connections; "
+                    "restore the local snaptrade_users record or confirm manual recovery."
+                ),
+            ) from None
+        raise
 
     record = SnapTradeUser(
         user_id=creds.user_id,

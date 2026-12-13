@@ -267,11 +267,23 @@ def _write_history(
     source: str,
     adjustment_basis: str,
 ) -> int:
-    """Upsert price values and provenance; return the count of newly added rows."""
+    """Upsert price values and provenance; return the count of newly added rows.
+
+    Never downgrades an existing eligible yfinance split-adjusted positive close
+    with a fallback Stooq/unknown row.
+    """
+    incoming_is_eligible = (
+        source == PriceSource.YFINANCE.value
+        and adjustment_basis == PriceAdjustmentBasis.SPLIT_ADJUSTED.value
+    )
     rows_written = 0
     for bar_date, close in history.items():
         existing = session.get(Price, (security.security_id, bar_date))
         if existing is not None:
+            if existing.is_position_price_trade_eligible and not (
+                incoming_is_eligible and close > 0
+            ):
+                continue
             existing.close = close
             existing.source = source
             existing.adjustment_basis = adjustment_basis

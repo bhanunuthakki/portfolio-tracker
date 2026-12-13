@@ -274,6 +274,9 @@ def run_with_coverage(start_date: date, end_date: date) -> BenchmarkRefreshResul
             symbols={"SPY", "QQQ"} | policy_tickers,
         )
         _report_partial_endpoint_coverage(endpoint_coverage, rows_written=rows_written)
+        # Commit newly fetched benchmark marks before policy recomputation checks
+        # so one illiquid policy ticker never discards fetched SPY/QQQ/^IRX rows.
+        session.commit()
         if target_revision is not None:
             _complete_policy_recomputation(
                 session,
@@ -282,7 +285,7 @@ def run_with_coverage(start_date: date, end_date: date) -> BenchmarkRefreshResul
                 start_date=coverage_start_date,
                 end_date=end_date,
             )
-        session.commit()
+            session.commit()
     return BenchmarkRefreshResult(
         rows_written=rows_written,
         endpoint_coverage=endpoint_coverage,
@@ -387,10 +390,10 @@ def _fetch_symbol(session: Session, symbol: str, start_date: date, end_date: dat
             continue
         close_decimal = Decimal(str(close))
         # `Adj Close` is split- AND dividend-adjusted (dividends reinvested) —
-        # the total-return series. Fall back to the raw close if it's missing
-        # or NaN so the row is never written without a usable comparison value.
+        # the total-return series. Keep NULL when missing/NaN so consumers report
+        # `raw_price_fallback` honestly instead of certifying raw close as total return.
         adj = row.get("Adj Close")
-        tr_decimal = Decimal(str(adj)) if adj is not None and adj == adj else close_decimal
+        tr_decimal = Decimal(str(adj)) if adj is not None and adj == adj else None
         existing = session.get(Benchmark, (symbol, bar_date))
         if existing is not None:
             existing.close = close_decimal
