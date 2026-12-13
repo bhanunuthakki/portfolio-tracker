@@ -393,13 +393,20 @@ def analytics_benchmark_estimate(
     """Lookback returns vs any stored benchmark: the Canonical portfolio return
     status plus a separately labeled Benchmark comparison estimate with a band."""
     days = lookback_days or list(DEFAULT_LOOKBACK_DAYS)
+    if len(days) > 12:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "at most 12 lookback_days windows allowed"
+        )
     if any(day <= 0 or day > 3660 for day in days):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "lookback_days must be 1..3660")
+    requested_benchmarks = benchmarks or list(DEFAULT_BENCHMARKS)
+    if len(requested_benchmarks) > 20:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "at most 20 benchmarks allowed")
     result = build_benchmark_estimate(
         session,
         end_date=end_date,
         lookback_days=days,
-        benchmarks=benchmarks or list(DEFAULT_BENCHMARKS),
+        benchmarks=requested_benchmarks,
         model_error_per_180_days=Decimal(str(model_error_per_180_days)),
     )
     return BenchmarkEstimateV1Result(

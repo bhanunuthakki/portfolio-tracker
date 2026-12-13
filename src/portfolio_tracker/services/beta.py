@@ -157,6 +157,7 @@ def compute_beta(
         start_date,
         end_date,
         exclude_broad_index=exclude_index_etfs,
+        include_counterfactuals=False,
     )
     if pa_result.calculation_status == "unavailable":
         notes.append(
@@ -360,16 +361,31 @@ def _benchmark_price_daily_returns_for(
     session: Session, symbol: str, start_date: date, end_date: date
 ) -> dict[date, Decimal]:
     """Raw-price daily returns matching the position price/trade basis."""
+    is_policy = symbol.upper() == _POLICY_PSEUDO_SYMBOL
+    if is_policy:
+        weights = {
+            r.ticker: Decimal(r.weight_bps) / Decimal(10000)
+            for r in session.execute(select(PolicyWeight)).scalars().all()
+            if r.weight_bps > 0
+        }
+        if not weights:
+            return {}
+        target_symbols = set(weights.keys())
+    else:
+        weights = None
+        target_symbols = {symbol}
+
     rows = session.execute(
         select(Benchmark.symbol, Benchmark.date, Benchmark.close)
+        .where(Benchmark.symbol.in_(target_symbols))
         .where(Benchmark.date >= start_date)
         .where(Benchmark.date <= end_date)
     ).all()
     benchmark_series: dict[str, dict[date, Decimal]] = {}
     for benchmark_symbol, benchmark_date, close in rows:
         benchmark_series.setdefault(benchmark_symbol, {})[benchmark_date] = Decimal(close)
-    if symbol.upper() == _POLICY_PSEUDO_SYMBOL:
-        return _policy_daily_returns(session, benchmark_series)
+    if is_policy and weights is not None:
+        return _policy_daily_returns_with_weights(weights, benchmark_series)
     return _benchmark_daily_returns(benchmark_series.get(symbol, {}))
 
 
@@ -379,18 +395,10 @@ def _benchmark_price_daily_returns_for(
 _benchmark_daily_returns_for = _benchmark_price_daily_returns_for
 
 
-def _policy_daily_returns(
+def _policy_daily_returns(  # pyright: ignore[reportUnusedFunction]
     session: Session, benchmark_series: dict[str, dict[date, Decimal]]
 ) -> dict[date, Decimal]:
-    """Weight-weighted sum of component daily returns.
-
-    For each date d:  r_policy(d) = Σ_i w_i × r_i(d)
-
-    Components missing data on a date are skipped — the policy return for
-    that date sums only the weights that had data, which slightly biases
-    high if a holiday-ish ticker drops out, but is the right behavior for
-    sparse benchmark coverage.
-    """
+    """Weight-weighted sum of component daily returns."""
     weights = {
         r.ticker: Decimal(r.weight_bps) / Decimal(10000)
         for r in session.execute(select(PolicyWeight)).scalars().all()
@@ -398,6 +406,12 @@ def _policy_daily_returns(
     }
     if not weights:
         return {}
+    return _policy_daily_returns_with_weights(weights, benchmark_series)
+
+
+def _policy_daily_returns_with_weights(
+    weights: dict[str, Decimal], benchmark_series: dict[str, dict[date, Decimal]]
+) -> dict[date, Decimal]:
     component_returns: dict[str, dict[date, Decimal]] = {}
     for ticker in weights:
         component_returns[ticker] = _benchmark_daily_returns(benchmark_series.get(ticker, {}))

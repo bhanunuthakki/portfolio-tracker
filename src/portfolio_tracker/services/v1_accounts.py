@@ -77,22 +77,31 @@ def _account_snapshot_values(
     session: Session,
 ) -> dict[int, tuple[date, Decimal]]:
     """Each account's own latest snapshot date and total value on that date."""
-    latest_rows = session.execute(
-        select(HoldingSnapshot.account_id, func.max(HoldingSnapshot.snapshot_date)).group_by(
-            HoldingSnapshot.account_id
+    latest_subq = (
+        select(
+            HoldingSnapshot.account_id.label("account_id"),
+            func.max(HoldingSnapshot.snapshot_date).label("latest_date"),
         )
+        .group_by(HoldingSnapshot.account_id)
+        .subquery()
+    )
+    rows = session.execute(
+        select(
+            latest_subq.c.account_id,
+            latest_subq.c.latest_date,
+            func.coalesce(func.sum(HoldingSnapshot.institution_value), 0),
+        )
+        .join(
+            HoldingSnapshot,
+            (HoldingSnapshot.account_id == latest_subq.c.account_id)
+            & (HoldingSnapshot.snapshot_date == latest_subq.c.latest_date),
+        )
+        .group_by(latest_subq.c.account_id, latest_subq.c.latest_date)
     ).all()
-    out: dict[int, tuple[date, Decimal]] = {}
-    for row in latest_rows:
-        account_id: int = row[0]
-        latest: date = row[1]
-        total = session.execute(
-            select(func.coalesce(func.sum(HoldingSnapshot.institution_value), 0))
-            .where(HoldingSnapshot.account_id == account_id)
-            .where(HoldingSnapshot.snapshot_date == latest)
-        ).scalar_one()
-        out[account_id] = (latest, Decimal(str(total if total is not None else 0)))
-    return out
+    return {
+        int(account_id): (latest_date, Decimal(str(total if total is not None else 0)))
+        for account_id, latest_date, total in rows
+    }
 
 
 def build_accounts_result(

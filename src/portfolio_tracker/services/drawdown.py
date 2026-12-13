@@ -82,7 +82,12 @@ def compute_drawdown(
 ) -> DrawdownResult:
     """Drawdown metrics over the /performance cashflow-neutral return index."""
     series = compute_performance_series(
-        session, start_date, end_date, reserve_amount, exclude_index_etfs
+        session,
+        start_date,
+        end_date,
+        reserve_amount,
+        exclude_index_etfs,
+        include_benchmarks=False,
     )
     if series.calculation_status == "unavailable":
         return _empty(

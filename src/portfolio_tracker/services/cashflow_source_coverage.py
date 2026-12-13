@@ -39,7 +39,10 @@ from portfolio_tracker.schemas import (
     CashFlowSourceGapOut,
     SourceCoverageRangeOut,
 )
-from portfolio_tracker.services.provider_decision_rules import resolve as resolve_by_rule
+from portfolio_tracker.services._session_cache import get_session_cache
+from portfolio_tracker.services.provider_decision_rules import (
+    resolve_events as resolve_events_by_rule,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CERTIFYING_PARSER_VERSIONS: dict[str, frozenset[str]] = {
@@ -325,12 +328,28 @@ def _uncovered_ranges(required: DateRange, covered: tuple[DateRange, ...]) -> tu
     return tuple(_subtract_ranges(required, covered))
 
 
+def _decision_digest_matches(
+    decision: CashFlowReconciliationDecision,
+    verified_decision_digests: set[tuple[str, str]] | None,
+) -> bool:
+    cache_key = (decision.decision_key, decision.decision_payload_sha256)
+    if verified_decision_digests is not None and cache_key in verified_decision_digests:
+        return True
+    matches = decision.decision_payload_sha256 == canonical_decision_payload_sha256(decision)
+    if matches and verified_decision_digests is not None:
+        verified_decision_digests.add(cache_key)
+    return matches
+
+
 def _validation_reason_codes(
     attestation: CashFlowSourceAttestation,
     gaps: tuple[CashFlowSourceGap, ...],
     events: tuple[CashFlowSourceEvent, ...],
     current_decisions: dict[str, tuple[CashFlowReconciliationDecision, ...]],
     rule_resolved: frozenset[str] = frozenset(),
+    *,
+    verified_decision_digests: set[tuple[str, str]] | None = None,
+    verified_event_sets: set[tuple[int, str, int]] | None = None,
 ) -> tuple[str, ...]:
     reasons: set[str] = set()
     if not _SHA256_RE.fullmatch(attestation.source_sha256):
@@ -370,8 +389,16 @@ def _validation_reason_codes(
         reasons.add("source_attestation_parser_version_unsupported")
     if attestation.cashflow_candidate_count != len(events):
         reasons.add("source_attestation_candidate_count_mismatch")
-    if attestation.source_event_set_sha256 != canonical_source_event_set_sha256(events):
-        reasons.add("source_attestation_event_set_digest_mismatch")
+    event_set_key = (
+        attestation.attestation_id,
+        attestation.source_event_set_sha256 or "",
+        len(events),
+    )
+    if verified_event_sets is None or event_set_key not in verified_event_sets:
+        if attestation.source_event_set_sha256 != canonical_source_event_set_sha256(events):
+            reasons.add("source_attestation_event_set_digest_mismatch")
+        elif verified_event_sets is not None:
+            verified_event_sets.add(event_set_key)
     for event in events:
         if not _SHA256_RE.fullmatch(event.source_row_sha256):
             reasons.add("source_attestation_event_invalid_row_sha256")
@@ -395,7 +422,7 @@ def _validation_reason_codes(
         decision = decisions[0]
         if decision.approved_at is None:
             reasons.add("source_attestation_event_decision_unapproved")
-        if decision.decision_payload_sha256 != canonical_decision_payload_sha256(decision):
+        if not _decision_digest_matches(decision, verified_decision_digests):
             reasons.add("source_attestation_event_decision_digest_mismatch")
         if not decision_date_basis_matches_source(decision, event):
             reasons.add("source_attestation_event_effective_date_basis_mismatch")
@@ -425,6 +452,8 @@ def _unresolved_classification_gap_is_closed(
     events: tuple[CashFlowSourceEvent, ...],
     current_decisions: dict[str, tuple[CashFlowReconciliationDecision, ...]],
     rule_resolved: frozenset[str] = frozenset(),
+    *,
+    verified_decision_digests: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Close only a historical classification gap with fully resolved lineage.
 
@@ -457,7 +486,7 @@ def _unresolved_classification_gap_is_closed(
             decision.approved_at is None
             or (decision.resolution_kind == "unresolved" and not rule_closed)
             or (decision.confidence == "provisional" and not rule_closed)
-            or decision.decision_payload_sha256 != canonical_decision_payload_sha256(decision)
+            or not _decision_digest_matches(decision, verified_decision_digests)
             or not decision_date_basis_matches_source(decision, event)
         ):
             return False
@@ -525,104 +554,132 @@ def assess_cashflow_source_coverage(
     event_map_by_attestation: dict[int, dict[str, CashFlowSourceEvent]] = defaultdict(dict)
     current_decisions: dict[str, list[CashFlowReconciliationDecision]] = defaultdict(list)
     if attestation_ids:
-        gap_rows = (
-            session.execute(
-                select(CashFlowSourceGap)
-                .where(CashFlowSourceGap.attestation_id.in_(attestation_ids))
-                .order_by(
-                    CashFlowSourceGap.attestation_id,
-                    CashFlowSourceGap.gap_start,
-                    CashFlowSourceGap.gap_id,
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for gap in gap_rows:
-            gaps_by_attestation[gap.attestation_id].append(gap)
-        event_rows = (
-            session.execute(
-                select(CashFlowSourceEvent)
-                .where(CashFlowSourceEvent.attestation_id.in_(attestation_ids))
-                .order_by(
-                    CashFlowSourceEvent.attestation_id,
-                    CashFlowSourceEvent.source_event_id,
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for event in event_rows:
-            event_map_by_attestation[event.attestation_id][event.source_event_id] = event
-        linked_event_rows = session.execute(
-            select(CashFlowSourceAttestationEventLink.attestation_id, CashFlowSourceEvent)
-            .join(
-                CashFlowSourceEvent,
-                CashFlowSourceEvent.source_event_id
-                == CashFlowSourceAttestationEventLink.source_event_id,
-            )
-            .where(CashFlowSourceAttestationEventLink.attestation_id.in_(attestation_ids))
-            .order_by(
-                CashFlowSourceAttestationEventLink.attestation_id,
-                CashFlowSourceEvent.source_event_id,
-            )
-        ).all()
-        for attestation_id, event in linked_event_rows:
-            event_map_by_attestation[attestation_id][event.source_event_id] = event
-        event_ids = sorted(
-            {event_id for events in event_map_by_attestation.values() for event_id in events}
-        )
-        if event_ids:
-            decision_rows = (
+        events_by_id: dict[str, CashFlowSourceEvent] = {}
+        linked_pairs: list[tuple[int, str]] = []
+        for idx in range(0, len(attestation_ids), 900):
+            att_chunk = attestation_ids[idx : idx + 900]
+            gap_rows = (
                 session.execute(
-                    select(CashFlowReconciliationDecision)
-                    .where(CashFlowReconciliationDecision.source_event_id.in_(event_ids))
-                    .where(CashFlowReconciliationDecision.superseded_at.is_(None))
+                    select(CashFlowSourceGap)
+                    .where(CashFlowSourceGap.attestation_id.in_(att_chunk))
                     .order_by(
-                        CashFlowReconciliationDecision.source_event_id,
-                        CashFlowReconciliationDecision.decision_key,
+                        CashFlowSourceGap.attestation_id,
+                        CashFlowSourceGap.gap_start,
+                        CashFlowSourceGap.gap_id,
                     )
                 )
                 .scalars()
                 .all()
             )
-            for decision in decision_rows:
-                current_decisions[decision.source_event_id].append(decision)
+            for gap in gap_rows:
+                gaps_by_attestation[gap.attestation_id].append(gap)
+            event_rows = (
+                session.execute(
+                    select(CashFlowSourceEvent)
+                    .where(CashFlowSourceEvent.attestation_id.in_(att_chunk))
+                    .order_by(
+                        CashFlowSourceEvent.attestation_id,
+                        CashFlowSourceEvent.source_event_id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for event in event_rows:
+                events_by_id[event.source_event_id] = event
+                event_map_by_attestation[event.attestation_id][event.source_event_id] = event
+            # Fetch lightweight scalar link pairs so overlapping rolling windows
+            # do not hydrate thousands of duplicate CashFlowSourceEvent ORM rows.
+            for attestation_id, source_event_id in session.execute(
+                select(
+                    CashFlowSourceAttestationEventLink.attestation_id,
+                    CashFlowSourceAttestationEventLink.source_event_id,
+                ).where(CashFlowSourceAttestationEventLink.attestation_id.in_(att_chunk))
+            ).all():
+                linked_pairs.append((attestation_id, source_event_id))
+        missing_linked_ids = sorted(
+            {ev_id for _, ev_id in linked_pairs if ev_id not in events_by_id}
+        )
+        for idx in range(0, len(missing_linked_ids), 900):
+            ev_chunk = missing_linked_ids[idx : idx + 900]
+            for event in session.scalars(
+                select(CashFlowSourceEvent).where(CashFlowSourceEvent.source_event_id.in_(ev_chunk))
+            ).all():
+                events_by_id[event.source_event_id] = event
+        for attestation_id, source_event_id in linked_pairs:
+            linked_event = events_by_id.get(source_event_id)
+            if linked_event is not None:
+                event_map_by_attestation[attestation_id][source_event_id] = linked_event
+        event_ids = sorted(events_by_id.keys())
+        if event_ids:
+            for idx in range(0, len(event_ids), 900):
+                ev_chunk = event_ids[idx : idx + 900]
+                decision_rows = (
+                    session.execute(
+                        select(CashFlowReconciliationDecision)
+                        .where(CashFlowReconciliationDecision.source_event_id.in_(ev_chunk))
+                        .where(CashFlowReconciliationDecision.superseded_at.is_(None))
+                        .order_by(
+                            CashFlowReconciliationDecision.source_event_id,
+                            CashFlowReconciliationDecision.decision_key,
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for decision in decision_rows:
+                    current_decisions[decision.source_event_id].append(decision)
 
-    replacement_ids = {
-        row.superseded_by_attestation_id
-        for row in rows
-        if row.superseded_by_attestation_id is not None
-    }
+    replacement_ids = sorted(
+        {
+            row.superseded_by_attestation_id
+            for row in rows
+            if row.superseded_by_attestation_id is not None
+        }
+    )
     replacement_keys: dict[int, str] = {}
     if replacement_ids:
-        replacement_rows = session.execute(
-            select(
-                CashFlowSourceAttestation.attestation_id,
-                CashFlowSourceAttestation.attestation_key,
-            ).where(CashFlowSourceAttestation.attestation_id.in_(replacement_ids))
-        ).all()
-        for replacement_id, replacement_key in replacement_rows:
-            replacement_keys[replacement_id] = replacement_key
+        for idx in range(0, len(replacement_ids), 900):
+            rep_chunk = replacement_ids[idx : idx + 900]
+            replacement_rows = session.execute(
+                select(
+                    CashFlowSourceAttestation.attestation_id,
+                    CashFlowSourceAttestation.attestation_key,
+                ).where(CashFlowSourceAttestation.attestation_id.in_(rep_chunk))
+            ).all()
+            for replacement_id, replacement_key in replacement_rows:
+                replacement_keys[replacement_id] = replacement_key
 
     # Provider-unresolved decisions closed by the deterministic evidence rules
     # shared with the canonical flow ledger (`provider_decision_rules`).
-    rule_resolved = frozenset(
-        event_id
+    rule_triples = [
+        (event, row, current_decisions[event_id][0])
         for row in rows
         if row.superseded_at is None and row.superseded_by_attestation_id is None
         for event_id, event in event_map_by_attestation[row.attestation_id].items()
         if len(current_decisions.get(event_id, ())) == 1
-        and resolve_by_rule(
+        and current_decisions[event_id][0].resolution_kind == "unresolved"
+        and current_decisions[event_id][0].decision_authority == "provider"
+    ]
+    rule_resolved = frozenset(
+        resolve_events_by_rule(
             session,
-            event,
-            row,
-            current_decisions[event_id][0],
+            rule_triples,
             account_ids,
             window_start=start_date,
             window_end=end_date,
         )
-        is not None
+    )
+    # Build immutable tuple view ONCE outside the per-attestation loop.
+    current_decision_view: dict[str, tuple[CashFlowReconciliationDecision, ...]] = {
+        key: tuple(value) for key, value in current_decisions.items()
+    }
+    cache = get_session_cache(session)
+    verified_decision_digests: set[tuple[str, str]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_decision_digests"), set()
+    )
+    verified_event_sets: set[tuple[int, str, int]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_event_sets"), set()
     )
     evidence: list[SourceAttestationEvidence] = []
     coverable_by_account: dict[int, list[DateRange]] = defaultdict(list)
@@ -635,8 +692,10 @@ def assess_cashflow_source_coverage(
             row,
             raw_gaps,
             raw_events,
-            {key: tuple(value) for key, value in current_decisions.items()},
+            current_decision_view,
             rule_resolved,
+            verified_decision_digests=verified_decision_digests,
+            verified_event_sets=verified_event_sets,
         )
         if row.superseded_at is not None or row.superseded_by_attestation_id is not None:
             lifecycle_status = "superseded"
@@ -689,7 +748,6 @@ def assess_cashflow_source_coverage(
         if lifecycle_status != "approved" or validation_reasons:
             continue
         clipped = (max(row.coverage_start, required_start), min(row.coverage_end, end_date))
-        current_decision_view = {key: tuple(value) for key, value in current_decisions.items()}
         gap_ranges = tuple(
             (gap.gap_start, gap.gap_end)
             for gap in raw_gaps
@@ -698,6 +756,7 @@ def assess_cashflow_source_coverage(
                 raw_events,
                 current_decision_view,
                 rule_resolved,
+                verified_decision_digests=verified_decision_digests,
             )
         )
         coverable_by_account[row.account_id].extend(_subtract_ranges(clipped, gap_ranges))

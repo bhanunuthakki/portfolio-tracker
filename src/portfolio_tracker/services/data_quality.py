@@ -284,12 +284,20 @@ def _find_securities_without_prices(session: Session) -> list[DataQualityFinding
         .all()
     )
 
+    held_sids = [s.security_id for s in held_securities]
+    priced_sids: set[int] = set()
+    if held_sids:
+        priced_sids = set(
+            session.scalars(
+                select(Price.security_id)
+                .where(Price.security_id.in_(held_sids))
+                .group_by(Price.security_id)
+            ).all()
+        )
+
     findings: list[DataQualityFindingOut] = []
     for s in held_securities:
-        price_count = session.execute(
-            select(func.count(Price.date)).where(Price.security_id == s.security_id)
-        ).scalar_one()
-        if price_count > 0:
+        if s.security_id in priced_sids:
             continue
         findings.append(
             DataQualityFindingOut(
@@ -457,26 +465,49 @@ def _find_sparse_forward_snapshots(session: Session) -> list[DataQualityFindingO
     ]
 
 
-def _latest_position_fingerprint(session: Session, account_id: int) -> frozenset[tuple[str, str]]:
-    """Non-zero positions on the account's latest snapshot, as (security, quantity)."""
-    latest = session.scalar(
-        select(func.max(HoldingSnapshot.snapshot_date)).where(
-            HoldingSnapshot.account_id == account_id
+def _latest_position_fingerprints(
+    session: Session, account_ids: list[int]
+) -> dict[int, frozenset[tuple[str, str]]]:
+    """Batch-load latest non-zero position fingerprints across accounts in 1 query."""
+    if not account_ids:
+        return {}
+    latest_subq = (
+        select(
+            HoldingSnapshot.account_id.label("account_id"),
+            func.max(HoldingSnapshot.snapshot_date).label("latest_date"),
         )
+        .where(HoldingSnapshot.account_id.in_(account_ids))
+        .group_by(HoldingSnapshot.account_id)
+        .subquery()
     )
-    if latest is None:
-        return frozenset()
     rows = session.execute(
-        select(Security.ticker, Security.security_id, HoldingSnapshot.quantity)
+        select(
+            HoldingSnapshot.account_id,
+            Security.ticker,
+            Security.security_id,
+            HoldingSnapshot.quantity,
+        )
+        .join(
+            latest_subq,
+            (HoldingSnapshot.account_id == latest_subq.c.account_id)
+            & (HoldingSnapshot.snapshot_date == latest_subq.c.latest_date),
+        )
         .join(Security, Security.security_id == HoldingSnapshot.security_id)
-        .where(HoldingSnapshot.account_id == account_id)
-        .where(HoldingSnapshot.snapshot_date == latest)
     ).all()
-    return frozenset(
-        ((ticker or f"security:{security_id}").strip().upper(), f"{Decimal(quantity):.6f}")
-        for ticker, security_id, quantity in rows
-        if quantity and not (ticker or "").upper().startswith("CUR:")
-    )
+    grouped: dict[int, set[tuple[str, str]]] = {aid: set() for aid in account_ids}
+    for acct_id, ticker, security_id, quantity in rows:
+        if quantity and not (ticker or "").upper().startswith("CUR:"):
+            grouped[acct_id].add(
+                ((ticker or f"security:{security_id}").strip().upper(), f"{Decimal(quantity):.6f}")
+            )
+    return {aid: frozenset(items) for aid, items in grouped.items()}
+
+
+def _latest_position_fingerprint(  # pyright: ignore[reportUnusedFunction]
+    session: Session, account_id: int
+) -> frozenset[tuple[str, str]]:
+    """Non-zero positions on the account's latest snapshot, as (security, quantity)."""
+    return _latest_position_fingerprints(session, [account_id]).get(account_id, frozenset())
 
 
 def _find_overlapping_broker_connections(
@@ -513,10 +544,9 @@ def _find_overlapping_broker_connections(
             .scalars()
             .all()
         )
-        fingerprints = {
-            account.account_id: _latest_position_fingerprint(session, account.account_id)
-            for account in accounts
-        }
+        fingerprints = _latest_position_fingerprints(
+            session, [account.account_id for account in accounts]
+        )
         matches: list[tuple[Account, Account, str]] = []
         for index, left in enumerate(accounts):
             for right in accounts[index + 1 :]:

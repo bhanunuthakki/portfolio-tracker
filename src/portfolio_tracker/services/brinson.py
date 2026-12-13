@@ -53,7 +53,7 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Security, SecurityClassification
 from portfolio_tracker.services.position_alpha import (
-    _benchmark_closes_with_lookback,  # pyright: ignore[reportPrivateUsage]
+    _benchmarks_closes_with_lookback,  # pyright: ignore[reportPrivateUsage]
     _last_known_price,  # pyright: ignore[reportPrivateUsage]
     compute_position_alpha,
 )
@@ -400,9 +400,14 @@ def compute_brinson(session: Session, start_date: date, end_date: date) -> Brins
         )
 
     bench_weights = benchmark_sector_weights()
-    spy_closes = _benchmark_closes_with_lookback(
-        session, "SPY", start_date, end_date, total_return=False
+    all_bench_closes = _benchmarks_closes_with_lookback(
+        session,
+        {"SPY", *(s.etf for s in _SECTORS)},
+        start_date,
+        end_date,
+        total_return=False,
     )
+    spy_closes = all_bench_closes.get("SPY", {})
     spy_actual = _window_return(spy_closes, start_date, end_date)
 
     covered = classified_value > 0
@@ -413,9 +418,7 @@ def compute_brinson(session: Session, start_date: date, end_date: date) -> Brins
         v_start_s = vstart_by_sector.get(s.gics, Decimal(0))
         w_p = (v_start_s / classified_value) if covered else Decimal(0)
         r_p = (pnl_by_sector[s.gics] / v_start_s) if v_start_s > 0 else None
-        etf_closes = _benchmark_closes_with_lookback(
-            session, s.etf, start_date, end_date, total_return=False
-        )
+        etf_closes = all_bench_closes.get(s.etf, {})
         r_b = _window_return(etf_closes, start_date, end_date)
         if r_b is None:
             sectors_missing_etf.append(s.etf)

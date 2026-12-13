@@ -24,6 +24,7 @@ from portfolio_tracker.models import (
     AccountValuationObservation,
     AccountValuationSourceKind,
 )
+from portfolio_tracker.services._session_cache import get_session_cache
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
@@ -375,6 +376,9 @@ def latest_complete_account_valuations_on_or_before(
         AccountValuationObservation.fetched_at.desc(),
         AccountValuationObservation.valuation_observation_id.desc(),
     )
+    verified_obs: set[tuple[object, ...]] = get_session_cache(session).setdefault(
+        ("account_valuations", "verified_observations"), set()
+    )
     selected: dict[int, AccountValuationObservation] = {}
     invalid_accounts: set[int] = set()
     # Track the winning (latest) observation per (account_id, as_of_date) so a
@@ -382,12 +386,23 @@ def latest_complete_account_valuations_on_or_before(
     # older complete observation for that same (account_id, as_of_date).
     seen_account_dates: set[tuple[int, date]] = set()
     for observation in session.scalars(statement):
-        try:
-            stored_account_valuation_observation_payload(observation)
-        except (TypeError, ValueError):
-            invalid_accounts.add(observation.account_id)
-            selected.pop(observation.account_id, None)
-            continue
+        obs_sig = (
+            observation.valuation_observation_id,
+            observation.observation_key,
+            observation.total_value,
+            observation.cash_value,
+            observation.is_complete,
+            observation.is_empty,
+            observation.source_payload_sha256,
+        )
+        if obs_sig not in verified_obs:
+            try:
+                stored_account_valuation_observation_payload(observation)
+            except (TypeError, ValueError):
+                invalid_accounts.add(observation.account_id)
+                selected.pop(observation.account_id, None)
+                continue
+            verified_obs.add(obs_sig)
         if observation.account_id in invalid_accounts:
             continue
         date_key = (observation.account_id, observation.as_of_date)

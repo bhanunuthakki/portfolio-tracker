@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Benchmark, InvestmentTransaction
@@ -199,34 +199,59 @@ def _close_on_or_before(closes: dict[date, Decimal], target: date) -> Decimal | 
 def _matched_share_transfers(
     session: Session, entries: Sequence[ExternalFlowEntry], account_ids: frozenset[int]
 ) -> dict[str, MatchedShareTransfer]:
-    """Derived share-transfer rows whose opposite leg sits in another valued account.
+    """Derived share-transfer rows whose opposite leg sits in another valued account."""
+    candidates = [
+        entry
+        for entry in entries
+        if entry.subtype == "unmatched_share_transfer"
+        and entry.valuation_price
+        and entry.security_ids
+        and (account_ids - frozenset(entry.account_ids))
+    ]
+    if not candidates:
+        return {}
+    candidate_dates = {entry.date for entry in candidates}
+    candidate_sids = {sid for entry in candidates for sid in entry.security_ids}
+    opp_rows = session.execute(
+        select(
+            InvestmentTransaction.date,
+            InvestmentTransaction.account_id,
+            InvestmentTransaction.security_id,
+            InvestmentTransaction.subtype,
+            InvestmentTransaction.quantity,
+        )
+        .where(InvestmentTransaction.date.in_(candidate_dates))
+        .where(InvestmentTransaction.account_id.in_(account_ids))
+        .where(InvestmentTransaction.security_id.in_(candidate_sids))
+        .where(
+            InvestmentTransaction.subtype.in_(
+                ("external_asset_transfer_in", "external_asset_transfer_out")
+            )
+        )
+    ).all()
+    by_date_subtype: dict[tuple[date, str], list[tuple[int, int, Decimal]]] = {}
+    for tx_date, acct_id, sec_id, sub, qty in opp_rows:
+        if sec_id is not None and sub is not None and qty is not None:
+            by_date_subtype.setdefault((tx_date, sub), []).append((acct_id, sec_id, Decimal(qty)))
 
-    The canonical ledger prices a share transfer as external when its opposite
-    leg is withheld (for example an unresolved provenance decision). When both
-    legs are present in the account universe with equal quantity, the shares
-    stayed inside the portfolio, so the estimate treats the move as internal.
-    """
     matched: dict[str, MatchedShareTransfer] = {}
-    for entry in entries:
-        if entry.subtype != "unmatched_share_transfer" or not entry.valuation_price:
-            continue
+    for entry in candidates:
+        assert entry.valuation_price is not None
         net_quantity = entry.signed_external_amount / entry.valuation_price
         opposite_subtype = (
             "external_asset_transfer_in" if net_quantity < 0 else "external_asset_transfer_out"
         )
         opposite_accounts = account_ids - frozenset(entry.account_ids)
-        if not opposite_accounts or not entry.security_ids:
-            continue
-        opposite_quantity = session.scalar(
-            select(func.coalesce(func.sum(InvestmentTransaction.quantity), 0))
-            .where(InvestmentTransaction.date == entry.date)
-            .where(InvestmentTransaction.account_id.in_(opposite_accounts))
-            .where(InvestmentTransaction.security_id.in_(entry.security_ids))
-            .where(InvestmentTransaction.subtype == opposite_subtype)
+        sec_set = frozenset(entry.security_ids)
+        opposite_quantity = sum(
+            (
+                qty
+                for acct_id, sec_id, qty in by_date_subtype.get((entry.date, opposite_subtype), ())
+                if acct_id in opposite_accounts and sec_id in sec_set
+            ),
+            Decimal(0),
         )
-        if opposite_quantity is None:
-            continue
-        if abs(abs(Decimal(opposite_quantity)) - abs(net_quantity)) <= _QUANTITY_TOLERANCE * max(
+        if abs(abs(opposite_quantity) - abs(net_quantity)) <= _QUANTITY_TOLERANCE * max(
             Decimal(1), abs(net_quantity)
         ):
             matched[entry.flow_id] = MatchedShareTransfer(
@@ -273,6 +298,8 @@ def _compare_window(
     tickers: Sequence[str],
     model_error_per_180_days: Decimal,
     earliest_observed: date | None,
+    *,
+    preloaded_closes: dict[str, dict[ReturnBasis, dict[date, Decimal]]] | None = None,
 ) -> LookbackComparison:
     end = end_point[0].as_of
     target_start = end - timedelta(days=lookback_days)
@@ -339,7 +366,11 @@ def _compare_window(
         [_quantize(r * 100) for r, _, _ in results], _quantize(central_return * 100)
     )
 
-    closes = _benchmark_closes(session, tickers, start, end)
+    closes = (
+        preloaded_closes
+        if preloaded_closes is not None
+        else _benchmark_closes(session, tickers, start, end)
+    )
     comparisons: list[BenchmarkComparison] = []
     for ticker in tickers:
         needed = [start, end, *(flow_date for flow_date, _ in flows)]
@@ -467,6 +498,9 @@ def build_benchmark_estimate(
         (p.as_of for p in points if p.basis in _OBSERVED_BASES and _full_book(p, holding_accounts)),
         default=None,
     )
+    preloaded_closes = (
+        _benchmark_closes(session, tickers, history_start, resolved_end) if end_point else None
+    )
     windows: list[LookbackComparison] = []
     for days in lookback_days:
         if not end_point:
@@ -503,6 +537,7 @@ def build_benchmark_estimate(
                 tickers,
                 model_error_per_180_days,
                 earliest_observed,
+                preloaded_closes=preloaded_closes,
             )
         )
     return BenchmarkEstimateResult(

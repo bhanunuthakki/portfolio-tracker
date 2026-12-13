@@ -43,8 +43,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -71,6 +72,8 @@ from portfolio_tracker.schemas import (
     PerformanceSeries,
 )
 from portfolio_tracker.services import external_flow_ledger
+from portfolio_tracker.services._price_series import SortedPriceSeries
+from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.account_valuations import (
     stored_account_valuation_observation_payload,
 )
@@ -367,6 +370,8 @@ def compute_performance_series(
     end_date: date,
     reserve_amount: Decimal = Decimal(0),
     exclude_index_etfs: bool = False,
+    *,
+    include_benchmarks: bool = True,
 ) -> PerformanceSeries:
     """Build a money-flow-matched return series for [start_date, end_date].
 
@@ -565,33 +570,33 @@ def compute_performance_series(
         calculation_reason_codes.add(_POLICY_BENCHMARK_PRICE_UNAVAILABLE)
     if not source_coverage.is_complete:
         calculation_reason_codes.add(_EXTERNAL_FLOW_SOURCE_COVERAGE_INCOMPLETE)
-    if (
-        not cashflow_assessment.calculation_reason_codes
-        and not modified_dietz_denominators_are_positive(
-            sorted_dates, daily_cashflow, base_value_adj
-        )
-    ):
-        calculation_reason_codes.add(_NONPOSITIVE_DIETZ_DENOMINATOR)
+    dietz_state: dict[date, tuple[Decimal, Decimal]] | None = None
+    if not cashflow_assessment.calculation_reason_codes:
+        dietz_state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value_adj)
+        if base_value_adj <= 0 or any(denom <= 0 for _, denom in dietz_state.values()):
+            calculation_reason_codes.add(_NONPOSITIVE_DIETZ_DENOMINATOR)
 
     spy_equivalent = (
         _money_flow_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series.get("SPY", {})
         )
-        if spy_price_inputs is not None
+        if include_benchmarks and spy_price_inputs is not None
         else {}
     )
     qqq_equivalent = (
         _money_flow_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series.get("QQQ", {})
         )
-        if qqq_price_inputs is not None
+        if include_benchmarks and qqq_price_inputs is not None
         else {}
     )
     policy_equivalent = (
         _policy_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series, policy_weights
         )
-        if policy_weights and not (required_policy_tickers - set(policy_price_inputs))
+        if include_benchmarks
+        and policy_weights
+        and not (required_policy_tickers - set(policy_price_inputs))
         else {}
     )
 
@@ -651,21 +656,23 @@ def compute_performance_series(
             equation_receipt=None,
         )
 
-    portfolio_returns = modified_dietz_series(
-        sorted_dates, daily_value_adj, daily_cashflow, base_value_adj
+    if dietz_state is None:
+        dietz_state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value_adj)
+    portfolio_returns = _modified_dietz_from_state(
+        sorted_dates, daily_value_adj, base_value_adj, dietz_state
     )
     spy_returns = (
-        modified_dietz_series(sorted_dates, spy_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, spy_equivalent, base_value_adj, dietz_state)
         if spy_equivalent
         else {}
     )
     qqq_returns = (
-        modified_dietz_series(sorted_dates, qqq_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, qqq_equivalent, base_value_adj, dietz_state)
         if qqq_equivalent
         else {}
     )
     policy_returns = (
-        modified_dietz_series(sorted_dates, policy_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, policy_equivalent, base_value_adj, dietz_state)
         if policy_equivalent
         else {}
     )
@@ -688,28 +695,32 @@ def compute_performance_series(
 
     assert spy_price_inputs is not None
     assert qqq_price_inputs is not None
-    equation_receipt = _build_equation_receipt(
-        start_date=start_date,
-        end_date=end_date,
-        sorted_dates=sorted_dates,
-        daily_value=daily_value_adj,
-        daily_cashflow=daily_cashflow,
-        base_value=base_value_adj,
-        portfolio_return_pct=portfolio_returns[end_date],
-        spy_equivalent=spy_equivalent,
-        spy_return_pct=spy_returns[end_date],
-        spy_price_inputs=spy_price_inputs,
-        qqq_equivalent=qqq_equivalent,
-        qqq_return_pct=qqq_returns[end_date],
-        qqq_price_inputs=qqq_price_inputs,
-        policy_equivalent=policy_equivalent,
-        policy_return_pct=policy_returns.get(end_date),
-        policy_price_inputs=policy_price_inputs,
-        cashflow_assessment=cashflow_assessment,
-        valuation_observation_keys=value_assessment.observation_keys,
-        benchmark_return_basis=benchmark_return_basis,
-        reserve=reserve,
-        exclude_index_etfs=exclude_index_etfs,
+    equation_receipt = (
+        _build_equation_receipt(
+            start_date=start_date,
+            end_date=end_date,
+            sorted_dates=sorted_dates,
+            daily_value=daily_value_adj,
+            daily_cashflow=daily_cashflow,
+            base_value=base_value_adj,
+            portfolio_return_pct=portfolio_returns[end_date],
+            spy_equivalent=spy_equivalent,
+            spy_return_pct=spy_returns[end_date],
+            spy_price_inputs=spy_price_inputs,
+            qqq_equivalent=qqq_equivalent,
+            qqq_return_pct=qqq_returns[end_date],
+            qqq_price_inputs=qqq_price_inputs,
+            policy_equivalent=policy_equivalent,
+            policy_return_pct=policy_returns.get(end_date),
+            policy_price_inputs=policy_price_inputs,
+            cashflow_assessment=cashflow_assessment,
+            valuation_observation_keys=value_assessment.observation_keys,
+            benchmark_return_basis=benchmark_return_basis,
+            reserve=reserve,
+            exclude_index_etfs=exclude_index_etfs,
+        )
+        if include_benchmarks
+        else None
     )
 
     opening_is_observed = _is_observed_value(opening_provenance)
@@ -1223,6 +1234,9 @@ def _value_subset_with_prices(
     price_lookup: dict[int, dict[date, Decimal]] = defaultdict(dict)
     for security_id, price_date, close in price_rows:
         price_lookup[security_id][price_date] = Decimal(close)
+    price_cursors = {
+        sid: SortedPriceSeries.from_mapping(series).cursor() for sid, series in price_lookup.items()
+    }
 
     totals: dict[date, Decimal] = {}
     for current_date in sorted(relevant_dates):
@@ -1233,10 +1247,11 @@ def _value_subset_with_prices(
             if sec is not None and sec.is_cash_equivalent:
                 total += quantity * Decimal(1)
                 continue
-            close = _last_known_price(price_lookup.get(security_id, {}), current_date)
-            if close is None:
+            cursor = price_cursors.get(security_id)
+            entry = cursor.advance_to(current_date) if cursor is not None else None
+            if entry is None:
                 continue
-            total += quantity * close
+            total += quantity * entry[1]
         totals[current_date] = total
     return totals
 
@@ -1313,7 +1328,8 @@ def _policy_matched_value(
     start_date = sorted_dates[0]
 
     # Initial lot at start_date: split base_value across priceable tickers,
-    # renormalized to sum to 1.
+    # renormalized to sum to 1. Preserve lot-level summation order for exact
+    # 28-digit Decimal parity while hoisting today's benchmark price lookup once.
     initial_lot = _build_lot_renormalized(base_value, weights, benchmark_series, start_date)
     if not initial_lot:
         return {}
@@ -1336,11 +1352,14 @@ def _policy_matched_value(
             lots.append(cf_lot)
             cashflow_index += 1
 
-        # Value all lots at today's prices for every component.
+        prices_today = {
+            ticker: _benchmark_price(benchmark_series.get(ticker, {}), current_date)
+            for ticker in weights
+        }
         total = Decimal(0)
         for lot in lots:
             for ticker, qty in lot.items():
-                price_today = _benchmark_price(benchmark_series.get(ticker, {}), current_date)
+                price_today = prices_today.get(ticker)
                 if price_today is None:
                     continue
                 total += qty * price_today
@@ -1405,10 +1424,7 @@ def _money_flow_matched_value(
     if base_price is None:
         return {}
 
-    # Each "lot" in the synthetic portfolio: a quantity of benchmark shares
-    # purchased at the lot's date. Today's value = sum(qty * price_today).
-    initial_shares = base_value / base_price
-    lots: list[tuple[date, Decimal]] = [(start_date, initial_shares)]
+    total_shares = base_value / base_price
     cashflow_events = sorted(
         _cashflows_within_valuation_period(sorted_dates, daily_cashflow).items()
     )
@@ -1424,12 +1440,11 @@ def _money_flow_matched_value(
             cf_price = _benchmark_price(benchmark_closes, cashflow_date)
             if cf_price is None:
                 return {}
-            lots.append((cashflow_date, cf / cf_price))
+            total_shares += cf / cf_price
             cashflow_index += 1
         price_today = _benchmark_price(benchmark_closes, current_date)
         if price_today is None:
             continue
-        total_shares = sum((qty for _, qty in lots), Decimal(0))
         out[current_date] = total_shares * price_today
     return out
 
@@ -1455,57 +1470,72 @@ def _cashflows_within_valuation_period(
     }
 
 
-def modified_dietz_series(
+def _modified_dietz_window_state(
     sorted_dates: list[date],
-    daily_value: dict[date, Decimal],
     daily_cashflow: dict[date, Decimal],
     base_value: Decimal,
-) -> dict[date, Decimal]:
-    """Cumulative Modified Dietz return % at each date.
-
-    Standard formula:
-        R = (V_end - V_start - C_total) / (V_start + sum(C_i * w_i))
-    where w_i = (period_end - cashflow_date) / period_length. We compute it
-    cumulatively: at each `current_date`, treat that as the period end.
-
-    Returns Decimal 0 (not %) on the start date. End-of-day percentages
-    expressed as the multiplier × 100.
-    """
+) -> dict[date, tuple[Decimal, Decimal]]:
+    """Precompute exact per-date (cumulative_cf, denominator) once for all legs."""
     if not sorted_dates:
         return {}
-    out: dict[date, Decimal] = {sorted_dates[0]: Decimal(0)}
     start_date = sorted_dates[0]
-
     sorted_cashflows = sorted(
         ((d, c) for d, c in daily_cashflow.items() if c != 0 and d > start_date),
         key=lambda x: x[0],
     )
-
+    state: dict[date, tuple[Decimal, Decimal]] = {}
     for current_date in sorted_dates[1:]:
         period_days = (current_date - start_date).days
         if period_days <= 0:
-            out[current_date] = Decimal(0)
+            state[current_date] = (Decimal(0), Decimal(0))
             continue
-        v_now = daily_value.get(current_date)
-        if v_now is None:
-            continue
-
+        period_dec = Decimal(period_days)
         cumulative_cf = Decimal(0)
         weighted_cf = Decimal(0)
         for cf_date, cf_amount in sorted_cashflows:
             if cf_date > current_date:
                 break
             cumulative_cf += cf_amount
-            weight = Decimal((current_date - cf_date).days) / Decimal(period_days)
-            weighted_cf += cf_amount * weight
+            weighted_cf += cf_amount * (Decimal((current_date - cf_date).days) / period_dec)
+        state[current_date] = (cumulative_cf, base_value + weighted_cf)
+    return state
 
-        denominator = base_value + weighted_cf
+
+def _modified_dietz_from_state(
+    sorted_dates: list[date],
+    daily_value: dict[date, Decimal],
+    base_value: Decimal,
+    state: dict[date, tuple[Decimal, Decimal]],
+) -> dict[date, Decimal]:
+    if not sorted_dates:
+        return {}
+    out: dict[date, Decimal] = {sorted_dates[0]: Decimal(0)}
+    start_date = sorted_dates[0]
+    hundred = Decimal(100)
+    for current_date in sorted_dates[1:]:
+        if (current_date - start_date).days <= 0:
+            out[current_date] = Decimal(0)
+            continue
+        v_now = daily_value.get(current_date)
+        if v_now is None:
+            continue
+        cumulative_cf, denominator = state[current_date]
         if denominator <= 0:
             out[current_date] = Decimal(0)
             continue
-        numerator = v_now - base_value - cumulative_cf
-        out[current_date] = (numerator / denominator) * Decimal(100)
+        out[current_date] = ((v_now - base_value - cumulative_cf) / denominator) * hundred
     return out
+
+
+def modified_dietz_series(
+    sorted_dates: list[date],
+    daily_value: dict[date, Decimal],
+    daily_cashflow: dict[date, Decimal],
+    base_value: Decimal,
+) -> dict[date, Decimal]:
+    """Cumulative Modified Dietz return % at each date."""
+    state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value)
+    return _modified_dietz_from_state(sorted_dates, daily_value, base_value, state)
 
 
 def modified_dietz_denominators_are_positive(
@@ -1522,10 +1552,16 @@ def modified_dietz_denominators_are_positive(
         key=lambda item: item[0],
     )
     for current_date in sorted_dates[1:]:
-        if (
-            _modified_dietz_denominator_at(start_date, current_date, dict(cashflows), base_value)
-            <= 0
-        ):
+        period_days = (current_date - start_date).days
+        if period_days <= 0:
+            return False
+        period_dec = Decimal(period_days)
+        weighted = Decimal(0)
+        for flow_date, amount in cashflows:
+            if flow_date > current_date:
+                break
+            weighted += amount * (Decimal((current_date - flow_date).days) / period_dec)
+        if base_value + weighted <= 0:
             return False
     return True
 
@@ -2022,6 +2058,13 @@ def _complete_account_valuations_by_date(
         account_ids = performance_account_ids(session, start_date, end_date)
     if not account_ids:
         return {}
+    cache = get_session_cache(session)
+    cache_key = ("performance", "complete_account_valuations", start_date, end_date, account_ids)
+    if cache_key in cache:
+        return cast("dict[date, tuple[AccountValuationObservation, ...]]", cache[cache_key])
+    verified_obs: set[tuple[object, ...]] = cache.setdefault(
+        ("account_valuations", "verified_observations"), set()
+    )
     observations = session.scalars(
         select(AccountValuationObservation)
         .where(AccountValuationObservation.account_id.in_(account_ids))
@@ -2038,15 +2081,23 @@ def _complete_account_valuations_by_date(
     selected_by_date: dict[date, dict[int, AccountValuationObservation]] = defaultdict(dict)
     invalid_by_date: dict[date, set[int]] = defaultdict(set)
     for observation in observations:
-        try:
-            stored_account_valuation_observation_payload(observation)
-        except (TypeError, ValueError):
-            # An immutable receipt whose key no longer commits to its fields is
-            # not valuation evidence. The assessment below emits a stable
-            # integrity reason instead of silently using the tampered value.
-            invalid_by_date[observation.as_of_date].add(observation.account_id)
-            selected_by_date[observation.as_of_date].pop(observation.account_id, None)
-            continue
+        obs_sig = (
+            observation.valuation_observation_id,
+            observation.observation_key,
+            observation.total_value,
+            observation.cash_value,
+            observation.is_complete,
+            observation.is_empty,
+            observation.source_payload_sha256,
+        )
+        if obs_sig not in verified_obs:
+            try:
+                stored_account_valuation_observation_payload(observation)
+            except (TypeError, ValueError):
+                invalid_by_date[observation.as_of_date].add(observation.account_id)
+                selected_by_date[observation.as_of_date].pop(observation.account_id, None)
+                continue
+            verified_obs.add(obs_sig)
         if observation.account_id in invalid_by_date[observation.as_of_date]:
             continue
         selected_by_date[observation.as_of_date].setdefault(observation.account_id, observation)
@@ -2060,6 +2111,7 @@ def _complete_account_valuations_by_date(
             continue
         if required <= set(selected) and all(selected[aid].is_complete for aid in required):
             complete[candidate] = tuple(selected[account_id] for account_id in sorted(required))
+    cache[cache_key] = complete
     return complete
 
 
@@ -2459,9 +2511,15 @@ def _reconstruction_anchor_date(
 ) -> date | None:
     """Earliest snapshot date covering the complete valued-account universe."""
     accts = account_ids if account_ids is not None else valued_account_ids(session)
+    cache = get_session_cache(session)
+    cache_key = ("performance", "reconstruction_anchor_date", accts)
+    if cache_key in cache:
+        return cast("date | None", cache[cache_key])
     candidates = _snapshot_dates(session, date.min, date.max, account_ids=accts)
     complete = _complete_snapshot_dates(session, candidates, account_ids=accts)
-    return min(complete) if complete else None
+    result = min(complete) if complete else None
+    cache[cache_key] = result
+    return result
 
 
 def _forward_values_from_snapshots(
@@ -2877,6 +2935,9 @@ def _value_quantities_with_prices(
     price_lookup: dict[int, dict[date, Decimal]] = defaultdict(dict)
     for security_id, price_date, close in price_rows:
         price_lookup[security_id][price_date] = Decimal(close)
+    price_cursors = {
+        sid: SortedPriceSeries.from_mapping(series).cursor() for sid, series in price_lookup.items()
+    }
 
     totals: dict[date, Decimal] = {}
     for current_date in sorted(relevant_dates):
@@ -2891,11 +2952,12 @@ def _value_quantities_with_prices(
                 # Cash equivalents (USD, money market funds): face value.
                 total += quantity * Decimal(1)
                 continue
-            close = _last_known_price(price_lookup.get(security_id, {}), current_date)
-            if close is None:
+            cursor = price_cursors.get(security_id)
+            entry = cursor.advance_to(current_date) if cursor is not None else None
+            if entry is None:
                 valuation_complete = False
                 break
-            total += quantity * close
+            total += quantity * entry[1]
         # Add the cash delta induced by trades + external flows after the
         # anchor date. Anchor cash itself is already counted via cash-equiv
         # securities in `positions`; this term is the "and how much MORE
@@ -2906,7 +2968,9 @@ def _value_quantities_with_prices(
     return totals
 
 
-def _last_known_price(series: dict[date, Decimal], target_date: date) -> Decimal | None:
+def _last_known_price(  # pyright: ignore[reportUnusedFunction]
+    series: dict[date, Decimal], target_date: date
+) -> Decimal | None:
     """Forward-fill: most recent price on or before `target_date`."""
     candidates = [d for d in series if d <= target_date]
     if not candidates:
@@ -2969,7 +3033,8 @@ _SPECIAL_US_MARKET_CLOSURES = frozenset(
 )
 
 
-def _us_market_holidays(year: int) -> set[date]:
+@lru_cache(maxsize=64)
+def _us_market_holidays(year: int) -> frozenset[date]:
     holidays = {
         _observed_fixed_holiday(date(year, 1, 1)),
         _nth_weekday(year, 1, 0, 3),  # Martin Luther King Jr. Day
@@ -2986,7 +3051,7 @@ def _us_market_holidays(year: int) -> set[date]:
     }
     if year >= 2022:
         holidays.add(_observed_fixed_holiday(date(year, 6, 19)))
-    return holidays
+    return frozenset(holidays)
 
 
 def _is_us_market_session(on_date: date) -> bool:
@@ -2998,6 +3063,7 @@ def _is_us_market_session(on_date: date) -> bool:
     )
 
 
+@lru_cache(maxsize=4096)
 def _expected_benchmark_source_date(target_date: date) -> date:
     source_date = target_date
     while not _is_us_market_session(source_date):

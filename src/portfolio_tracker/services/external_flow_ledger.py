@@ -34,6 +34,8 @@ from portfolio_tracker.models import (
     Security,
     TransactionOverride,
 )
+from portfolio_tracker.services._price_series import SortedPriceSeries
+from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.active_items import valued_account_ids
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
@@ -41,7 +43,9 @@ from portfolio_tracker.services.cashflow_source_coverage import (
     decision_date_basis_matches_source,
 )
 from portfolio_tracker.services.provider_decision_rules import RuleResolution as RuleResolution
-from portfolio_tracker.services.provider_decision_rules import resolve as resolve_by_rule
+from portfolio_tracker.services.provider_decision_rules import (
+    resolve_events as resolve_events_by_rule,
+)
 from portfolio_tracker.services.splits import load_split_factors
 
 FlowClassification = Literal["external_in", "external_out", "internal"]
@@ -426,6 +430,163 @@ def _source_event_date(event: CashFlowSourceEvent) -> date:
     return event.activity_date or event.settlement_date or event.process_date or date.min
 
 
+@dataclass(frozen=True)
+class _AccountProvenanceSnapshot:
+    memberships_by_event: dict[
+        str, dict[int, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
+    ]
+    events_by_attestation: dict[int, dict[str, CashFlowSourceEvent]]
+    attestations: dict[int, CashFlowSourceAttestation]
+    all_target_ids: frozenset[str]
+    current_by_event: dict[str, tuple[CashFlowReconciliationDecision, ...]]
+    invalid_attestation_ids: frozenset[int]
+    events: dict[str, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
+
+
+def _load_account_provenance_snapshot(
+    session: Session,
+    accounts: frozenset[int],
+) -> _AccountProvenanceSnapshot | None:
+    """Load and cache account-level provenance graph & verified digests per Session."""
+    cache = get_session_cache(session)
+    cache_key = ("external_flow_ledger", "provenance_snapshot", accounts)
+    if cache_key in cache:
+        return cast("_AccountProvenanceSnapshot | None", cache[cache_key])
+
+    attestation_rows = (
+        session.execute(
+            select(CashFlowSourceAttestation).where(
+                CashFlowSourceAttestation.account_id.in_(accounts)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not attestation_rows:
+        cache[cache_key] = None
+        return None
+    attestations: dict[int, CashFlowSourceAttestation] = {
+        att.attestation_id: att for att in attestation_rows
+    }
+    att_ids = sorted(attestations.keys())
+
+    # Deduplicate ORM hydration: load each unique CashFlowSourceEvent once and
+    # pull lightweight scalar (attestation_id, source_event_id) link pairs.
+    events_by_id: dict[str, CashFlowSourceEvent] = {}
+    memberships_by_event: dict[
+        str, dict[int, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
+    ] = defaultdict(dict)
+    events_by_attestation: dict[int, dict[str, CashFlowSourceEvent]] = defaultdict(dict)
+    linked_pairs: list[tuple[int, str]] = []
+    for idx in range(0, len(att_ids), 900):
+        att_chunk = att_ids[idx : idx + 900]
+        for event in session.scalars(
+            select(CashFlowSourceEvent).where(CashFlowSourceEvent.attestation_id.in_(att_chunk))
+        ).all():
+            events_by_id[event.source_event_id] = event
+            att = attestations[event.attestation_id]
+            memberships_by_event[event.source_event_id][event.attestation_id] = (event, att)
+            events_by_attestation[event.attestation_id][event.source_event_id] = event
+        for att_id, ev_id in session.execute(
+            select(
+                CashFlowSourceAttestationEventLink.attestation_id,
+                CashFlowSourceAttestationEventLink.source_event_id,
+            ).where(CashFlowSourceAttestationEventLink.attestation_id.in_(att_chunk))
+        ).all():
+            linked_pairs.append((att_id, ev_id))
+
+    missing_ev_ids = sorted({ev_id for _, ev_id in linked_pairs if ev_id not in events_by_id})
+    for idx in range(0, len(missing_ev_ids), 900):
+        ev_chunk = missing_ev_ids[idx : idx + 900]
+        for event in session.scalars(
+            select(CashFlowSourceEvent).where(CashFlowSourceEvent.source_event_id.in_(ev_chunk))
+        ).all():
+            events_by_id[event.source_event_id] = event
+    for att_id, ev_id in linked_pairs:
+        ev = events_by_id.get(ev_id)
+        att = attestations.get(att_id)
+        if ev is not None and att is not None:
+            memberships_by_event[ev_id][att_id] = (ev, att)
+            events_by_attestation[att_id][ev_id] = ev
+
+    if not memberships_by_event:
+        cache[cache_key] = None
+        return None
+
+    event_id_list = sorted(memberships_by_event.keys())
+    decisions: list[CashFlowReconciliationDecision] = []
+    for idx in range(0, len(event_id_list), 900):
+        chunk = event_id_list[idx : idx + 900]
+        decisions.extend(
+            session.execute(
+                select(CashFlowReconciliationDecision).where(
+                    CashFlowReconciliationDecision.source_event_id.in_(chunk)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    all_target_ids = frozenset(
+        decision.target_transaction_id
+        for decision in decisions
+        if decision.target_transaction_id is not None
+    )
+    current_by_event_lists: dict[str, list[CashFlowReconciliationDecision]] = defaultdict(list)
+    for decision in decisions:
+        if decision.superseded_at is None:
+            current_by_event_lists[decision.source_event_id].append(decision)
+    current_by_event = {key: tuple(value) for key, value in current_by_event_lists.items()}
+
+    verified_event_sets: set[tuple[int, str, int]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_event_sets"), set()
+    )
+    invalid_attestation_ids: set[int] = set()
+    for attestation_id, attestation_events in events_by_attestation.items():
+        attestation = attestations[attestation_id]
+        if attestation.source_event_set_sha256 is None:
+            continue
+        event_set_key = (
+            attestation_id,
+            attestation.source_event_set_sha256,
+            len(attestation_events),
+        )
+        if event_set_key in verified_event_sets:
+            continue
+        if attestation.source_event_set_sha256 != canonical_source_event_set_sha256(
+            tuple(attestation_events.values())
+        ):
+            invalid_attestation_ids.add(attestation_id)
+        else:
+            verified_event_sets.add(event_set_key)
+
+    events: dict[str, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]] = {}
+    for source_event_id, memberships in memberships_by_event.items():
+        current_valid = [
+            membership
+            for membership in memberships.values()
+            if membership[1].superseded_at is None
+            and membership[1].superseded_by_attestation_id is None
+            and membership[1].attestation_id not in invalid_attestation_ids
+        ]
+        candidates = current_valid or list(memberships.values())
+        events[source_event_id] = min(
+            candidates,
+            key=lambda membership: membership[1].attestation_id,
+        )
+
+    snapshot = _AccountProvenanceSnapshot(
+        memberships_by_event=dict(memberships_by_event),
+        events_by_attestation=dict(events_by_attestation),
+        attestations=attestations,
+        all_target_ids=all_target_ids,
+        current_by_event=current_by_event,
+        invalid_attestation_ids=frozenset(invalid_attestation_ids),
+        events=events,
+    )
+    cache[cache_key] = snapshot
+    return snapshot
+
+
 def _provenance_state(
     session: Session,
     accounts: frozenset[int],
@@ -443,121 +604,63 @@ def _provenance_state(
     the legacy heuristic path. Only a current, approved, non-provisional,
     resolved decision can put its target back into the effective ledger.
     """
-    direct_source_rows = session.execute(
-        select(CashFlowSourceEvent, CashFlowSourceAttestation)
-        .join(
-            CashFlowSourceAttestation,
-            CashFlowSourceAttestation.attestation_id == CashFlowSourceEvent.attestation_id,
-        )
-        .where(CashFlowSourceAttestation.account_id.in_(accounts))
-    ).all()
-    linked_source_rows = session.execute(
-        select(CashFlowSourceEvent, CashFlowSourceAttestation)
-        .join(
-            CashFlowSourceAttestationEventLink,
-            CashFlowSourceAttestationEventLink.source_event_id
-            == CashFlowSourceEvent.source_event_id,
-        )
-        .join(
-            CashFlowSourceAttestation,
-            CashFlowSourceAttestation.attestation_id
-            == CashFlowSourceAttestationEventLink.attestation_id,
-        )
-        .where(CashFlowSourceAttestation.account_id.in_(accounts))
-    ).all()
-    source_rows = [*direct_source_rows, *linked_source_rows]
-    if not source_rows:
+    snapshot = _load_account_provenance_snapshot(session, accounts)
+    if snapshot is None:
         return {}, frozenset(), (), ()
 
-    memberships_by_event: dict[
-        str, dict[int, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
-    ] = defaultdict(dict)
-    events_by_attestation: dict[int, dict[str, CashFlowSourceEvent]] = defaultdict(dict)
-    attestations: dict[int, CashFlowSourceAttestation] = {}
-    for event, attestation in source_rows:
-        memberships_by_event[event.source_event_id][attestation.attestation_id] = (
-            event,
-            attestation,
-        )
-        events_by_attestation[attestation.attestation_id][event.source_event_id] = event
-        attestations[attestation.attestation_id] = attestation
-    decisions = (
-        session.execute(
-            select(CashFlowReconciliationDecision).where(
-                CashFlowReconciliationDecision.source_event_id.in_(memberships_by_event)
-            )
-        )
-        .scalars()
-        .all()
+    cache = get_session_cache(session)
+    verified_decision_digests: set[tuple[str, str]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_decision_digests"), set()
     )
-    all_target_ids = frozenset(
-        decision.target_transaction_id
-        for decision in decisions
-        if decision.target_transaction_id is not None
-    )
-    current_by_event: dict[str, list[CashFlowReconciliationDecision]] = defaultdict(list)
-    for decision in decisions:
-        if decision.superseded_at is None:
-            current_by_event[decision.source_event_id].append(decision)
 
     managed_groups: dict[str, list[_ManagedDecision]] = defaultdict(list)
     issues: list[ExternalFlowIssue] = []
     rule_resolutions: list[RuleResolution] = []
-    invalid_attestation_ids: set[int] = set()
-    for attestation_id, attestation_events in events_by_attestation.items():
-        attestation = attestations[attestation_id]
-        if (
-            attestation.source_event_set_sha256 is not None
-            and attestation.source_event_set_sha256
-            != canonical_source_event_set_sha256(tuple(attestation_events.values()))
-        ):
-            invalid_attestation_ids.add(attestation_id)
-            if attestation.coverage_end > start_date and attestation.coverage_start <= end_date:
-                issues.append(
-                    ExternalFlowIssue(
-                        "provenance_source_event_set_digest_mismatch",
-                        max(start_date + timedelta(days=1), attestation.coverage_start),
-                        attestation.attestation_key,
-                        (),
-                    )
+
+    for attestation_id in snapshot.invalid_attestation_ids:
+        attestation = snapshot.attestations[attestation_id]
+        if attestation.coverage_end > start_date and attestation.coverage_start <= end_date:
+            issues.append(
+                ExternalFlowIssue(
+                    "provenance_source_event_set_digest_mismatch",
+                    max(start_date + timedelta(days=1), attestation.coverage_start),
+                    attestation.attestation_key,
+                    (),
                 )
-    events: dict[str, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]] = {}
-    for source_event_id, memberships in memberships_by_event.items():
-        current_valid = [
-            membership
-            for membership in memberships.values()
-            if membership[1].superseded_at is None
-            and membership[1].superseded_by_attestation_id is None
-            and membership[1].attestation_id not in invalid_attestation_ids
+            )
+
+    # First pass: collect unresolved provider candidates so we batch-resolve them
+    # in 1-2 SQL queries instead of per-event N+1 queries.
+    unresolved_triples: list[
+        tuple[CashFlowSourceEvent, CashFlowSourceAttestation, CashFlowReconciliationDecision]
+    ] = []
+    window_candidates: list[
+        tuple[
+            str,
+            CashFlowSourceEvent,
+            CashFlowSourceAttestation,
+            CashFlowReconciliationDecision,
+            date,
+            ExternalFlowIssueCode | None,
         ]
-        candidates = current_valid or list(memberships.values())
-        # Keep the first still-current evidence membership as the canonical
-        # receipt lineage. A later sliding-window capture may corroborate the
-        # same stable provider event, but must not churn an otherwise identical
-        # performance receipt merely because its requested range changed.
-        events[source_event_id] = min(
-            candidates,
-            key=lambda membership: membership[1].attestation_id,
-        )
-    target_owners: dict[str, list[str]] = defaultdict(list)
-    for source_event_id, (event, attestation) in events.items():
+    ] = []
+
+    for source_event_id, (event, attestation) in snapshot.events.items():
         if (
             attestation.superseded_at is not None
             or attestation.superseded_by_attestation_id is not None
         ):
             continue
-        if attestation.attestation_id in invalid_attestation_ids:
+        if attestation.attestation_id in snapshot.invalid_attestation_ids:
             continue
-        current = current_by_event[source_event_id]
+        current = snapshot.current_by_event.get(source_event_id, ())
         issue_date = _source_event_date(event)
         if len(current) != 1:
-            code = (
+            code: ExternalFlowIssueCode = (
                 "provenance_current_decision_missing"
                 if not current
                 else "provenance_current_decision_conflict"
             )
-            # Only fail the requested window for source events whose evidence
-            # date can affect it. Targeted rows are still withheld globally.
             if start_date < issue_date <= end_date:
                 issues.append(ExternalFlowIssue(code, issue_date, source_event_id, ()))
             continue
@@ -565,36 +668,59 @@ def _provenance_state(
         effective_date = decision.effective_date or issue_date
         if not (start_date < effective_date <= end_date):
             continue
-        code: ExternalFlowIssueCode | None = None
+        issue_code: ExternalFlowIssueCode | None = None
         if decision.approved_at is None:
-            code = "provenance_current_decision_unapproved"
-        elif decision.decision_payload_sha256 != canonical_decision_payload_sha256(decision):
-            code = "provenance_decision_payload_digest_mismatch"
-        elif not decision_date_basis_matches_source(decision, event):
-            code = "provenance_effective_date_basis_mismatch"
-        elif decision.resolution_kind == "unresolved":
-            code = "provenance_current_decision_unresolved"
-        elif decision.confidence == "provisional":
-            code = "provenance_current_decision_provisional"
-        if code == "provenance_current_decision_unresolved":
-            resolution = resolve_by_rule(
-                session,
-                event,
-                attestation,
-                decision,
-                accounts,
-                window_start=start_date,
-                window_end=end_date,
-            )
+            issue_code = "provenance_current_decision_unapproved"
+        else:
+            digest_key = (decision.decision_key, decision.decision_payload_sha256)
+            if digest_key not in verified_decision_digests:
+                if decision.decision_payload_sha256 != canonical_decision_payload_sha256(decision):
+                    issue_code = "provenance_decision_payload_digest_mismatch"
+                else:
+                    verified_decision_digests.add(digest_key)
+        if issue_code is None:
+            if not decision_date_basis_matches_source(decision, event):
+                issue_code = "provenance_effective_date_basis_mismatch"
+            elif decision.resolution_kind == "unresolved":
+                issue_code = "provenance_current_decision_unresolved"
+            elif decision.confidence == "provisional":
+                issue_code = "provenance_current_decision_provisional"
+        if issue_code == "provenance_current_decision_unresolved":
+            unresolved_triples.append((event, attestation, decision))
+        window_candidates.append(
+            (source_event_id, event, attestation, decision, effective_date, issue_code)
+        )
+
+    resolved_by_rule = (
+        resolve_events_by_rule(
+            session,
+            unresolved_triples,
+            accounts,
+            window_start=start_date,
+            window_end=end_date,
+        )
+        if unresolved_triples
+        else {}
+    )
+
+    target_owners: dict[str, list[str]] = defaultdict(list)
+    for (
+        source_event_id,
+        event,
+        attestation,
+        decision,
+        effective_date,
+        issue_code,
+    ) in window_candidates:
+        if issue_code == "provenance_current_decision_unresolved":
+            resolution = resolved_by_rule.get(source_event_id)
             if resolution is not None:
-                # The record stays on the ordinary transaction path; the
-                # ledger verifies below that it is treated as the rule says.
                 rule_resolutions.append(resolution)
                 continue
-        if code is not None:
+        if issue_code is not None:
             issues.append(
                 ExternalFlowIssue(
-                    code,
+                    issue_code,
                     effective_date,
                     source_event_id,
                     (),
@@ -603,8 +729,6 @@ def _provenance_state(
             continue
         target_id = decision.target_transaction_id
         if target_id is None:
-            # Internal/excluded source events can close without a transaction;
-            # they deliberately contribute no cash flow.
             continue
         target_owners[target_id].append(source_event_id)
         managed_groups[target_id].append(_ManagedDecision(event, attestation, decision))
@@ -630,7 +754,8 @@ def _provenance_state(
         issues.append(
             ExternalFlowIssue(
                 "provenance_transaction_target_conflict",
-                decision.effective_date or _source_event_date(events[source_event_ids[0]][0]),
+                decision.effective_date
+                or _source_event_date(snapshot.events[source_event_ids[0]][0]),
                 target_id,
                 (target_id,),
             )
@@ -640,7 +765,7 @@ def _provenance_state(
             target_id: tuple(sorted(rows, key=lambda row: row.decision.decision_key))
             for target_id, rows in managed_groups.items()
         },
-        all_target_ids,
+        snapshot.all_target_ids,
         tuple(issues),
         tuple(rule_resolutions),
     )
@@ -1054,35 +1179,328 @@ def _rule_resolution_mismatches(
     return issues
 
 
-def effective_transaction_classifications(
+def _batch_verify_attestations(
     session: Session,
-    transactions: tuple[InvestmentTransaction, ...],
+    attestations: dict[int, CashFlowSourceAttestation],
+    verified_event_sets: set[tuple[int, str, int]],
+    invalid_attestation_ids: set[int],
+) -> None:
+    """Batch-verify event-set SHA-256 digests for a set of candidate attestations."""
+    to_check = [
+        att
+        for att_id, att in attestations.items()
+        if att.source_event_set_sha256 is not None and att_id not in invalid_attestation_ids
+    ]
+    if not to_check:
+        return
+    check_ids = sorted(att.attestation_id for att in to_check)
+    hashes_by_att: dict[int, dict[str, str]] = defaultdict(dict)
+    for idx in range(0, len(check_ids), 900):
+        chunk = check_ids[idx : idx + 900]
+        for att_id, ev_id, row_sha in session.execute(
+            select(
+                CashFlowSourceEvent.attestation_id,
+                CashFlowSourceEvent.source_event_id,
+                CashFlowSourceEvent.source_row_sha256,
+            ).where(CashFlowSourceEvent.attestation_id.in_(chunk))
+        ).all():
+            hashes_by_att[att_id][ev_id] = row_sha
+        for att_id, ev_id, row_sha in session.execute(
+            select(
+                CashFlowSourceAttestationEventLink.attestation_id,
+                CashFlowSourceEvent.source_event_id,
+                CashFlowSourceEvent.source_row_sha256,
+            )
+            .join(
+                CashFlowSourceEvent,
+                CashFlowSourceEvent.source_event_id
+                == CashFlowSourceAttestationEventLink.source_event_id,
+            )
+            .where(CashFlowSourceAttestationEventLink.attestation_id.in_(chunk))
+        ).all():
+            hashes_by_att[att_id][ev_id] = row_sha
+    import hashlib
+    import json
+
+    for att in to_check:
+        att_id = att.attestation_id
+        ev_hashes = hashes_by_att.get(att_id, {})
+        event_set_key = (att_id, att.source_event_set_sha256 or "", len(ev_hashes))
+        if event_set_key in verified_event_sets:
+            continue
+        encoded = json.dumps(
+            sorted(ev_hashes.values()),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        if att.source_event_set_sha256 != digest:
+            invalid_attestation_ids.add(att_id)
+        else:
+            verified_event_sets.add(event_set_key)
+
+
+def _verify_attestation_event_set_sha256(
+    session: Session,
+    attestation: CashFlowSourceAttestation,
+    verified_event_sets: set[tuple[int, str, int]],
+    invalid_attestation_ids: set[int],
+) -> bool:
+    """Verify one attestation's event-set SHA-256 lazily for page-scoped lookups."""
+    if attestation.source_event_set_sha256 is None:
+        return True
+    att_id = attestation.attestation_id
+    if att_id in invalid_attestation_ids:
+        return False
+    _batch_verify_attestations(
+        session, {att_id: attestation}, verified_event_sets, invalid_attestation_ids
+    )
+    return att_id not in invalid_attestation_ids
+
+
+def effective_transaction_classifications_for_page(
+    session: Session,
+    transactions: Sequence[InvestmentTransaction],
     *,
     account_ids: frozenset[int],
 ) -> dict[str, str | None]:
-    """Project transaction rows through the canonical cash-flow authority.
+    """Page-scoped canonical classification matching ``build_external_flow_ledger``.
 
-    Provenance decisions can supersede the legacy override/name/subtype rules,
-    including by excluding a row or withholding it after failed validation.
-    Build the same ledger consumed by performance over the full persisted date
-    domain, then use heuristics only for transactions that have never been
-    provenance-managed.
+    Queries only overrides, decisions, source events, and attestations linked
+    to ``transactions`` instead of scanning and hashing the full multi-year
+    provenance history for a single paginated view.
     """
     if not transactions:
         return {}
-    ledger = build_external_flow_ledger(
-        session,
-        date.min,
-        date.max,
-        account_ids=account_ids,
+    tx_by_id = {tx.plaid_investment_transaction_id: tx for tx in transactions}
+    page_ids = sorted(tx_by_id.keys())
+
+    overrides: dict[str, str] = {}
+    target_decisions: list[CashFlowReconciliationDecision] = []
+    record_events: list[CashFlowSourceEvent] = []
+    for idx in range(0, len(page_ids), 900):
+        chunk = page_ids[idx : idx + 900]
+        for ov in session.scalars(
+            select(TransactionOverride).where(
+                TransactionOverride.plaid_investment_transaction_id.in_(chunk)
+            )
+        ).all():
+            overrides[ov.plaid_investment_transaction_id] = ov.classification
+        target_decisions.extend(
+            session.scalars(
+                select(CashFlowReconciliationDecision).where(
+                    CashFlowReconciliationDecision.target_transaction_id.in_(chunk)
+                )
+            ).all()
+        )
+        record_events.extend(
+            session.scalars(
+                select(CashFlowSourceEvent).where(CashFlowSourceEvent.source_record_id.in_(chunk))
+            ).all()
+        )
+
+    page_event_ids = sorted(
+        {d.source_event_id for d in target_decisions} | {e.source_event_id for e in record_events}
     )
-    canonical = dict(ledger.provenance_transaction_classifications)
-    for resolution in ledger.rule_resolutions:
-        canonical.setdefault(resolution.record_transaction_id, resolution.classification)
-    managed_ids = ledger.provenance_target_ids | frozenset(
-        resolution.record_transaction_id for resolution in ledger.rule_resolutions
+    if not page_event_ids or not account_ids:
+        return {
+            tx.plaid_investment_transaction_id: effective_classification(
+                tx.type,
+                tx.subtype,
+                overrides.get(tx.plaid_investment_transaction_id),
+                amount=Decimal(tx.amount or 0),
+                name=tx.name,
+            )
+            for tx in transactions
+        }
+
+    memberships_by_event: dict[
+        str, dict[int, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
+    ] = defaultdict(dict)
+    for idx in range(0, len(page_event_ids), 900):
+        chunk = page_event_ids[idx : idx + 900]
+        for event, attestation in session.execute(
+            select(CashFlowSourceEvent, CashFlowSourceAttestation)
+            .join(
+                CashFlowSourceAttestation,
+                CashFlowSourceAttestation.attestation_id == CashFlowSourceEvent.attestation_id,
+            )
+            .where(CashFlowSourceEvent.source_event_id.in_(chunk))
+            .where(CashFlowSourceAttestation.account_id.in_(account_ids))
+        ).all():
+            memberships_by_event[event.source_event_id][attestation.attestation_id] = (
+                event,
+                attestation,
+            )
+        for event, attestation in session.execute(
+            select(CashFlowSourceEvent, CashFlowSourceAttestation)
+            .join(
+                CashFlowSourceAttestationEventLink,
+                CashFlowSourceAttestationEventLink.source_event_id
+                == CashFlowSourceEvent.source_event_id,
+            )
+            .join(
+                CashFlowSourceAttestation,
+                CashFlowSourceAttestation.attestation_id
+                == CashFlowSourceAttestationEventLink.attestation_id,
+            )
+            .where(CashFlowSourceEvent.source_event_id.in_(chunk))
+            .where(CashFlowSourceAttestation.account_id.in_(account_ids))
+        ).all():
+            memberships_by_event[event.source_event_id][attestation.attestation_id] = (
+                event,
+                attestation,
+            )
+
+    in_scope_event_ids = sorted(memberships_by_event.keys())
+    if not in_scope_event_ids:
+        return {
+            tx.plaid_investment_transaction_id: effective_classification(
+                tx.type,
+                tx.subtype,
+                overrides.get(tx.plaid_investment_transaction_id),
+                amount=Decimal(tx.amount or 0),
+                name=tx.name,
+            )
+            for tx in transactions
+        }
+
+    all_decisions: list[CashFlowReconciliationDecision] = []
+    for idx in range(0, len(in_scope_event_ids), 900):
+        chunk = in_scope_event_ids[idx : idx + 900]
+        all_decisions.extend(
+            session.scalars(
+                select(CashFlowReconciliationDecision).where(
+                    CashFlowReconciliationDecision.source_event_id.in_(chunk)
+                )
+            ).all()
+        )
+    provenance_target_ids = frozenset(
+        d.target_transaction_id
+        for d in all_decisions
+        if d.target_transaction_id is not None and d.target_transaction_id in tx_by_id
     )
-    overrides = load_transaction_overrides(session)
+    current_by_event: dict[str, list[CashFlowReconciliationDecision]] = defaultdict(list)
+    for d in all_decisions:
+        if d.superseded_at is None:
+            current_by_event[d.source_event_id].append(d)
+
+    cache = get_session_cache(session)
+    verified_decision_digests: set[tuple[str, str]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_decision_digests"), set()
+    )
+    verified_event_sets: set[tuple[int, str, int]] = cache.setdefault(
+        ("cashflow_source_coverage", "verified_event_sets"), set()
+    )
+    invalid_attestation_ids: set[int] = set()
+
+    # Pre-batch the lowest active attestation per event in 2 bulk SQL queries;
+    # only fall back to later active attestations if the first fails tamper check.
+    ordered_active_by_event: dict[
+        str, list[tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
+    ] = {}
+    first_candidates: dict[int, CashFlowSourceAttestation] = {}
+    for source_event_id, memberships in memberships_by_event.items():
+        ordered_active = sorted(
+            (
+                m
+                for m in memberships.values()
+                if m[1].superseded_at is None and m[1].superseded_by_attestation_id is None
+            ),
+            key=lambda m: m[1].attestation_id,
+        )
+        ordered_active_by_event[source_event_id] = ordered_active
+        if ordered_active:
+            first_att = ordered_active[0][1]
+            first_candidates[first_att.attestation_id] = first_att
+    _batch_verify_attestations(
+        session, first_candidates, verified_event_sets, invalid_attestation_ids
+    )
+
+    selected_events: dict[str, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]] = {}
+    for source_event_id, ordered_active in ordered_active_by_event.items():
+        chosen: tuple[CashFlowSourceEvent, CashFlowSourceAttestation] | None = None
+        for idx_att, (event, attestation) in enumerate(ordered_active):
+            if idx_att == 0:
+                if attestation.attestation_id not in invalid_attestation_ids:
+                    chosen = (event, attestation)
+                    break
+            elif _verify_attestation_event_set_sha256(
+                session, attestation, verified_event_sets, invalid_attestation_ids
+            ):
+                chosen = (event, attestation)
+                break
+        if chosen is not None:
+            selected_events[source_event_id] = chosen
+
+    unresolved_triples: list[
+        tuple[CashFlowSourceEvent, CashFlowSourceAttestation, CashFlowReconciliationDecision]
+    ] = []
+    managed_groups: dict[str, list[_ManagedDecision]] = defaultdict(list)
+    for source_event_id, (event, attestation) in selected_events.items():
+        current = current_by_event.get(source_event_id, ())
+        if len(current) != 1:
+            continue
+        decision = current[0]
+        if decision.approved_at is None:
+            continue
+        digest_key = (decision.decision_key, decision.decision_payload_sha256)
+        if digest_key not in verified_decision_digests:
+            if decision.decision_payload_sha256 != canonical_decision_payload_sha256(decision):
+                continue
+            verified_decision_digests.add(digest_key)
+        if not decision_date_basis_matches_source(decision, event):
+            continue
+        if decision.resolution_kind == "unresolved":
+            unresolved_triples.append((event, attestation, decision))
+            continue
+        if decision.confidence == "provisional":
+            continue
+        target_id = decision.target_transaction_id
+        if target_id is not None and target_id in tx_by_id:
+            managed_groups[target_id].append(_ManagedDecision(event, attestation, decision))
+
+    rule_resolved_map = (
+        resolve_events_by_rule(session, unresolved_triples, account_ids)
+        if unresolved_triples
+        else {}
+    )
+    canonical: dict[str, str] = {}
+    for target_id, group in managed_groups.items():
+        if len(group) > 1:
+            economic_keys = {
+                (
+                    row.attestation.account_id,
+                    row.event.currency,
+                    row.decision.effective_date,
+                    row.decision.classification,
+                    row.decision.signed_external_amount,
+                )
+                for row in group
+            }
+            if len(economic_keys) > 1:
+                continue
+        tx = tx_by_id[target_id]
+        if any(tx.account_id != row.attestation.account_id for row in group):
+            continue
+        if any(tx.currency != row.event.currency for row in group):
+            continue
+        if any(
+            row.decision.effective_date_basis == "provider_posting"
+            and row.decision.effective_date != tx.date
+            for row in group
+        ):
+            continue
+        canonical[target_id] = cast(str, group[0].decision.classification)
+
+    rule_record_ids: set[str] = set()
+    for resolution in rule_resolved_map.values():
+        if resolution.record_transaction_id in tx_by_id:
+            rule_record_ids.add(resolution.record_transaction_id)
+            canonical.setdefault(resolution.record_transaction_id, resolution.classification)
+
+    managed_ids = provenance_target_ids | frozenset(rule_record_ids)
     return {
         transaction.plaid_investment_transaction_id: (
             canonical.get(transaction.plaid_investment_transaction_id)
@@ -1097,6 +1515,18 @@ def effective_transaction_classifications(
         )
         for transaction in transactions
     }
+
+
+def effective_transaction_classifications(
+    session: Session,
+    transactions: tuple[InvestmentTransaction, ...],
+    *,
+    account_ids: frozenset[int],
+) -> dict[str, str | None]:
+    """Project transaction rows through the canonical cash-flow authority."""
+    return effective_transaction_classifications_for_page(
+        session, transactions, account_ids=account_ids
+    )
 
 
 def _synthesized_share_transfer_entries(
@@ -1129,9 +1559,12 @@ def _synthesized_share_transfer_entries(
         .where(Price.date >= earliest)
         .where(Price.date <= end_date)
     ).all()
-    prices: dict[int, dict[date, Decimal]] = defaultdict(dict)
+    prices_raw: dict[int, dict[date, Decimal]] = defaultdict(dict)
     for security_id, price_date, close in price_rows:
-        prices[security_id][price_date] = Decimal(close)
+        prices_raw[security_id][price_date] = Decimal(close)
+    prices: dict[int, SortedPriceSeries] = {
+        sid: SortedPriceSeries.from_mapping(series) for sid, series in prices_raw.items()
+    }
 
     split_factors = load_split_factors(session, security_ids)
     out: list[ExternalFlowEntry] = []
@@ -1182,15 +1615,12 @@ def _synthesized_share_transfer_entries(
 
         price_candidates: list[tuple[date, int, Decimal]] = []
         for security_id in {component.security_id for component in group}:
-            available_prices = prices.get(security_id, {})
-            usable_dates = [
-                price_date
-                for price_date in available_prices
-                if flow_date - timedelta(days=14) <= price_date <= flow_date
-            ]
-            if usable_dates:
-                price_date = max(usable_dates)
-                price_candidates.append((price_date, security_id, available_prices[price_date]))
+            sorted_series = prices.get(security_id)
+            if sorted_series is None:
+                continue
+            entry = sorted_series.last_known_entry_on_or_before(flow_date)
+            if entry is not None and (flow_date - entry[0]).days <= 14:
+                price_candidates.append((entry[0], security_id, entry[1]))
         if not price_candidates:
             component_ids = tuple(sorted(component.transaction_id for component in group))
             issues.append(

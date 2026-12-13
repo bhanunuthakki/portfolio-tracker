@@ -24,7 +24,7 @@ from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
@@ -168,6 +168,8 @@ def contract_trades(session: Session, account_id: int, symbol: str) -> list[Opti
         select(InvestmentTransaction, Security.ticker)
         .join(Security, Security.security_id == InvestmentTransaction.security_id)
         .where(InvestmentTransaction.account_id == account_id)
+        .where(Security.ticker.is_not(None))
+        .where(func.replace(Security.ticker, " ", "") == symbol)
     ).all()
     return [
         OptionTrade(
