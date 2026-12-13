@@ -323,15 +323,10 @@ def list_brokerage_authorizations(
     return out
 
 
-def list_user_accounts(
+def list_all_user_accounts(
     creds: SnapTradeUserCredentials,
-    authorization_id: str | None = None,
-) -> list[tuple[str, PlaidAccount]]:
-    """Return [(snaptrade_account_id, normalized_account), ...].
-
-    If `authorization_id` is provided, only accounts under that connection
-    are returned.
-    """
+) -> dict[str, list[tuple[str, PlaidAccount]]]:
+    """Fetch all accounts for ``creds`` in one API call, grouped by authorization_id."""
     try:
         response = get_client().account_information.list_user_accounts(
             user_id=creds.user_id, user_secret=creds.user_secret
@@ -342,26 +337,37 @@ def list_user_accounts(
         raise ProviderDeliveryError("SnapTrade account list request failed") from None
     body = _body(response)
     rows = _snaptrade_list_payload(body, label="account")
-    out: list[tuple[str, PlaidAccount]] = []
+    grouped: dict[str, list[tuple[str, PlaidAccount]]] = {}
     for index, raw in enumerate(rows):
         if not isinstance(raw, Mapping):
             raise ProviderPayloadError(
                 f"SnapTrade account payload failed validation at offset {index}"
             )
         raw = dict(cast("Mapping[str, Any]", raw))
-        if (
-            authorization_id is not None
-            and str(raw.get("brokerage_authorization", "")) != authorization_id
-        ):
-            continue
+        auth_id = str(raw.get("brokerage_authorization", ""))
         try:
             account_id = str(raw["id"])
-            out.append((account_id, _account_from_snaptrade(raw)))
+            grouped.setdefault(auth_id, []).append((account_id, _account_from_snaptrade(raw)))
         except Exception:
             raise ProviderPayloadError(
                 f"SnapTrade account payload failed validation at offset {index}"
             ) from None
-    return out
+    return grouped
+
+
+def list_user_accounts(
+    creds: SnapTradeUserCredentials,
+    authorization_id: str | None = None,
+) -> list[tuple[str, PlaidAccount]]:
+    """Return [(snaptrade_account_id, normalized_account), ...].
+
+    If `authorization_id` is provided, only accounts under that connection
+    are returned.
+    """
+    grouped = list_all_user_accounts(creds)
+    if authorization_id is not None:
+        return grouped.get(authorization_id, [])
+    return [pair for pairs in grouped.values() for pair in pairs]
 
 
 def get_holdings(

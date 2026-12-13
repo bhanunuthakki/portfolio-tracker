@@ -28,6 +28,7 @@ Run manually:
 
 from __future__ import annotations
 
+import contextlib
 import json
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -42,20 +43,26 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.models import (
+    Account,
     HoldingSnapshot,
     InvestmentTransaction,
+    Item,
     Price,
     PriceAdjustmentBasis,
     PriceSource,
     Security,
+    StockSplit,
     TickerOverride,
 )
+from portfolio_tracker.services.option_contracts import option_from_occ
 
 _STOOQ_URL = "https://stooq.com/q/d/l/"
 _STOOQ_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 # daily_refresh runs under a 30-minute task limit. This budget leaves time for
 # the steps after prices.
 DAILY_TIME_BUDGET_SECONDS = 600.0
+_YFINANCE_BATCH_SIZE = 50
+_SPLIT_BACKFILL_FLOOR = date(2000, 1, 1)
 
 
 class _StooqUnreachableError(Exception):
@@ -75,20 +82,106 @@ def run(
     use_stooq = True
     with SessionLocal() as session:
         targets = _securities_to_price(session, start_date, end_date)
-        for position, (security, ticker) in enumerate(targets):
-            if deadline is not None and monotonic() >= deadline:
-                by_source["deferred"] = len(targets) - position
-                break
-            try:
-                history, source, adjustment_basis = _fetch_history(
-                    ticker, start_date, end_date, use_stooq=use_stooq
+        use_batch = (
+            _yfinance_history is _DEFAULT_YFINANCE_HISTORY
+            and yf.Ticker is _DEFAULT_YF_TICKER
+            and len(targets) > 1
+        )
+        if use_batch:
+            rows_written = _run_batched(
+                session,
+                targets,
+                start_date,
+                end_date,
+                deadline=deadline,
+                by_source=by_source,
+            )
+        else:
+            for position, (security, ticker) in enumerate(targets):
+                if deadline is not None and monotonic() >= deadline:
+                    by_source["deferred"] = len(targets) - position
+                    break
+                try:
+                    history, source, adjustment_basis = _fetch_history(
+                        ticker, start_date, end_date, use_stooq=use_stooq
+                    )
+                except _StooqUnreachableError:
+                    use_stooq = False
+                    history, source = {}, "none"
+                    adjustment_basis = PriceAdjustmentBasis.UNKNOWN.value
+                by_source[source] = by_source.get(source, 0) + 1
+                if not history:
+                    continue
+                rows_written += _write_history(
+                    session,
+                    security,
+                    history,
+                    source=source,
+                    adjustment_basis=adjustment_basis,
                 )
-            except _StooqUnreachableError:
-                use_stooq = False
-                history, source = {}, "none"
-                adjustment_basis = PriceAdjustmentBasis.UNKNOWN.value
+                session.commit()
+    return rows_written, by_source
+
+
+def _run_batched(
+    session: Session,
+    targets: list[tuple[Security, str]],
+    start_date: date,
+    end_date: date,
+    *,
+    deadline: float | None,
+    by_source: dict[str, int],
+) -> int:
+    rows_written = 0
+    use_stooq = True
+    total = len(targets)
+    for chunk_start in range(0, total, _YFINANCE_BATCH_SIZE):
+        if deadline is not None and monotonic() >= deadline:
+            by_source["deferred"] = total - chunk_start
+            break
+        chunk = targets[chunk_start : chunk_start + _YFINANCE_BATCH_SIZE]
+        unique_tickers = list(dict.fromkeys(ticker for _, ticker in chunk))
+        batched_prices, batched_splits = _yfinance_batch_download(
+            unique_tickers, start_date, end_date
+        )
+        for offset, (security, ticker) in enumerate(chunk):
+            if deadline is not None and monotonic() >= deadline:
+                by_source["deferred"] = total - (chunk_start + offset)
+                return rows_written
+            detected_splits = batched_splits.get(ticker, {})
+            new_splits_added = (
+                _upsert_detected_splits(session, security.security_id, detected_splits)
+                if detected_splits
+                else 0
+            )
+            history = batched_prices.get(ticker, {})
+            source = PriceSource.YFINANCE.value
+            adjustment_basis = PriceAdjustmentBasis.SPLIT_ADJUSTED.value
+            if new_splits_added > 0 and start_date > _SPLIT_BACKFILL_FLOOR:
+                widened = _yfinance_history(ticker, _SPLIT_BACKFILL_FLOOR, end_date)
+                if widened:
+                    history = widened
+            if not history:
+                if use_stooq and not _is_occ_option(ticker):
+                    try:
+                        stooq_history = _stooq_history(ticker, start_date, end_date)
+                    except _StooqUnreachableError:
+                        use_stooq = False
+                        stooq_history = {}
+                    if stooq_history:
+                        history = stooq_history
+                        source = PriceSource.STOOQ.value
+                        adjustment_basis = PriceAdjustmentBasis.UNKNOWN.value
+                    else:
+                        source = "none"
+                        adjustment_basis = PriceAdjustmentBasis.UNKNOWN.value
+                else:
+                    source = "none"
+                    adjustment_basis = PriceAdjustmentBasis.UNKNOWN.value
             by_source[source] = by_source.get(source, 0) + 1
             if not history:
+                if new_splits_added > 0:
+                    session.commit()
                 continue
             rows_written += _write_history(
                 session,
@@ -98,7 +191,7 @@ def run(
                 adjustment_basis=adjustment_basis,
             )
             session.commit()
-    return rows_written, by_source
+    return rows_written
 
 
 def _securities_to_price(
@@ -110,12 +203,18 @@ def _securities_to_price(
     position in an account's latest snapshot stays open, even if that account
     stopped syncing, until its option contract expires. Open positions go first.
     """
+    inactive_account_ids = (
+        select(Account.account_id)
+        .join(Item, Account.item_id == Item.item_id)
+        .where(Item.is_data_active.is_(False))
+    )
     latest = (
         select(
             HoldingSnapshot.account_id,
             func.max(HoldingSnapshot.snapshot_date).label("latest_date"),
         )
         .where(HoldingSnapshot.snapshot_date <= end_date)
+        .where(HoldingSnapshot.account_id.not_in(inactive_account_ids))
         .group_by(HoldingSnapshot.account_id)
         .subquery()
     )
@@ -136,10 +235,12 @@ def _securities_to_price(
         select(
             HoldingSnapshot.security_id.label("security_id"),
             HoldingSnapshot.snapshot_date.label("activity_date"),
-        ).where(HoldingSnapshot.quantity != 0),
-        select(InvestmentTransaction.security_id, InvestmentTransaction.date).where(
-            InvestmentTransaction.security_id.is_not(None)
-        ),
+        )
+        .where(HoldingSnapshot.quantity != 0)
+        .where(HoldingSnapshot.account_id.not_in(inactive_account_ids)),
+        select(InvestmentTransaction.security_id, InvestmentTransaction.date)
+        .where(InvestmentTransaction.security_id.is_not(None))
+        .where(InvestmentTransaction.account_id.not_in(inactive_account_ids)),
     ).subquery()
     active_ids = set(
         session.scalars(
@@ -177,6 +278,10 @@ def _option_expired_before(security: Security, start_date: date) -> bool:
     return isinstance(expiration, str) and date.fromisoformat(expiration) < start_date
 
 
+def _is_occ_option(ticker: str) -> bool:
+    return option_from_occ(ticker.strip().upper()) is not None
+
+
 def _fetch_history(
     ticker: str, start_date: date, end_date: date, *, use_stooq: bool = True
 ) -> tuple[dict[date, Decimal], str, str]:
@@ -188,11 +293,104 @@ def _fetch_history(
             PriceSource.YFINANCE.value,
             PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
         )
-    if use_stooq:
+    if use_stooq and not _is_occ_option(ticker):
         history = _stooq_history(ticker, start_date, end_date)
         if history:
             return history, PriceSource.STOOQ.value, PriceAdjustmentBasis.UNKNOWN.value
     return {}, "none", PriceAdjustmentBasis.UNKNOWN.value
+
+
+def _extract_ticker_bars_and_splits(
+    frame: Any,
+) -> tuple[dict[date, Decimal], dict[date, Decimal]]:
+    if frame is None or getattr(frame, "empty", True):
+        return {}, {}
+    prices: dict[date, Decimal] = {}
+    splits: dict[date, Decimal] = {}
+    for ts, row in frame.iterrows():
+        bar_date = ts.date() if hasattr(ts, "date") else ts
+        close = row.get("Close")
+        if close is not None and not _is_nan(close):
+            with contextlib.suppress(InvalidOperation, ValueError):
+                prices[bar_date] = Decimal(str(close))
+        raw_split = row.get("Stock Splits")
+        if raw_split is not None and not _is_nan(raw_split):
+            try:
+                ratio = Decimal(str(raw_split))
+            except (InvalidOperation, ValueError):
+                ratio = Decimal(0)
+            if ratio > 0:
+                splits[bar_date] = ratio
+    return prices, splits
+
+
+def _yfinance_batch_download(
+    tickers: list[str],
+    start_date: date,
+    end_date: date,
+) -> tuple[dict[str, dict[date, Decimal]], dict[str, dict[date, Decimal]]]:
+    if not tickers:
+        return {}, {}
+    try:
+        frame: Any = yf.download(
+            tickers,
+            start=start_date.isoformat(),
+            end=(end_date + timedelta(days=1)).isoformat(),
+            auto_adjust=False,
+            actions=True,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
+    except Exception:
+        return {}, {}
+    if frame is None or getattr(frame, "empty", True):
+        return {}, {}
+    prices_by_ticker: dict[str, dict[date, Decimal]] = {}
+    splits_by_ticker: dict[str, dict[date, Decimal]] = {}
+    columns: Any = getattr(frame, "columns", None)
+    if columns is not None and getattr(columns, "nlevels", 1) >= 2:
+        top_level = set(columns.get_level_values(0))
+        for ticker in tickers:
+            if ticker not in top_level:
+                continue
+            sub: Any = frame[ticker]
+            prices, splits = _extract_ticker_bars_and_splits(sub)
+            if prices:
+                prices_by_ticker[ticker] = prices
+            if splits:
+                splits_by_ticker[ticker] = splits
+    elif len(tickers) == 1:
+        prices, splits = _extract_ticker_bars_and_splits(frame)
+        if prices:
+            prices_by_ticker[tickers[0]] = prices
+        if splits:
+            splits_by_ticker[tickers[0]] = splits
+    return prices_by_ticker, splits_by_ticker
+
+
+def _upsert_detected_splits(
+    session: Session,
+    security_id: int,
+    detected_splits: dict[date, Decimal],
+) -> int:
+    if not detected_splits:
+        return 0
+    existing_by_date = {
+        row.split_date: row
+        for row in session.scalars(select(StockSplit).where(StockSplit.security_id == security_id))
+    }
+    added = 0
+    for split_date, ratio in detected_splits.items():
+        if ratio <= 0:
+            continue
+        existing = existing_by_date.get(split_date)
+        if existing is not None:
+            existing.ratio = ratio
+            continue
+        session.add(StockSplit(security_id=security_id, split_date=split_date, ratio=ratio))
+        added += 1
+    return added
 
 
 def _yfinance_history(ticker: str, start_date: date, end_date: date) -> dict[date, Decimal]:
@@ -214,6 +412,10 @@ def _yfinance_history(ticker: str, start_date: date, end_date: date) -> dict[dat
             continue
         out[bar_date] = Decimal(str(close))
     return out
+
+
+_DEFAULT_YFINANCE_HISTORY = _yfinance_history
+_DEFAULT_YF_TICKER = yf.Ticker
 
 
 def _stooq_history(ticker: str, start_date: date, end_date: date) -> dict[date, Decimal]:
@@ -272,13 +474,26 @@ def _write_history(
     Never downgrades an existing eligible yfinance split-adjusted positive close
     with a fallback Stooq/unknown row.
     """
+    if not history:
+        return 0
     incoming_is_eligible = (
         source == PriceSource.YFINANCE.value
         and adjustment_basis == PriceAdjustmentBasis.SPLIT_ADJUSTED.value
     )
-    rows_written = 0
+    min_date = min(history)
+    max_date = max(history)
+    existing_by_date = {
+        row.date: row
+        for row in session.scalars(
+            select(Price)
+            .where(Price.security_id == security.security_id)
+            .where(Price.date >= min_date)
+            .where(Price.date <= max_date)
+        )
+    }
+    new_rows: list[Price] = []
     for bar_date, close in history.items():
-        existing = session.get(Price, (security.security_id, bar_date))
+        existing = existing_by_date.get(bar_date)
         if existing is not None:
             if existing.is_position_price_trade_eligible and not (
                 incoming_is_eligible and close > 0
@@ -288,7 +503,7 @@ def _write_history(
             existing.source = source
             existing.adjustment_basis = adjustment_basis
             continue
-        session.add(
+        new_rows.append(
             Price(
                 security_id=security.security_id,
                 date=bar_date,
@@ -297,8 +512,9 @@ def _write_history(
                 adjustment_basis=adjustment_basis,
             )
         )
-        rows_written += 1
-    return rows_written
+    if new_rows:
+        session.add_all(new_rows)
+    return len(new_rows)
 
 
 def _is_nan(value: object) -> bool:

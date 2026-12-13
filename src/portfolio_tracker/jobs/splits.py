@@ -21,7 +21,58 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import SessionLocal
-from portfolio_tracker.models import Security, StockSplit, TickerOverride
+from portfolio_tracker.models import (
+    Account,
+    HoldingSnapshot,
+    InvestmentTransaction,
+    Item,
+    Security,
+    StockSplit,
+    TickerOverride,
+)
+from portfolio_tracker.services.option_contracts import option_from_occ
+
+
+def _inactive_only_security_ids(session: Session) -> set[int]:
+    """Security IDs observed ONLY on inactive (`is_data_active=False`) accounts."""
+    inactive_account_ids = set(
+        session.scalars(
+            select(Account.account_id)
+            .join(Item, Account.item_id == Item.item_id)
+            .where(Item.is_data_active.is_(False))
+        )
+    )
+    if not inactive_account_ids:
+        return set()
+    active_sids = set(
+        session.scalars(
+            select(HoldingSnapshot.security_id)
+            .where(HoldingSnapshot.account_id.not_in(inactive_account_ids))
+            .distinct()
+        )
+    ) | set(
+        session.scalars(
+            select(InvestmentTransaction.security_id)
+            .where(InvestmentTransaction.security_id.is_not(None))
+            .where(InvestmentTransaction.account_id.not_in(inactive_account_ids))
+            .distinct()
+        )
+    )
+    inactive_sids = set(
+        session.scalars(
+            select(HoldingSnapshot.security_id)
+            .where(HoldingSnapshot.account_id.in_(inactive_account_ids))
+            .distinct()
+        )
+    ) | set(
+        session.scalars(
+            select(InvestmentTransaction.security_id)
+            .where(InvestmentTransaction.security_id.is_not(None))
+            .where(InvestmentTransaction.account_id.in_(inactive_account_ids))
+            .distinct()
+        )
+    )
+    return {sid for sid in inactive_sids if sid is not None and sid not in active_sids}
 
 
 def run() -> int:
@@ -31,6 +82,7 @@ def run() -> int:
             ov.security_id: ov.ticker
             for ov in session.execute(select(TickerOverride)).scalars().all()
         }
+        inactive_only_sids = _inactive_only_security_ids(session)
         securities = (
             session.execute(
                 select(Security).where(Security.is_cash_equivalent == False)  # noqa: E712
@@ -39,8 +91,10 @@ def run() -> int:
             .all()
         )
         for security in securities:
+            if security.security_id in inactive_only_sids:
+                continue
             ticker = override_map.get(security.security_id) or security.ticker
-            if ticker is None:
+            if ticker is None or option_from_occ(ticker.strip().upper()) is not None:
                 continue
             rows_written += _fetch_one(session, security.security_id, ticker)
         session.commit()
@@ -55,7 +109,11 @@ def _fetch_one(session: Session, security_id: int, ticker: str) -> int:
         items = list(cast(Any, splits.items()))
     except Exception:  # yfinance raises a variety of exceptions / odd shapes
         return 0
-    written = 0
+    existing_by_date = {
+        row.split_date: row
+        for row in session.scalars(select(StockSplit).where(StockSplit.security_id == security_id))
+    }
+    new_rows: list[StockSplit] = []
     for ts, ratio in items:
         split_date = ts.date() if hasattr(ts, "date") else ts
         try:
@@ -64,13 +122,14 @@ def _fetch_one(session: Session, security_id: int, ticker: str) -> int:
             continue
         if ratio_dec <= 0:
             continue
-        existing = session.get(StockSplit, (security_id, split_date))
+        existing = existing_by_date.get(split_date)
         if existing is not None:
             existing.ratio = ratio_dec
             continue
-        session.add(StockSplit(security_id=security_id, split_date=split_date, ratio=ratio_dec))
-        written += 1
-    return written
+        new_rows.append(StockSplit(security_id=security_id, split_date=split_date, ratio=ratio_dec))
+    if new_rows:
+        session.add_all(new_rows)
+    return len(new_rows)
 
 
 def main() -> None:

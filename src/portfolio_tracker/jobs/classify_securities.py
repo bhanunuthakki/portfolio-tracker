@@ -179,8 +179,13 @@ def _classification_for(
     return (None, None)
 
 
+_REGION_UNAVAILABLE_NOTE = "auto:region_unavailable"
+
+
 def _needs_repair(row: SecurityClassification) -> bool:
-    """Whether an auto row still has unresolved region metadata."""
+    """Whether an auto row still has unresolved region metadata worth retrying."""
+    if row.notes == _REGION_UNAVAILABLE_NOTE or row.sector == "Crypto":
+        return False
     return row.region is None or row.region == "Unknown"
 
 
@@ -190,8 +195,9 @@ def classify_securities(
     """Classify every security in the DB. Mutates the session; caller commits.
 
     `only_missing=True` skips complete rows (the daily path) while repairing
-    auto rows whose `region` is still missing/Unknown. Manual rows are never
-    overwritten. Returns per-outcome counts.
+    auto rows whose `region` is still missing/Unknown once before stamping
+    `auto:region_unavailable` so daily runs do not re-hit yfinance perpetually.
+    Manual rows are never overwritten. Returns per-outcome counts.
     """
     counts = {"classified": 0, "skipped_manual": 0, "no_data": 0}
     existing = {
@@ -229,6 +235,13 @@ def classify_securities(
             counts["no_data"] += 1
             continue
 
+        unresolved_region = region in (None, "Unknown")
+        auto_note = (
+            _REGION_UNAVAILABLE_NOTE
+            if only_missing and unresolved_region and asset_type is not AssetType.CRYPTO
+            else None
+        )
+
         if row is None:
             session.add(
                 SecurityClassification(
@@ -236,14 +249,18 @@ def classify_securities(
                     sector=sector,
                     region=region,
                     source="auto",
+                    notes=auto_note,
                 )
             )
         else:
             if only_missing and (row.sector, row.region) == (sector, region):
+                if auto_note is not None and row.notes != auto_note:
+                    row.notes = auto_note
                 continue
             row.sector = sector
             row.region = region
             row.source = "auto"
+            row.notes = auto_note
         counts["classified"] += 1
     return counts
 

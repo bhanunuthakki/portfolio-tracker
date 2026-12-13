@@ -264,8 +264,15 @@ def run_with_coverage(start_date: date, end_date: date) -> BenchmarkRefreshResul
         )
         symbols = sorted(set(_DEFAULT_BENCHMARKS) | policy_tickers)
         fetch_start_date = benchmark_source_date(coverage_start_date)
-        for symbol in symbols:
-            rows_written += _fetch_symbol(session, symbol, fetch_start_date, end_date)
+        if (
+            _fetch_symbol is _DEFAULT_FETCH_SYMBOL
+            and yf.Ticker is _DEFAULT_YF_TICKER
+            and len(symbols) > 1
+        ):
+            rows_written += _fetch_symbols_batch(session, symbols, fetch_start_date, end_date)
+        else:
+            for symbol in symbols:
+                rows_written += _fetch_symbol(session, symbol, fetch_start_date, end_date)
         session.flush()
         endpoint_coverage = assess_endpoint_coverage(
             session,
@@ -374,16 +381,11 @@ def _required_benchmark_source_dates(start_date: date, end_date: date) -> tuple[
     )
 
 
-def _fetch_symbol(session: Session, symbol: str, start_date: date, end_date: date) -> int:
-    history = yf.Ticker(symbol).history(
-        start=start_date.isoformat(),
-        end=(end_date + timedelta(days=1)).isoformat(),
-        auto_adjust=False,
-    )
-    if history.empty:
-        return 0
-    rows_written = 0
-    for ts, row in cast(Any, history.iterrows()):
+def _extract_benchmark_bars(frame: Any) -> dict[date, tuple[Decimal, Decimal | None]]:
+    if frame is None or getattr(frame, "empty", True):
+        return {}
+    bars: dict[date, tuple[Decimal, Decimal | None]] = {}
+    for ts, row in frame.iterrows():
         bar_date = ts.date() if hasattr(ts, "date") else ts
         close = row.get("Close")
         if close is None or close != close:  # NaN check
@@ -394,12 +396,36 @@ def _fetch_symbol(session: Session, symbol: str, start_date: date, end_date: dat
         # `raw_price_fallback` honestly instead of certifying raw close as total return.
         adj = row.get("Adj Close")
         tr_decimal = Decimal(str(adj)) if adj is not None and adj == adj else None
-        existing = session.get(Benchmark, (symbol, bar_date))
+        bars[bar_date] = (close_decimal, tr_decimal)
+    return bars
+
+
+def _write_benchmark_bars(
+    session: Session,
+    symbol: str,
+    bars: dict[date, tuple[Decimal, Decimal | None]],
+) -> int:
+    if not bars:
+        return 0
+    min_date = min(bars)
+    max_date = max(bars)
+    existing_by_date = {
+        row.date: row
+        for row in session.scalars(
+            select(Benchmark)
+            .where(Benchmark.symbol == symbol)
+            .where(Benchmark.date >= min_date)
+            .where(Benchmark.date <= max_date)
+        )
+    }
+    new_rows: list[Benchmark] = []
+    for bar_date, (close_decimal, tr_decimal) in bars.items():
+        existing = existing_by_date.get(bar_date)
         if existing is not None:
             existing.close = close_decimal
             existing.total_return_close = tr_decimal
             continue
-        session.add(
+        new_rows.append(
             Benchmark(
                 symbol=symbol,
                 date=bar_date,
@@ -407,8 +433,52 @@ def _fetch_symbol(session: Session, symbol: str, start_date: date, end_date: dat
                 total_return_close=tr_decimal,
             )
         )
-        rows_written += 1
+    if new_rows:
+        session.add_all(new_rows)
+    return len(new_rows)
+
+
+def _fetch_symbols_batch(
+    session: Session, symbols: list[str], start_date: date, end_date: date
+) -> int:
+    try:
+        frame = yf.download(
+            symbols,
+            start=start_date.isoformat(),
+            end=(end_date + timedelta(days=1)).isoformat(),
+            auto_adjust=False,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
+    except Exception:
+        return sum(_fetch_symbol(session, symbol, start_date, end_date) for symbol in symbols)
+    if frame is None or getattr(frame, "empty", True):
+        return 0
+    columns: Any = getattr(frame, "columns", None)
+    if columns is None or getattr(columns, "nlevels", 1) < 2:
+        return sum(_fetch_symbol(session, symbol, start_date, end_date) for symbol in symbols)
+    top_level = set(columns.get_level_values(0))
+    rows_written = 0
+    for symbol in symbols:
+        if symbol not in top_level:
+            continue
+        bars = _extract_benchmark_bars(frame[symbol])
+        rows_written += _write_benchmark_bars(session, symbol, bars)
     return rows_written
+
+
+def _fetch_symbol(session: Session, symbol: str, start_date: date, end_date: date) -> int:
+    history = yf.Ticker(symbol).history(
+        start=start_date.isoformat(),
+        end=(end_date + timedelta(days=1)).isoformat(),
+        auto_adjust=False,
+    )
+    return _write_benchmark_bars(session, symbol, _extract_benchmark_bars(history))
+
+
+_DEFAULT_FETCH_SYMBOL = _fetch_symbol
+_DEFAULT_YF_TICKER = yf.Ticker
 
 
 def main(

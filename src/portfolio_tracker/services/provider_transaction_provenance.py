@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -399,17 +399,103 @@ def _accounting_transaction(
     return delivered
 
 
+_IN_CLAUSE_CHUNK = 900
+
+
+def _chunked(values: Sequence[str], size: int = _IN_CLAUSE_CHUNK) -> Iterable[Sequence[str]]:
+    for idx in range(0, len(values), size):
+        yield values[idx : idx + size]
+
+
+def _preload_transactions_by_id(
+    session: Session,
+    tx_ids: Sequence[str],
+) -> dict[str, InvestmentTransaction]:
+    unique_ids = list(dict.fromkeys(tx_ids))
+    if not unique_ids:
+        return {}
+    out: dict[str, InvestmentTransaction] = {}
+    for chunk in _chunked(unique_ids):
+        for row in session.scalars(
+            select(InvestmentTransaction).where(
+                InvestmentTransaction.plaid_investment_transaction_id.in_(chunk)
+            )
+        ):
+            out[row.plaid_investment_transaction_id] = row
+    return out
+
+
+def _preload_source_events_by_id(
+    session: Session,
+    event_ids: Sequence[str],
+) -> dict[str, CashFlowSourceEvent]:
+    unique_ids = list(dict.fromkeys(event_ids))
+    if not unique_ids:
+        return {}
+    out: dict[str, CashFlowSourceEvent] = {}
+    for chunk in _chunked(unique_ids):
+        for row in session.scalars(
+            select(CashFlowSourceEvent).where(CashFlowSourceEvent.source_event_id.in_(chunk))
+        ):
+            out[row.source_event_id] = row
+    return out
+
+
+def _preload_current_decisions_by_event(
+    session: Session,
+    event_ids: Sequence[str],
+) -> dict[str, list[CashFlowReconciliationDecision]]:
+    unique_ids = list(dict.fromkeys(event_ids))
+    if not unique_ids:
+        return {}
+    out: dict[str, list[CashFlowReconciliationDecision]] = {}
+    for chunk in _chunked(unique_ids):
+        for row in session.scalars(
+            select(CashFlowReconciliationDecision).where(
+                CashFlowReconciliationDecision.source_event_id.in_(chunk),
+                CashFlowReconciliationDecision.superseded_at.is_(None),
+            )
+        ):
+            out.setdefault(row.source_event_id, []).append(row)
+    return out
+
+
+def _preload_all_decisions_by_event(
+    session: Session,
+    event_ids: Sequence[str],
+) -> dict[str, tuple[CashFlowReconciliationDecision, ...]]:
+    unique_ids = list(dict.fromkeys(event_ids))
+    if not unique_ids:
+        return {}
+    grouped: dict[str, list[CashFlowReconciliationDecision]] = {}
+    for chunk in _chunked(unique_ids):
+        for row in session.scalars(
+            select(CashFlowReconciliationDecision).where(
+                CashFlowReconciliationDecision.source_event_id.in_(chunk)
+            )
+        ):
+            grouped.setdefault(row.source_event_id, []).append(row)
+    return {event_id: tuple(rows) for event_id, rows in grouped.items()}
+
+
 def _event_specs(
     provider: str,
     account_identity_sha256: str,
     transactions: tuple[PlaidInvestmentTransaction, ...],
+    *,
+    pre_dumped_rows: Sequence[dict[str, object]] | None = None,
 ) -> tuple[_EventSpec, ...]:
     events: list[_EventSpec] = []
-    for transaction in transactions:
+    for index, transaction in enumerate(transactions):
         decision = _classify_candidate(transaction)
         if decision is None:
             continue
-        row_sha256 = _digest(transaction.model_dump(mode="json"))
+        payload = (
+            pre_dumped_rows[index]
+            if pre_dumped_rows is not None
+            else transaction.model_dump(mode="json")
+        )
+        row_sha256 = _digest(payload)
         source_event_id = _digest(
             {
                 "identity_version": "provider_source_event.v2",
@@ -560,6 +646,8 @@ def _current_decision_accepts_exact_provider_recapture(
     session: Session,
     event: _EventSpec,
     current: CashFlowReconciliationDecision,
+    *,
+    all_decisions: tuple[CashFlowReconciliationDecision, ...] | None = None,
 ) -> bool:
     """Accept provider state or its exact, verified owner-approved descendant.
 
@@ -579,10 +667,14 @@ def _current_decision_accepts_exact_provider_recapture(
             and current.decision_payload_sha256 == canonical_decision_payload_sha256(current)
         )
 
-    decisions = tuple(
-        session.scalars(
-            select(CashFlowReconciliationDecision).where(
-                CashFlowReconciliationDecision.source_event_id == event.source_event_id
+    decisions = (
+        all_decisions
+        if all_decisions is not None
+        else tuple(
+            session.scalars(
+                select(CashFlowReconciliationDecision).where(
+                    CashFlowReconciliationDecision.source_event_id == event.source_event_id
+                )
             )
         )
     )
@@ -676,20 +768,39 @@ def _existing_capture_matches(
     )
     if {(gap.gap_start, gap.gap_end, gap.reason_code) for gap in stored_gaps} != set(gap_specs):
         return False
+    current_decisions_by_event = _preload_current_decisions_by_event(
+        session, [event.source_event_id for event in events]
+    )
+    needs_lineage: list[tuple[_EventSpec, CashFlowReconciliationDecision]] = []
     for event in events:
-        decisions = tuple(
-            session.scalars(
-                select(CashFlowReconciliationDecision).where(
-                    CashFlowReconciliationDecision.source_event_id == event.source_event_id,
-                    CashFlowReconciliationDecision.superseded_at.is_(None),
-                )
-            )
-        )
+        decisions = current_decisions_by_event.get(event.source_event_id, [])
         if len(decisions) != 1:
             return False
         current = decisions[0]
-        if not _current_decision_accepts_exact_provider_recapture(session, event, current):
+        if current.approved_at is None:
             return False
+        desired_provider = _decision_row(event, current.approved_at)
+        if _decision_matches(current, desired_provider):
+            if not (
+                current.superseded_at is None
+                and current.superseded_by_decision_key is None
+                and current.decision_payload_sha256 == canonical_decision_payload_sha256(current)
+            ):
+                return False
+        else:
+            needs_lineage.append((event, current))
+    if needs_lineage:
+        all_decisions_by_event = _preload_all_decisions_by_event(
+            session, [event.source_event_id for event, _ in needs_lineage]
+        )
+        for event, current in needs_lineage:
+            if not _current_decision_accepts_exact_provider_recapture(
+                session,
+                event,
+                current,
+                all_decisions=all_decisions_by_event.get(event.source_event_id, ()),
+            ):
+                return False
     return True
 
 
@@ -743,14 +854,14 @@ def persist_provider_account_attestation(
     # parents before verifying their exact economics and inserting FK-dependent
     # Source events and decisions.
     session.flush()
+    stored_tx_by_id = _preload_transactions_by_id(
+        session, [tx.plaid_investment_transaction_id for tx in capture.transactions]
+    )
     conflicting_transaction_found = False
     accounting_transactions: list[PlaidInvestmentTransaction] = []
     preserved_description_count = 0
     for transaction in capture.transactions:
-        stored = session.get(
-            InvestmentTransaction,
-            transaction.plaid_investment_transaction_id,
-        )
+        stored = stored_tx_by_id.get(transaction.plaid_investment_transaction_id)
         expected_security_id = _expected_security_id(capture, transaction)
         accounting_transaction = (
             _accounting_transaction(stored, transaction) if stored is not None else transaction
@@ -814,6 +925,7 @@ def persist_provider_account_attestation(
         capture.delivery.provider,
         account_identity_sha256,
         tuple(accounting_transactions),
+        pre_dumped_rows=normalized_rows if preserved_description_count == 0 else None,
     )
     unresolved_gap_dates = tuple(
         sorted(
@@ -934,69 +1046,112 @@ def persist_provider_account_attestation(
     session.add(attestation)
     session.flush()
 
-    for gap_start, gap_end, reason_code in gap_specs:
-        session.add(
-            CashFlowSourceGap(
-                attestation_id=attestation.attestation_id,
-                gap_start=gap_start,
-                gap_end=gap_end,
-                reason_code=reason_code,
-            )
+    if gap_specs:
+        session.add_all(
+            [
+                CashFlowSourceGap(
+                    attestation_id=attestation.attestation_id,
+                    gap_start=gap_start,
+                    gap_end=gap_end,
+                    reason_code=reason_code,
+                )
+                for gap_start, gap_end, reason_code in gap_specs
+            ]
         )
+
+    event_ids = [event.source_event_id for event in events]
+    stored_events_by_id = _preload_source_events_by_id(session, event_ids)
+    new_events: list[CashFlowSourceEvent] = []
     for event in events:
         transaction = event.transaction
-        stored_event = session.get(CashFlowSourceEvent, event.source_event_id)
+        stored_event = stored_events_by_id.get(event.source_event_id)
         if stored_event is None:
-            stored_event = CashFlowSourceEvent(
-                source_event_id=event.source_event_id,
-                attestation_id=attestation.attestation_id,
-                source_record_id=transaction.plaid_investment_transaction_id,
-                source_locator_kind=CashFlowSourceLocatorKind.PROVIDER_RECORD,
-                source_locator=transaction.plaid_investment_transaction_id,
-                source_row_ordinal=None,
-                source_page=None,
-                source_line=None,
-                source_row_sha256=event.source_row_sha256,
-                activity_date=transaction.date,
-                process_date=None,
-                settlement_date=None,
-                source_amount=transaction.amount,
-                source_amount_sign_basis=CashFlowSourceAmountSignBasis.PROVIDER_REPORTED,
-                currency=transaction.currency,
-                source_code=(transaction.type if len(transaction.type) <= 32 else None),
+            new_events.append(
+                CashFlowSourceEvent(
+                    source_event_id=event.source_event_id,
+                    attestation_id=attestation.attestation_id,
+                    source_record_id=transaction.plaid_investment_transaction_id,
+                    source_locator_kind=CashFlowSourceLocatorKind.PROVIDER_RECORD,
+                    source_locator=transaction.plaid_investment_transaction_id,
+                    source_row_ordinal=None,
+                    source_page=None,
+                    source_line=None,
+                    source_row_sha256=event.source_row_sha256,
+                    activity_date=transaction.date,
+                    process_date=None,
+                    settlement_date=None,
+                    source_amount=transaction.amount,
+                    source_amount_sign_basis=CashFlowSourceAmountSignBasis.PROVIDER_REPORTED,
+                    currency=transaction.currency,
+                    source_code=(transaction.type if len(transaction.type) <= 32 else None),
+                )
             )
-            session.add(stored_event)
-            session.flush()
         elif not _stored_event_matches(stored_event, event):
             raise ProviderTransactionConflictError(
                 "canonical provider source event conflicts with the delivered record"
             )
+    if new_events:
+        session.add_all(new_events)
+        session.flush()
 
-        session.add(
+    current_decisions_by_event = _preload_current_decisions_by_event(
+        session, list(stored_events_by_id)
+    )
+    new_links: list[CashFlowSourceAttestationEventLink] = []
+    new_decisions: list[CashFlowReconciliationDecision] = []
+    needs_lineage_check: list[tuple[_EventSpec, CashFlowReconciliationDecision]] = []
+    for event in events:
+        new_links.append(
             CashFlowSourceAttestationEventLink(
                 attestation_id=attestation.attestation_id,
                 source_event_id=event.source_event_id,
             )
         )
-        desired_decision = _decision_row(event, captured_at)
-        current_decisions = tuple(
-            session.scalars(
-                select(CashFlowReconciliationDecision).where(
-                    CashFlowReconciliationDecision.source_event_id == event.source_event_id,
-                    CashFlowReconciliationDecision.superseded_at.is_(None),
-                )
-            )
-        )
+        current_decisions = current_decisions_by_event.get(event.source_event_id, [])
         if not current_decisions:
-            session.add(desired_decision)
-        elif len(current_decisions) != 1 or not _current_decision_accepts_exact_provider_recapture(
-            session,
-            event,
-            current_decisions[0],
-        ):
+            new_decisions.append(_decision_row(event, captured_at))
+            continue
+        if len(current_decisions) != 1:
             raise ProviderTransactionConflictError(
                 "canonical provider source event has conflicting decision lineage"
             )
+        current = current_decisions[0]
+        if current.approved_at is None:
+            raise ProviderTransactionConflictError(
+                "canonical provider source event has conflicting decision lineage"
+            )
+        desired_provider = _decision_row(event, current.approved_at)
+        if _decision_matches(current, desired_provider):
+            if not (
+                current.superseded_at is None
+                and current.superseded_by_decision_key is None
+                and current.decision_payload_sha256 == canonical_decision_payload_sha256(current)
+            ):
+                raise ProviderTransactionConflictError(
+                    "canonical provider source event has conflicting decision lineage"
+                )
+        else:
+            needs_lineage_check.append((event, current))
+
+    if needs_lineage_check:
+        all_decisions_by_event = _preload_all_decisions_by_event(
+            session, [event.source_event_id for event, _ in needs_lineage_check]
+        )
+        for event, current in needs_lineage_check:
+            if not _current_decision_accepts_exact_provider_recapture(
+                session,
+                event,
+                current,
+                all_decisions=all_decisions_by_event.get(event.source_event_id, ()),
+            ):
+                raise ProviderTransactionConflictError(
+                    "canonical provider source event has conflicting decision lineage"
+                )
+
+    if new_links:
+        session.add_all(new_links)
+    if new_decisions:
+        session.add_all(new_decisions)
 
     prior_attestations = tuple(
         session.scalars(

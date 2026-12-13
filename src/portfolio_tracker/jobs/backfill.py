@@ -15,22 +15,29 @@ Run manually:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker import plaid_client
 from portfolio_tracker.crypto import decrypt_token
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.jobs._helpers import (
+    INVESTMENT_ACCOUNT_TYPES,
     is_investment_account,
     upsert_account,
     upsert_security,
 )
-from portfolio_tracker.models import InvestmentTransaction, Item, ItemSource
+from portfolio_tracker.models import (
+    Account,
+    CashFlowSourceAttestation,
+    InvestmentTransaction,
+    Item,
+    ItemSource,
+)
 from portfolio_tracker.provider_delivery import (
     ProviderDeliveryMetadata,
     ProviderPayloadError,
@@ -45,6 +52,68 @@ from portfolio_tracker.services.provider_transaction_provenance import (
 )
 
 PLAID_INVESTMENT_TX_RETENTION_DAYS = 730  # 24 months
+_ADAPTIVE_ROLLING_WINDOW_DAYS = 35
+_ADAPTIVE_OVERLAP_DAYS = 14
+_ADAPTIVE_MAX_COVERAGE_LAG_DAYS = 30
+_IN_CLAUSE_CHUNK = 900
+
+
+def _existing_transaction_ids(session: Session, tx_ids: Sequence[str]) -> set[str]:
+    unique_ids = list(dict.fromkeys(tx_ids))
+    if not unique_ids:
+        return set()
+    existing: set[str] = set()
+    for idx in range(0, len(unique_ids), _IN_CLAUSE_CHUNK):
+        chunk = unique_ids[idx : idx + _IN_CLAUSE_CHUNK]
+        existing.update(
+            session.scalars(
+                select(InvestmentTransaction.plaid_investment_transaction_id).where(
+                    InvestmentTransaction.plaid_investment_transaction_id.in_(chunk)
+                )
+            )
+        )
+    return existing
+
+
+def _adaptive_item_start_date(session: Session, item_id: int, end_date: date) -> date:
+    """Use a 35-day rolling window when every account on the item has recent coverage.
+
+    Falls back to the full 730-day Plaid retention window on cold items,
+    unattested accounts, or coverage lags beyond 30 days.
+    """
+    full_start = end_date - timedelta(days=PLAID_INVESTMENT_TX_RETENTION_DAYS)
+    account_ids = list(
+        session.scalars(
+            select(Account.account_id).where(
+                Account.item_id == item_id,
+                Account.type.in_(INVESTMENT_ACCOUNT_TYPES),
+            )
+        )
+    )
+    if not account_ids:
+        return full_start
+    coverage_rows = session.execute(
+        select(
+            CashFlowSourceAttestation.account_id,
+            func.max(CashFlowSourceAttestation.coverage_end),
+        )
+        .where(
+            CashFlowSourceAttestation.account_id.in_(account_ids),
+            CashFlowSourceAttestation.approved_at.is_not(None),
+            CashFlowSourceAttestation.superseded_at.is_(None),
+        )
+        .group_by(CashFlowSourceAttestation.account_id)
+    ).all()
+    if len(coverage_rows) < len(account_ids):
+        return full_start
+    earliest_covered_end = min(covered_end for _, covered_end in coverage_rows)
+    if earliest_covered_end < end_date - timedelta(days=_ADAPTIVE_MAX_COVERAGE_LAG_DAYS):
+        return full_start
+    rolling_start = min(
+        earliest_covered_end - timedelta(days=_ADAPTIVE_OVERLAP_DAYS),
+        end_date - timedelta(days=_ADAPTIVE_ROLLING_WINDOW_DAYS),
+    )
+    return max(full_start, rolling_start)
 
 
 @dataclass(frozen=True)
@@ -87,8 +156,6 @@ def run_with_delivery_receipts(
     """Backfill and return count/digest receipts without private transaction values."""
     if end_date is None:
         end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=PLAID_INVESTMENT_TX_RETENTION_DAYS)
 
     rows_written = 0
     receipts: list[BackfillItemDeliveryReceipt] = []
@@ -99,15 +166,24 @@ def run_with_delivery_receipts(
             .all()
         )
         for item in items:
-            rows_written += _backfill_item(
-                session,
-                item,
-                start_date,
-                end_date,
-                delivery_receipts=receipts,
-                transaction_correction_approvals=transaction_correction_approvals,
+            item_start = (
+                start_date
+                if start_date is not None
+                else _adaptive_item_start_date(session, item.item_id, end_date)
             )
-        session.commit()
+            try:
+                rows_written += _backfill_item(
+                    session,
+                    item,
+                    item_start,
+                    end_date,
+                    delivery_receipts=receipts,
+                    transaction_correction_approvals=transaction_correction_approvals,
+                )
+            except Exception:
+                session.rollback()
+                raise
+            session.commit()
     return BackfillRunResult(rows_written=rows_written, item_receipts=tuple(receipts))
 
 
@@ -165,7 +241,14 @@ def _backfill_item_with_delivery_receipt(
         security = upsert_security(session, plaid_security)
         plaid_security_to_id[plaid_security.plaid_security_id] = security.security_id
 
-    rows_written = 0
+    existing_tx_ids = _existing_transaction_ids(
+        session, [tx.plaid_investment_transaction_id for tx in response.transactions]
+    )
+    txs_by_provider_account: dict[str, list[plaid_client.PlaidInvestmentTransaction]] = {
+        provider_account_id: [] for provider_account_id in plaid_account_to_id
+    }
+    new_txs: list[InvestmentTransaction] = []
+    seen_new_ids: set[str] = set()
     for tx in response.transactions:
         account_id = plaid_account_to_id.get(tx.plaid_account_id)
         if account_id is None:
@@ -181,12 +264,14 @@ def _backfill_item_with_delivery_receipt(
             raise ProviderPayloadError(
                 "Plaid transaction references a security outside the validated security set"
             )
-        existing = session.get(InvestmentTransaction, tx.plaid_investment_transaction_id)
-        if existing is not None:
+        txs_by_provider_account[tx.plaid_account_id].append(tx)
+        tx_id = tx.plaid_investment_transaction_id
+        if tx_id in existing_tx_ids or tx_id in seen_new_ids:
             continue
-        session.add(
+        seen_new_ids.add(tx_id)
+        new_txs.append(
             InvestmentTransaction(
-                plaid_investment_transaction_id=tx.plaid_investment_transaction_id,
+                plaid_investment_transaction_id=tx_id,
                 account_id=account_id,
                 security_id=security_id,
                 date=tx.date,
@@ -200,12 +285,16 @@ def _backfill_item_with_delivery_receipt(
                 currency=tx.currency,
             )
         )
-        rows_written += 1
+    if new_txs:
+        session.add_all(new_txs)
+    rows_written = len(new_txs)
 
     # The provenance writer flushes the normalized transaction parents before
     # inserting FK-dependent Source events and decisions. This is required in
     # production because SessionLocal has autoflush disabled.
+    account_receipts: list[BackfillAccountDeliveryReceipt] = []
     for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
+        account_transactions = txs_by_provider_account[provider_account_id]
         persist_provider_account_attestation_with_correction_approvals(
             session,
             ProviderAccountTransactionCapture(
@@ -214,22 +303,12 @@ def _backfill_item_with_delivery_receipt(
                 coverage_start=start_date,
                 coverage_end=end_date,
                 delivery=response.delivery,
-                transactions=tuple(
-                    transaction
-                    for transaction in response.transactions
-                    if transaction.plaid_account_id == provider_account_id
-                ),
+                transactions=tuple(account_transactions),
                 security_ids_by_provider_id=plaid_security_to_id,
                 captured_at=captured_at,
             ),
             transaction_correction_approvals,
         )
-
-    account_receipts: list[BackfillAccountDeliveryReceipt] = []
-    for plaid_account_id, account_id in sorted(plaid_account_to_id.items()):
-        account_transactions = [
-            tx for tx in response.transactions if tx.plaid_account_id == plaid_account_id
-        ]
         account_receipts.append(
             BackfillAccountDeliveryReceipt(
                 account_id=account_id,

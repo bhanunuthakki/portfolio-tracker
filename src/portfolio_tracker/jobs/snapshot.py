@@ -52,8 +52,12 @@ def run() -> int:
             .all()
         )
         for item in items:
-            rows_written += _snapshot_item(session, item, snapshot_date)
-        session.commit()
+            try:
+                rows_written += _snapshot_item(session, item, snapshot_date)
+            except Exception:
+                session.rollback()
+                raise
+            session.commit()
 
     # Cache today's total in `portfolio_values_daily` so the chart reads
     # don't have to recompute it on every request. Imported lazily to keep

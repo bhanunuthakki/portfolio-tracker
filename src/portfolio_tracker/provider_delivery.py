@@ -140,14 +140,9 @@ def canonical_normalized_record_set_sha256(
     normalized_records: Sequence[dict[str, Any]],
 ) -> str:
     """Commit to normalized records without retaining or exposing their values."""
-    canonical_rows = sorted(
-        normalized_records,
-        key=lambda row: json.dumps(row, sort_keys=True, separators=(",", ":")),
+    serialized = sorted(
+        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        for row in normalized_records
     )
-    encoded = json.dumps(
-        canonical_rows,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
+    encoded = ("[" + ",".join(serialized) + "]").encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
