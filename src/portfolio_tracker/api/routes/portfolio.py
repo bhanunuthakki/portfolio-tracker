@@ -1,14 +1,14 @@
-"""Holdings, transactions, and performance endpoints."""
+"""Holdings, transactions, positioning, and data-quality endpoints."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import get_session
@@ -20,33 +20,21 @@ from portfolio_tracker.models import (
     Security,
 )
 from portfolio_tracker.schemas import (
-    CashflowAuditOut,
-    CashflowGroupOut,
     ConsolidatedHoldingOut,
     DataQualityReportOut,
     HoldingByAccountOut,
-    HoldingOut,
     InvestmentTransactionOut,
-    PerformanceSeries,
     PositioningOut,
 )
-from portfolio_tracker.services import after_tax as after_tax_service
-from portfolio_tracker.services import beta as beta_service
-from portfolio_tracker.services import brinson as brinson_service
-from portfolio_tracker.services import data_quality, performance
-from portfolio_tracker.services import drawdown as drawdown_service
-from portfolio_tracker.services import exit_quality as exit_quality_service
-from portfolio_tracker.services import position_alpha as position_alpha_service
+from portfolio_tracker.services import data_quality
 from portfolio_tracker.services import positioning as positioning_service
 from portfolio_tracker.services.active_items import active_account_ids
-from portfolio_tracker.services.beta import BetaResult
-from portfolio_tracker.services.cashflow_source_coverage import assess_cashflow_source_coverage
 from portfolio_tracker.services.external_flow_ledger import (
-    build_external_flow_ledger,
     effective_transaction_classifications,
     load_transaction_overrides,
 )
 from portfolio_tracker.services.option_contracts import stored_option
+from portfolio_tracker.services.v1_common import trailing_window
 
 router = APIRouter(prefix="/api/portfolio", tags=["portfolio"])
 
@@ -83,31 +71,6 @@ def _load_cost_basis_overrides(
     """
     rows = session.execute(select(CostBasisOverride)).scalars().all()
     return {(o.account_id, o.security_id): (o.total_cost_basis, o.source) for o in rows}
-
-
-@router.get("/holdings/by-account", response_model=list[HoldingOut])
-def latest_holdings_by_account(
-    session: Annotated[Session, Depends(get_session)],
-) -> list[HoldingOut]:
-    """Per-account snapshot — useful for debugging and for accuracy-sensitive
-    consumers. Same data the consolidated endpoint rolls up."""
-    rows = _latest_holding_rows(session)
-    return [
-        HoldingOut(
-            snapshot_date=h.snapshot_date,
-            account_id=a.account_id,
-            account_name=a.name,
-            security_id=s.security_id,
-            ticker=s.ticker,
-            name=s.name,
-            quantity=h.quantity,
-            institution_price=h.institution_price,
-            institution_value=h.institution_value,
-            cost_basis=h.cost_basis,
-            currency=h.currency,
-        )
-        for h, a, s in rows
-    ]
 
 
 def _latest_holding_rows(
@@ -270,10 +233,7 @@ def transactions(
     end_date: date | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=5000),
 ) -> list[InvestmentTransactionOut]:
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=730)  # 24 months default
+    start_date, end_date = trailing_window(start_date, end_date, 730)  # 24 months default
 
     accts = active_account_ids(session)
     if not accts:
@@ -325,373 +285,6 @@ def transactions(
     ]
 
 
-@router.get("/position-alpha", response_model=position_alpha_service.PositionAlphaResult)
-def position_alpha(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-    exclude_broad_index: bool = Query(
-        default=False,
-        description=(
-            "If true, drop VTI/VOO/SPY/IVV/RSP rows from the per-ticker view "
-            "and the aggregate. Use to isolate active-pick alpha from passive-"
-            "index allocation."
-        ),
-    ),
-) -> position_alpha_service.PositionAlphaResult:
-    """Split-normalized price/trade alpha vs SPY/QQQ/POLICY.
-
-    Methodology — start of window is a fresh balance sheet. Each ticker's
-    starting capital is `qty_at_start × price_at_start`. Each benchmark
-    counterfactual invests that starting capital in the benchmark at
-    window_start price, then dollar-matches every in-window buy/sell.
-    Alpha is the difference in ending values.
-
-    SGOV / cash-equivalents are always skipped (no meaningful 'alpha' on
-    cash). Set `exclude_broad_index=true` to also drop broad-market ETFs.
-
-    Returns both the per-ticker breakdown AND a daily time series across
-    SPY, QQQ, and POLICY counterfactuals. Derived metrics fail closed when a
-    non-trade share movement cannot be exactly paired by date and normalized
-    ticker; whole-account Modified Dietz remains the fallback.
-    """
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
-    return position_alpha_service.compute_position_alpha(
-        session,
-        start_date,
-        end_date,
-        exclude_broad_index=exclude_broad_index,
-    )
-
-
-@router.get("/performance", response_model=PerformanceSeries)
-def performance_series(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-    include_backfill: bool = Query(
-        default=False,
-        description=(
-            "If true, extend the series backward through transaction-walk "
-            "reconstruction (up to ~24 months). Backfilled values are MODELED, "
-            "not observed — they can drift on incomplete transactions or "
-            "unrecorded transfers, distorting TWR. Use forward snapshots when "
-            "accuracy matters."
-        ),
-    ),
-    reserve_amount: float = Query(
-        default=0.0,
-        ge=0,
-        description=(
-            "Dollar amount to subtract from V_start, every daily V, AND each "
-            "synthetic-benchmark starting capital before computing returns. "
-            "Use to carve out an emergency cash reserve so the chart shows "
-            "'investable portion only' instead of the full book."
-        ),
-    ),
-    exclude_index_etfs: bool = Query(
-        default=False,
-        description=(
-            "If true, strip broad-market US-equity ETFs (VTI/VOO/SPY/IVV/RSP) "
-            "from V on every date and add their buy/sell flows as internal "
-            "cashflows. The chart then shows the active stock-picking portion "
-            "of the portfolio vs benchmarks of equivalent size — useful for "
-            "isolating stock-selection alpha from passive-index allocation."
-        ),
-    ),
-) -> PerformanceSeries:
-    start_date, end_date = performance.resolve_performance_window(
-        session,
-        start_date,
-        end_date,
-        include_backfill=include_backfill,
-    )
-    return performance.compute_performance_series(
-        session,
-        start_date,
-        end_date,
-        Decimal(str(reserve_amount)),
-        exclude_index_etfs,
-    )
-
-
-@router.get("/drawdown", response_model=drawdown_service.DrawdownResult)
-def drawdown_metrics(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-    reserve_amount: float = Query(default=0.0, ge=0),
-    exclude_index_etfs: bool = Query(default=False),
-) -> drawdown_service.DrawdownResult:
-    """Loss-shaped risk over the cashflow-neutral return index: max drawdown,
-    underwater curve, time-to-recovery, and Calmar (annualized return / |maxDD|).
-    Same windowing as /performance; defaults to a snapshot-derived window."""
-    start_date, end_date = performance.resolve_performance_window(
-        session,
-        start_date,
-        end_date,
-        include_backfill=False,
-    )
-    return drawdown_service.compute_drawdown(
-        session,
-        start_date,
-        end_date,
-        Decimal(str(reserve_amount)),
-        exclude_index_etfs,
-    )
-
-
-@router.get("/after-tax", response_model=after_tax_service.AfterTaxResult)
-def after_tax_metrics(
-    session: Annotated[Session, Depends(get_session)],
-    tax_year: int | None = Query(
-        default=None, description="Filter to one 1099 tax year; all years if omitted."
-    ),
-    st_rate: float = Query(
-        default=0.37, ge=0, le=1, description="Marginal short-term / ordinary rate."
-    ),
-    lt_rate: float = Query(
-        default=0.20, ge=0, le=1, description="Marginal long-term capital-gains rate."
-    ),
-) -> after_tax_service.AfterTaxResult:
-    """After-tax realized gain from imported 1099-B lots: applies the owner's
-    marginal ST/LT rates to wash-sale-adjusted gains by term. Flat rates, no
-    carryforward — the 1099-B is authoritative for filing (see notes)."""
-    return after_tax_service.compute_after_tax(
-        session, tax_year, Decimal(str(st_rate)), Decimal(str(lt_rate))
-    )
-
-
-@router.get("/exit-quality", response_model=exit_quality_service.ExitQualityResult)
-def exit_quality_metrics(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-) -> exit_quality_service.ExitQualityResult:
-    """Sell-side quality: for each ticker sold in the window, re-price the sold
-    shares to today (regret vs holding) and vs a SPY-hold counterfactual (exit
-    alpha vs the market). Defaults to a trailing 365-day window."""
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
-    return exit_quality_service.compute_exit_quality(session, start_date, end_date)
-
-
-@router.get("/cashflow-audit", response_model=CashflowAuditOut)
-def cashflow_audit(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-) -> CashflowAuditOut:
-    """Diagnostic: shows how each (type, subtype) of transaction is classified
-    for TWR. Net external cashflow is the dollar amount netted out of the
-    portfolio return computation.
-
-    Use this to verify nothing internal (dividends, fees, trades) is being
-    counted as cashflow, and that real deposits/withdrawals/transfers ARE.
-    """
-    if end_date is None:
-        end_date = date.today()
-    active_accts = active_account_ids(session)
-    if start_date is None:
-        # For diagnostics, always go as far back as the data goes (24 months
-        # by Plaid's retention) so the user sees every external cashflow.
-        earliest_tx = (
-            session.execute(
-                select(func.min(InvestmentTransaction.date)).where(
-                    InvestmentTransaction.account_id.in_(active_accts)
-                )
-            ).scalar_one_or_none()
-            if active_accts
-            else None
-        )
-        # The canonical ledger is open on the left because the opening value
-        # already contains same-day flows. Move the implicit boundary back one
-        # day so the legacy "all available history" default still includes the
-        # earliest transaction.
-        start_date = (
-            earliest_tx - timedelta(days=1)
-            if earliest_tx is not None
-            else end_date - timedelta(days=730)
-        )
-
-    accts = performance.performance_account_ids(session, start_date, end_date)
-    source_coverage = assess_cashflow_source_coverage(
-        session,
-        start_date,
-        end_date,
-        account_ids=accts,
-    )
-    ledger = build_external_flow_ledger(
-        session,
-        start_date,
-        end_date,
-        account_ids=accts,
-    )
-    if ledger.issues or not source_coverage.is_complete:
-        # The legacy schema requires a non-null total. Returning 409 is the
-        # only fail-closed representation that preserves that response shape;
-        # the replacement v1 endpoint exposes the detailed issue/coverage
-        # packet and a null total in this state.
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "cash-flow audit unavailable: canonical ledger or source coverage is incomplete",
-        )
-
-    grouped: dict[tuple[str, str | None, bool], tuple[int, Decimal]] = {}
-    represented_transaction_ids: set[str] = set()
-    for entry in ledger.entries:
-        is_external = entry.classification != "internal"
-        key = (entry.type, entry.subtype, is_external)
-        count, total_amount = grouped.get(key, (0, Decimal(0)))
-        grouped[key] = (count + 1, total_amount + entry.amount)
-        if entry.transaction_id is not None:
-            represented_transaction_ids.add(entry.transaction_id)
-        represented_transaction_ids.update(entry.component_transaction_ids)
-
-    # Retain the legacy endpoint's diagnostic rows for trades and other
-    # non-cashflow-shaped transactions. Every row that can affect performance
-    # is represented by the canonical ledger above; these remaining rows are
-    # informational and always classified as non-external.
-    if accts:
-        unrepresented_rows = session.scalars(
-            select(InvestmentTransaction)
-            .where(InvestmentTransaction.account_id.in_(accts))
-            .where(InvestmentTransaction.date > start_date)
-            .where(InvestmentTransaction.date <= end_date)
-            .where(
-                InvestmentTransaction.plaid_investment_transaction_id.notin_(
-                    represented_transaction_ids
-                )
-            )
-        )
-        for transaction in unrepresented_rows:
-            key = (transaction.type, transaction.subtype, False)
-            count, total_amount = grouped.get(key, (0, Decimal(0)))
-            grouped[key] = (count + 1, total_amount + Decimal(transaction.amount or 0))
-
-    groups: list[CashflowGroupOut] = []
-    for (tx_type, tx_subtype, is_external), (count, total_amount) in sorted(
-        grouped.items(), key=lambda item: (item[0][0], item[0][1] or "", item[0][2])
-    ):
-        groups.append(
-            CashflowGroupOut(
-                type=tx_type,
-                subtype=tx_subtype,
-                count=count,
-                sum_amount=total_amount,
-                classified_as_external_cashflow=is_external,
-            )
-        )
-
-    notes = [
-        "Direction by subtype: `contribution`/`deposit`/`rollover`/`wire`/`ach` "
-        "are inflows; `withdrawal` is outflow; `transfer` follows Plaid's signed "
-        "amount because brokers use it for both directions.",
-        "Rows and the net total come from the same canonical external-flow ledger "
-        "as performance, including owner overrides and reconciliation provenance.",
-        "Trades, dividends, interest, and fees are intentionally excluded — they "
-        "affect value but are not external cash flows.",
-        "`transfer/assignment` and other corporate-action subtypes are treated as INTERNAL.",
-    ]
-
-    return CashflowAuditOut(
-        start_date=start_date,
-        end_date=end_date,
-        groups=groups,
-        net_external_cashflow_in=ledger.net_external_cashflow_in,
-        notes=notes,
-    )
-
-
-@router.get("/beta", response_model=BetaResult)
-def beta_endpoint(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-    benchmark: str = Query(
-        default="SPY",
-        description="Benchmark symbol (SPY/QQQ/etc.) or 'POLICY' for the user's policy mix.",
-    ),
-    risk_free_annual: float | None = Query(
-        default=None,
-        description=(
-            "Annualized risk-free rate for Sharpe/Sortino (0.04 = 4%/year). "
-            "Omit to use the time-varying average 13-week T-bill yield over the "
-            "window (falls back to ~4% if no T-bill data)."
-        ),
-    ),
-    exclude_index_etfs: bool = Query(
-        default=False,
-        description=(
-            "If true, strip broad-market US-equity ETFs (VTI/VOO/SPY/IVV/RSP) "
-            "from V before computing returns. Compare σ of the active portion "
-            "vs benchmark σ to see whether your stock-picking gave a "
-            "diversification / derisking benefit."
-        ),
-    ),
-    reserve_amount: float = Query(
-        default=0.0,
-        ge=0,
-        description=(
-            "Dollar amount of cash reserves to subtract from V before "
-            "computing daily returns. Mirrors the same param on /performance."
-        ),
-    ),
-) -> BetaResult:
-    """Risk + risk-adjusted-return metrics vs a benchmark.
-
-    Returns beta + alpha + R² (regression-based), Sharpe / Sortino
-    (absolute), and Information Ratio + tracking error (vs benchmark).
-    All annualized. Defaults to a 1-year lookback. Daily returns are
-    paired by date; genuine large (earnings-day) moves are retained so the
-    risk metrics reflect real tail risk, and only >50% single-day moves —
-    suspected price-data errors — are excluded and enumerated in `notes`.
-    """
-    start_date, end_date = performance.resolve_performance_window(
-        session,
-        start_date,
-        end_date,
-        include_backfill=False,
-    )
-    return beta_service.compute_beta(
-        session,
-        start_date,
-        end_date,
-        benchmark,
-        risk_free_annual,
-        exclude_index_etfs,
-        Decimal(str(reserve_amount)),
-    )
-
-
-@router.get("/brinson", response_model=brinson_service.BrinsonResult)
-def brinson_attribution(
-    session: Annotated[Session, Depends(get_session)],
-    start_date: date | None = Query(default=None),
-    end_date: date | None = Query(default=None),
-) -> brinson_service.BrinsonResult:
-    """Brinson-Fachler sector attribution vs SPY: splits active return into
-    allocation (sector over/under-weighting), selection (in-sector stock
-    picking), and interaction effects.
-
-    Portfolio sector weights/returns are aggregated from the position-alpha
-    sleeve by GICS sector (beginning-of-window weights); benchmark sector
-    returns are the 11 SPDR sector ETFs; benchmark sector weights are a
-    documented STATIC approximate S&P 500 map (no live feed). Every
-    approximation is enumerated in the response `notes`. Defaults to a trailing
-    365-day window."""
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
-    return brinson_service.compute_brinson(session, start_date, end_date)
-
-
 @router.get("/positioning", response_model=PositioningOut)
 def positioning_endpoint(
     session: Annotated[Session, Depends(get_session)],
@@ -706,10 +299,7 @@ def positioning_endpoint(
     window defaults to the trailing year (the beta default); sector/region
     come from `security_classifications` (yfinance-enriched, user-overridable).
     """
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
+    start_date, end_date = trailing_window(start_date, end_date)
     return positioning_service.compute_positioning(session, start_date, end_date)
 
 

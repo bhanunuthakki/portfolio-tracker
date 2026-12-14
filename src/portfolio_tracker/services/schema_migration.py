@@ -120,14 +120,13 @@ def snapshot(
     """
     tables: dict[str, list[list[Any]]] = {}
     content: dict[str, str] = {}
-    names = [
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-            "ORDER BY name"
-        )
-    ]
-    for name in names:
+    table_rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY name"
+    ).fetchall()
+    for raw_name, raw_sql in table_rows:
+        name = str(raw_name)
+        sql_text = str(raw_sql or "")
         info = [list(row)[1:] for row in conn.execute(f"PRAGMA table_info({_quote(name)})")]
         tables[name] = info
         if name == "alembic_version":
@@ -136,8 +135,30 @@ def snapshot(
         if content_columns is not None and name in content_columns:
             columns = [c for c in content_columns[name] if c in columns]
         digest = hashlib.sha256()
+        if sql_text.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+            digest.update(sql_text.encode("utf-8"))
+            content[name] = digest.hexdigest()
+            continue
         select = ", ".join(_quote(c) for c in columns) or "1"
-        for row in conn.execute(f"SELECT {select} FROM {_quote(name)} ORDER BY rowid"):
+        without_rowid = "WITHOUT ROWID" in sql_text.upper()
+        if without_rowid:
+            order_clause = (
+                f" ORDER BY {', '.join(str(i) for i in range(1, len(columns) + 1))}"
+                if columns
+                else ""
+            )
+            cursor = conn.execute(f"SELECT {select} FROM {_quote(name)}{order_clause}")
+        else:
+            try:
+                cursor = conn.execute(f"SELECT {select} FROM {_quote(name)} ORDER BY rowid")
+            except sqlite3.OperationalError:
+                order_clause = (
+                    f" ORDER BY {', '.join(str(i) for i in range(1, len(columns) + 1))}"
+                    if columns
+                    else ""
+                )
+                cursor = conn.execute(f"SELECT {select} FROM {_quote(name)}{order_clause}")
+        for row in cursor:
             digest.update(repr(tuple(row)).encode("utf-8"))
         content[name] = digest.hexdigest()
     indexes = {

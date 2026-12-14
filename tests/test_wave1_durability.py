@@ -429,3 +429,19 @@ def test_benchmarks_missing_adj_close_leaves_total_return_null_and_commits_befor
     assert spy_row is not None
     assert spy_row.close == Decimal("500.0")
     assert spy_row.total_return_close is None
+
+
+def test_schema_migration_snapshot_handles_without_rowid_tables():
+    import sqlite3
+
+    from portfolio_tracker.services import schema_migration
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE kv_store (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")
+        conn.execute("INSERT INTO kv_store (k, v) VALUES ('b', '2'), ('a', '1')")
+        snap = schema_migration.snapshot(conn)
+        assert "kv_store" in snap.tables
+        assert len(snap.content["kv_store"]) == 64
+    finally:
+        conn.close()

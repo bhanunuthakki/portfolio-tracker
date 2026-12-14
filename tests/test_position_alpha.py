@@ -12,13 +12,12 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
+from factories import benchmark_rows, holding, price, transaction
 
 from portfolio_tracker.models import (
     Account,
     Benchmark,
     CostBasisOverride,
-    HoldingSnapshot,
-    InvestmentTransaction,
     Item,
     Price,
     PriceAdjustmentBasis,
@@ -36,6 +35,7 @@ from portfolio_tracker.services.position_alpha import (
     _matched_return_summary,
     _policy_benchmark_available,
     _price_per_ticker_at_date,
+    _qty_per_ticker_at_date,
     _qty_walk_back,
     compute_position_alpha,
 )
@@ -246,24 +246,11 @@ def test_qty_walk_back_reverses_buy(session):
     session.flush()
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(100),
-        )
-    )
+    session.add(holding(account, aapl, anchor, 100))
     # A buy of 30 between target and anchor — walking back must undo it.
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-buy",
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            date=date(2025, 1, 5),
-            type="buy",
-            quantity=Decimal(30),
-            amount=Decimal(3000),
+        transaction(
+            "tx-buy", account, date(2025, 1, 5), "buy", security=aapl, quantity=30, amount=3000
         )
     )
     session.commit()
@@ -280,39 +267,32 @@ def test_qty_walk_back_skips_broker_transfer_duplicated_by_acats_row(session):
     session.flush()
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=vti.security_id,
-            quantity=Decimal(0),
-        )
-    )
+    session.add(holding(account, vti, anchor, 0))
     # Broker row says "outgoing" but carries a positive quantity; the explicit
     # ACATS out row is the authoritative share movement for the same event.
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-broker-outgoing",
-                account_id=account.account_id,
-                security_id=vti.security_id,
-                date=date(2025, 1, 5),
+            transaction(
+                "tx-broker-outgoing",
+                account,
+                date(2025, 1, 5),
+                "transfer",
+                security=vti,
+                quantity=372,
+                amount=0,
                 name="Completed outgoing transfer of 372.000000 long shares of VTI",
-                type="transfer",
                 subtype="transfer",
-                quantity=Decimal(372),
-                amount=Decimal(0),
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="manual:acats-out-vti",
-                account_id=account.account_id,
-                security_id=vti.security_id,
-                date=date(2025, 1, 5),
+            transaction(
+                "manual:acats-out-vti",
+                account,
+                date(2025, 1, 5),
+                "cash",
+                security=vti,
+                quantity=-372,
+                amount=0,
                 name="Synthetic ACATS OUT (VTI)",
-                type="cash",
                 subtype="external_asset_transfer_out",
-                quantity=Decimal(-372),
-                amount=Decimal(0),
                 origin="manual",
             ),
         ]
@@ -336,22 +316,22 @@ def test_qty_walk_back_normalizes_pre_split_quantity(session):
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
     session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(200),  # post-split units
+        holding(
+            account,
+            aapl,
+            anchor,
+            200,  # post-split units
         )
     )
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-presplit-buy",
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            date=date(2025, 1, 3),  # before the split
-            type="buy",
-            quantity=Decimal(100),  # as-traded, pre-split
-            amount=Decimal(40000),
+        transaction(
+            "tx-presplit-buy",
+            account,
+            date(2025, 1, 3),  # before the split
+            "buy",
+            security=aapl,
+            quantity=100,  # as-traded, pre-split
+            amount=40000,
         )
     )
     session.add(
@@ -371,23 +351,10 @@ def test_qty_walk_back_no_split_unchanged(session):
     session.add(aapl)
     session.flush()
     anchor = date(2025, 1, 10)
+    session.add(holding(account, aapl, anchor, 200))
     session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(200),
-        )
-    )
-    session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-buy",
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            date=date(2025, 1, 5),
-            type="buy",
-            quantity=Decimal(30),
-            amount=Decimal(3000),
+        transaction(
+            "tx-buy", account, date(2025, 1, 5), "buy", security=aapl, quantity=30, amount=3000
         )
     )
     session.commit()
@@ -395,70 +362,101 @@ def test_qty_walk_back_no_split_unchanged(session):
     assert _qty_walk_back(session, anchor, date(2025, 1, 1), accts) == {"AAPL": Decimal(170)}
 
 
-def test_qty_walk_back_acats_acquired_at_zeroes_position(session):
+@pytest.mark.parametrize(
+    ("acquired_at", "expected_quantity"),
+    [
+        # ACATS-in dated AFTER the window start: the user did not hold these
+        # shares in this account at `target`, so the walk-back must zero them.
+        pytest.param(date(2025, 1, 5), Decimal(0), id="acquired_after_target_zeroes_position"),
+        # Boundary guard: acquired_at == target is NOT after target, so the
+        # position is retained (the `>` comparison must not be `>=`).
+        pytest.param(date(2025, 1, 1), Decimal(100), id="acquired_on_target_is_kept"),
+    ],
+)
+def test_qty_walk_back_acats_acquired_at(session, acquired_at, expected_quantity):
     account = _active_account(session)
     aapl = Security(plaid_security_id="s-aapl", ticker="AAPL", type="cs")
     session.add(aapl)
     session.flush()
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(100),
-        )
-    )
-    # ACATS-in dated AFTER the window start: the user did not hold these
-    # shares in this account at `target`, so the walk-back must zero them.
+    session.add(holding(account, aapl, anchor, 100))
     session.add(
         CostBasisOverride(
             account_id=account.account_id,
             security_id=aapl.security_id,
             total_cost_basis=Decimal(5000),
             source="inferred_acats",
-            acquired_at=date(2025, 1, 5),
+            acquired_at=acquired_at,
         )
     )
     session.commit()
 
     accts = active_account_ids(session)
     result = _qty_walk_back(session, anchor, target, accts)
-    assert result == {"AAPL": Decimal(0)}
+    assert result == {"AAPL": expected_quantity}
 
 
-def test_qty_walk_back_acats_acquired_on_or_before_target_is_kept(session):
-    # Boundary guard: acquired_at == target is NOT after target, so the
-    # position is retained (the `>` comparison must not be `>=`).
+# ---------------------------------------------------------------------------
+# _qty_per_ticker_at_date — replay transactions forward from a snapshot
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_quantity"),
+    [
+        # No transaction after the snapshot is in range: the snapshot stands.
+        pytest.param(date(2025, 1, 2), Decimal(100), id="target_on_snapshot"),
+        # 100 + 30 bought - 20 sold. The sell is unsigned (SnapTrade-style), so
+        # its direction must come from the transaction type.
+        pytest.param(date(2025, 1, 10), Decimal(110), id="after_buy_and_sell"),
+        # The later buy of 5 enters once the target reaches its date.
+        pytest.param(date(2025, 1, 12), Decimal(115), id="after_second_buy"),
+    ],
+)
+def test_qty_per_ticker_walks_forward_from_snapshot_through_buy_and_sell(
+    session, target, expected_quantity
+):
     account = _active_account(session)
     aapl = Security(plaid_security_id="s-aapl", ticker="AAPL", type="cs")
     session.add(aapl)
     session.flush()
-    anchor = date(2025, 1, 10)
-    target = date(2025, 1, 1)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(100),
-        )
-    )
-    session.add(
-        CostBasisOverride(
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            total_cost_basis=Decimal(5000),
-            source="inferred_acats",
-            acquired_at=target,
-        )
+    session.add_all(
+        [
+            holding(account, aapl, date(2025, 1, 2), 100),
+            transaction(
+                "tx-forward-buy",
+                account,
+                date(2025, 1, 5),
+                "buy",
+                security=aapl,
+                quantity=30,
+                amount=3000,
+            ),
+            transaction(
+                "tx-forward-sell",
+                account,
+                date(2025, 1, 8),
+                "sell",
+                security=aapl,
+                quantity=20,
+                amount=-2200,
+            ),
+            transaction(
+                "tx-forward-later-buy",
+                account,
+                date(2025, 1, 12),
+                "buy",
+                security=aapl,
+                quantity=5,
+                amount=600,
+            ),
+        ]
     )
     session.commit()
 
     accts = active_account_ids(session)
-    result = _qty_walk_back(session, anchor, target, accts)
-    assert result == {"AAPL": Decimal(100)}
+    assert _qty_per_ticker_at_date(session, target, accts) == {"AAPL": expected_quantity}
 
 
 # ---------------------------------------------------------------------------
@@ -524,10 +522,10 @@ def test_position_price_lookup_rejects_non_matching_adjustment_basis(session):
     session.add(aapl)
     session.flush()
     session.add(
-        Price(
-            security_id=aapl.security_id,
-            date=target,
-            close=Decimal(100),
+        price(
+            aapl,
+            target,
+            100,
             source=PriceSource.YFINANCE.value,
             adjustment_basis=PriceAdjustmentBasis.RAW_UNADJUSTED.value,
         )
@@ -553,20 +551,8 @@ def test_compute_position_alpha_held_position_outperforms_spy(session):
     # Held 10 AAPL across the window, no trades. AAPL 100 -> 120 (+20%).
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1200),
-            ),
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, aapl, end, 10, institution_value=1200),
             _split_adjusted_price(aapl.security_id, start, 100),
             *_position_price_bridge(aapl.security_id, start, end, 100),
             _split_adjusted_price(aapl.security_id, end, 120),
@@ -619,20 +605,8 @@ def test_position_alpha_rejects_stale_or_nonpositive_primary_benchmark(
     session.add(aapl)
     session.flush()
     rows: list[object] = [
-        HoldingSnapshot(
-            snapshot_date=start,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(10),
-            institution_value=Decimal(1000),
-        ),
-        HoldingSnapshot(
-            snapshot_date=end,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(10),
-            institution_value=Decimal(1000),
-        ),
+        holding(account, aapl, start, 10, institution_value=1000),
+        holding(account, aapl, end, 10, institution_value=1000),
         _split_adjusted_price(aapl.security_id, start, 100),
         _split_adjusted_price(aapl.security_id, end, 100),
         Benchmark(symbol="SPY", date=start, close=Decimal(100)),
@@ -659,20 +633,8 @@ def test_position_alpha_rejects_stale_interior_position_marks(session):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1100),
-            ),
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, aapl, end, 10, institution_value=1100),
             _split_adjusted_price(aapl.security_id, start, 100),
             _split_adjusted_price(aapl.security_id, end, 110),
             Benchmark(symbol="SPY", date=start, close=Decimal(100)),
@@ -701,39 +663,27 @@ def test_position_alpha_rejects_nonpositive_intermediate_dietz_denominator(sessi
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
+            holding(account, aapl, start, 1, institution_value=100),
+            holding(account, aapl, end, 9, institution_value=900),
+            transaction(
+                "tx-sell-beyond-opening",
+                account,
+                sell_date,
+                "sell",
+                security=aapl,
+                quantity=2,
+                amount=200,
+                price=100,
             ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(9),
-                institution_value=Decimal(900),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-sell-beyond-opening",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=sell_date,
-                type="sell",
-                quantity=Decimal(2),
-                amount=Decimal(200),
-                price=Decimal(100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-recapitalise",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=buy_date,
-                type="buy",
-                quantity=Decimal(10),
-                amount=Decimal(1000),
-                price=Decimal(100),
+            transaction(
+                "tx-recapitalise",
+                account,
+                buy_date,
+                "buy",
+                security=aapl,
+                quantity=10,
+                amount=1000,
+                price=100,
             ),
             *(
                 _split_adjusted_price(aapl.security_id, d, 100)
@@ -765,29 +715,17 @@ def test_position_series_fails_closed_when_bought_ticker_has_no_price_until_end(
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(0),
-                institution_value=Decimal(0),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-buy-with-late-price",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=buy_date,
-                type="buy",
-                quantity=Decimal(10),
-                price=Decimal(100),
-                amount=Decimal(1000),
+            holding(account, aapl, start, 0, institution_value=0),
+            holding(account, aapl, end, 10, institution_value=1100),
+            transaction(
+                "tx-buy-with-late-price",
+                account,
+                buy_date,
+                "buy",
+                security=aapl,
+                quantity=10,
+                amount=1000,
+                price=100,
             ),
             # No eligible price exists from the buy date through the day before
             # the endpoint. Publishing that partial daily series as available
@@ -838,36 +776,15 @@ def test_matched_returns_weight_midwindow_trade_and_reconcile_dollars(session):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(15),
-                institution_value=Decimal(1650),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-mid-buy",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=mid,
-                type="buy",
-                quantity=Decimal(5),
-                amount=Decimal(500),
-                price=Decimal(100),
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, aapl, end, 15, institution_value=1650),
+            transaction(
+                "tx-mid-buy", account, mid, "buy", security=aapl, quantity=5, amount=500, price=100
             ),
             _split_adjusted_price(aapl.security_id, start, 100),
             _split_adjusted_price(aapl.security_id, mid, 100),
             _split_adjusted_price(aapl.security_id, end, 110),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=mid, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(105)),
+            *benchmark_rows(("SPY",), {start: 100, mid: 100, end: 105}),
         ]
     )
     session.commit()
@@ -901,28 +818,10 @@ def test_start_date_trade_is_part_of_opening_value_not_a_second_cashflow(session
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-opening-day-buy",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=start,
-                type="buy",
-                quantity=Decimal(10),
-                amount=Decimal(1000),
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, aapl, end, 10, institution_value=1100),
+            transaction(
+                "tx-opening-day-buy", account, start, "buy", security=aapl, quantity=10, amount=1000
             ),
             _split_adjusted_price(aapl.security_id, start, 100),
             _split_adjusted_price(aapl.security_id, end, 110),
@@ -952,20 +851,8 @@ def test_price_trade_counterfactual_uses_raw_benchmark_close(session):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1200),
-            ),
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, aapl, end, 10, institution_value=1200),
             _split_adjusted_price(aapl.security_id, start, 100),
             *_position_price_bridge(aapl.security_id, start, end, 100),
             _split_adjusted_price(aapl.security_id, end, 120),
@@ -994,29 +881,17 @@ def test_unmatched_in_kind_transfer_suppresses_matched_returns(session):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(0),
-                institution_value=Decimal(0),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-acat-in",
-                account_id=account.account_id,
-                security_id=aapl.security_id,
-                date=transfer_date,
-                type="cash",
+            holding(account, aapl, start, 0, institution_value=0),
+            holding(account, aapl, end, 10, institution_value=1100),
+            transaction(
+                "tx-acat-in",
+                account,
+                transfer_date,
+                "cash",
+                security=aapl,
+                quantity=10,
+                amount=0,
                 subtype="external_asset_transfer_in",
-                quantity=Decimal(10),
-                amount=Decimal(0),
             ),
             _split_adjusted_price(aapl.security_id, start, 100),
             _split_adjusted_price(aapl.security_id, end, 110),
@@ -1060,23 +935,23 @@ def test_same_day_opposite_transfer_legs_cancel_across_active_accounts(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-acat-out",
-                account_id=first.account_id,
-                security_id=security.security_id,
-                date=transfer_date,
-                type="transfer",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
+            transaction(
+                "tx-acat-out",
+                first,
+                transfer_date,
+                "transfer",
+                security=security,
+                quantity=-10,
+                amount=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-acat-in",
-                account_id=second.account_id,
-                security_id=security.security_id,
-                date=transfer_date,
-                type="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
+            transaction(
+                "tx-acat-in",
+                second,
+                transfer_date,
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
             ),
         ]
     )
@@ -1116,24 +991,24 @@ def test_same_day_transfer_cancels_across_provider_ids_after_split_normalization
                 split_date=date(2025, 5, 20),
                 ratio=Decimal(2),
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-provider-out",
-                account_id=first.account_id,
-                security_id=old_sid.security_id,
-                date=movement_date,
-                type="transfer",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
+            transaction(
+                "tx-provider-out",
+                first,
+                movement_date,
+                "transfer",
+                security=old_sid,
+                quantity=-10,
+                amount=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-provider-in",
-                account_id=second.account_id,
-                security_id=new_sid.security_id,
-                date=movement_date,
-                type="cash",
+            transaction(
+                "tx-provider-in",
+                second,
+                movement_date,
+                "cash",
+                security=new_sid,
+                quantity=20,
+                amount=0,
                 subtype="external_asset_transfer_in",
-                quantity=Decimal(20),
-                amount=Decimal(0),
             ),
         ]
     )
@@ -1160,23 +1035,17 @@ def test_partial_same_day_transfer_fails_closed(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-out",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
+            transaction(
+                "tx-out",
+                account,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=-10,
+                amount=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
-                quantity=Decimal(6),
-                amount=Decimal(0),
+            transaction(
+                "tx-in", account, movement_date, "transfer", security=security, quantity=6, amount=0
             ),
         ]
     )
@@ -1203,23 +1072,23 @@ def test_same_account_opposite_transfer_legs_do_not_cancel(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-reversal-out",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
+            transaction(
+                "tx-reversal-out",
+                account,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=-10,
+                amount=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-reversal-in",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
+            transaction(
+                "tx-reversal-in",
+                account,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
             ),
         ]
     )
@@ -1246,23 +1115,23 @@ def test_cross_date_transfer_pair_fails_closed_even_when_net_zero(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-out",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=date(2025, 5, 14),
-                type="transfer",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
+            transaction(
+                "tx-out",
+                account,
+                date(2025, 5, 14),
+                "transfer",
+                security=security,
+                quantity=-10,
+                amount=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=date(2025, 5, 15),
-                type="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
+            transaction(
+                "tx-in",
+                account,
+                date(2025, 5, 15),
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
             ),
         ]
     )
@@ -1299,15 +1168,15 @@ def test_known_non_trade_share_movements_fail_closed(
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id=f"tx-{tx_type}-{subtype}",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type=tx_type,
+        transaction(
+            f"tx-{tx_type}-{subtype}",
+            account,
+            date(2025, 5, 15),
+            tx_type,
+            security=security,
+            quantity=1,
+            amount=0,
             subtype=subtype,
-            quantity=Decimal(1),
-            amount=Decimal(0),
         )
     )
     session.commit()
@@ -1338,25 +1207,25 @@ def test_mixed_reinvestment_and_expiration_cannot_cancel(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-reinvestment",
-                account_id=first.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="cash",
+            transaction(
+                "tx-reinvestment",
+                first,
+                movement_date,
+                "cash",
+                security=security,
+                quantity=1,
+                amount=0,
                 subtype="rei",
-                quantity=Decimal(1),
-                amount=Decimal(0),
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-expiration",
-                account_id=second.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="cash",
+            transaction(
+                "tx-expiration",
+                second,
+                movement_date,
+                "cash",
+                security=security,
+                quantity=-1,
+                amount=0,
                 subtype="optionexpiration",
-                quantity=Decimal(-1),
-                amount=Decimal(0),
             ),
         ]
     )
@@ -1408,26 +1277,26 @@ def test_internal_share_event_cannot_cancel_against_transfer_leg(
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id=f"tx-internal-{internal_subtype}",
-                account_id=first.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
+            transaction(
+                f"tx-internal-{internal_subtype}",
+                first,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=1,
+                amount=0,
                 subtype=internal_subtype,
                 name=internal_name,
-                quantity=Decimal(1),
-                amount=Decimal(0),
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id=f"tx-external-{internal_subtype}",
-                account_id=second.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
+            transaction(
+                f"tx-external-{internal_subtype}",
+                second,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=-1,
+                amount=0,
                 subtype="transfer",
-                quantity=Decimal(-1),
-                amount=Decimal(0),
             ),
         ]
     )
@@ -1454,15 +1323,15 @@ def test_unknown_quantity_bearing_event_fails_closed(session):
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-new-provider-event",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="corporate_action",
+        transaction(
+            "tx-new-provider-event",
+            account,
+            date(2025, 5, 15),
+            "corporate_action",
+            security=security,
+            quantity=1,
+            amount=0,
             subtype="new_event",
-            quantity=Decimal(1),
-            amount=Decimal(0),
         )
     )
     session.commit()
@@ -1497,14 +1366,14 @@ def test_unresolvable_share_movement_identity_fails_closed(
         session.flush()
         security_id = security.security_id
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id=f"tx-{security_kind}",
-            account_id=account.account_id,
+        transaction(
+            f"tx-{security_kind}",
+            account,
+            date(2025, 5, 15),
+            "transfer",
+            quantity=1,
+            amount=0,
             security_id=security_id,
-            date=date(2025, 5, 15),
-            type="transfer",
-            quantity=Decimal(1),
-            amount=Decimal(0),
         )
     )
     session.commit()
@@ -1527,16 +1396,16 @@ def test_trade_notional_uses_quantity_times_price_and_excludes_separate_fee(sess
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-fee-bearing-buy",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="buy",
-            quantity=Decimal(2),
-            price=Decimal(10),
-            amount=Decimal(25),
-            fees=Decimal(5),
+        transaction(
+            "tx-fee-bearing-buy",
+            account,
+            date(2025, 5, 15),
+            "buy",
+            security=security,
+            quantity=2,
+            amount=25,
+            price=10,
+            fees=5,
         )
     )
     session.commit()
@@ -1560,16 +1429,16 @@ def test_trade_with_fee_and_no_execution_price_fails_closed(session):
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-ambiguous-notional",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="buy",
-            quantity=Decimal(2),
+        transaction(
+            "tx-ambiguous-notional",
+            account,
+            date(2025, 5, 15),
+            "buy",
+            security=security,
+            quantity=2,
+            amount=25,
             price=None,
-            amount=Decimal(25),
-            fees=Decimal(5),
+            fees=5,
         )
     )
     session.commit()
@@ -1593,16 +1462,16 @@ def test_trade_amount_is_safe_fallback_only_when_fee_is_explicitly_zero(session)
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-zero-fee-amount",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="buy",
-            quantity=Decimal(2),
+        transaction(
+            "tx-zero-fee-amount",
+            account,
+            date(2025, 5, 15),
+            "buy",
+            security=security,
+            quantity=2,
+            amount=20,
             price=None,
-            amount=Decimal(20),
-            fees=Decimal(0),
+            fees=0,
         )
     )
     session.commit()
@@ -1633,16 +1502,16 @@ def test_trade_notional_fails_closed_without_direct_price_unit_contract(
     session.add(security)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id=f"tx-{security_type or 'unknown'}",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="buy",
-            quantity=Decimal(1),
-            price=Decimal(2),
-            amount=Decimal(200),
-            fees=Decimal(0),
+        transaction(
+            f"tx-{security_type or 'unknown'}",
+            account,
+            date(2025, 5, 15),
+            "buy",
+            security=security,
+            quantity=1,
+            amount=200,
+            price=2,
+            fees=0,
         )
     )
     session.commit()
@@ -1668,27 +1537,27 @@ def test_closed_derivative_round_trip_cannot_bypass_endpoint_gate(session):
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-option-buy",
-                account_id=account.account_id,
-                security_id=option.security_id,
-                date=date(2025, 5, 10),
-                type="buy",
-                quantity=Decimal(1),
-                price=Decimal(2),
-                amount=Decimal(200),
-                fees=Decimal(0),
+            transaction(
+                "tx-option-buy",
+                account,
+                date(2025, 5, 10),
+                "buy",
+                security=option,
+                quantity=1,
+                amount=200,
+                price=2,
+                fees=0,
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-option-sell",
-                account_id=account.account_id,
-                security_id=option.security_id,
-                date=date(2025, 5, 20),
-                type="sell",
-                quantity=Decimal(1),
-                price=Decimal(3),
-                amount=Decimal(300),
-                fees=Decimal(0),
+            transaction(
+                "tx-option-sell",
+                account,
+                date(2025, 5, 20),
+                "sell",
+                security=option,
+                quantity=1,
+                amount=300,
+                price=3,
+                fees=0,
             ),
             Benchmark(symbol="SPY", date=start, close=Decimal(100)),
             *_benchmark_bridge("SPY", start, end, 100),
@@ -1715,25 +1584,25 @@ def test_non_quantity_income_and_fee_events_do_not_enter_position_ledger(session
     session.flush()
     session.add_all(
         [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-dividend",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=date(2025, 5, 15),
-                type="cash",
+            transaction(
+                "tx-dividend",
+                account,
+                date(2025, 5, 15),
+                "cash",
+                security=security,
+                quantity=0,
+                amount=-10,
                 subtype="dividend",
-                quantity=Decimal(0),
-                amount=Decimal(-10),
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-fee",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=date(2025, 5, 16),
-                type="fee",
+            transaction(
+                "tx-fee",
+                account,
+                date(2025, 5, 16),
+                "fee",
+                security=security,
+                quantity=0,
+                amount=1,
                 subtype="fee",
-                quantity=Decimal(0),
-                amount=Decimal(1),
             ),
         ]
     )
@@ -1764,27 +1633,9 @@ def test_position_metric_keeps_split_adjusted_price_basis_under_broker_mark_drif
     session.add_all(
         [
             # Eligible qty × Close is 1000 / 1000 / 1200; broker marks drift higher.
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=nvo.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1050),
-            ),
-            HoldingSnapshot(
-                snapshot_date=mid,
-                account_id=account.account_id,
-                security_id=nvo.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=nvo.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1260),
-            ),
+            holding(account, nvo, start, 10, institution_value=1050),
+            holding(account, nvo, mid, 10, institution_value=1100),
+            holding(account, nvo, end, 10, institution_value=1260),
             _split_adjusted_price(nvo.security_id, start, 100),
             *_position_price_bridge(nvo.security_id, start, end, 100),
             _split_adjusted_price(nvo.security_id, end, 120),
@@ -1812,14 +1663,7 @@ def test_position_metric_keeps_split_adjusted_price_basis_under_broker_mark_drif
 
 def _held_window(session, account, security, start, end, quantity) -> None:
     for snapshot_date in (start, end):
-        session.add(
-            HoldingSnapshot(
-                snapshot_date=snapshot_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(quantity),
-            )
-        )
+        session.add(holding(account, security, snapshot_date, quantity))
 
 
 @pytest.mark.parametrize("option_closes", [[], [date(2025, 5, 1), date(2025, 6, 1)]])
@@ -1935,15 +1779,15 @@ def test_quantity_bearing_cash_rows_do_not_block_the_position_ledger(session, ca
         ]
     ):
         session.add(
-            InvestmentTransaction(
-                plaid_investment_transaction_id=f"tx-cash-{index}",
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                date=start + timedelta(days=index + 1),
-                type=tx_type,
-                subtype=subtype,
+            transaction(
+                f"tx-cash-{index}",
+                account,
+                start + timedelta(days=index + 1),
+                tx_type,
+                security=cash,
                 quantity=quantity,
                 amount=quantity,
+                subtype=subtype,
             )
         )
     session.commit()
@@ -1964,15 +1808,15 @@ def test_quantity_bearing_share_row_without_direction_still_fails_closed(session
     session.add(stock)
     session.flush()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-stock-dividend-shares",
-            account_id=account.account_id,
-            security_id=stock.security_id,
-            date=start + timedelta(days=1),
-            type="cash",
+        transaction(
+            "tx-stock-dividend-shares",
+            account,
+            start + timedelta(days=1),
+            "cash",
+            security=stock,
+            quantity=-3,
+            amount=-3,
             subtype="dividend",
-            quantity=Decimal(-3),
-            amount=Decimal(-3),
         )
     )
     session.commit()

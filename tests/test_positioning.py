@@ -71,30 +71,18 @@ class TestTaxTreatment:
             classify_tax_treatment(None, "brokerage", "Schwab Historical") is TaxTreatment.TAXABLE
         )
 
-    def test_name_fallback_brokeragelink_roth(self):
-        # Fidelity feeds omit subtype; the name is the only signal.
-        assert (
-            classify_tax_treatment(None, "investment", "BrokerageLink Roth")
-            is TaxTreatment.TAX_ADVANTAGED
-        )
-
-    def test_name_fallback_brokeragelink(self):
-        assert (
-            classify_tax_treatment(None, "investment", "BrokerageLink")
-            is TaxTreatment.TAX_ADVANTAGED
-        )
-
-    def test_name_fallback_hsa(self):
-        assert (
-            classify_tax_treatment(None, "investment", "Health Savings Account")
-            is TaxTreatment.TAX_ADVANTAGED
-        )
-
-    def test_name_fallback_401k(self):
-        assert (
-            classify_tax_treatment(None, "investment", "META PLATFORMS, INC. 401(K) PLAN")
-            is TaxTreatment.TAX_ADVANTAGED
-        )
+    # Fidelity feeds omit subtype; the name is the only signal.
+    @pytest.mark.parametrize(
+        "name",
+        [
+            pytest.param("BrokerageLink Roth", id="brokeragelink_roth"),
+            pytest.param("BrokerageLink", id="brokeragelink"),
+            pytest.param("Health Savings Account", id="hsa"),
+            pytest.param("META PLATFORMS, INC. 401(K) PLAN", id="401k"),
+        ],
+    )
+    def test_name_fallback(self, name):
+        assert classify_tax_treatment(None, "investment", name) is TaxTreatment.TAX_ADVANTAGED
 
     def test_unknown_when_no_signal(self):
         assert classify_tax_treatment(None, "investment", "Mystery Account") is TaxTreatment.UNKNOWN

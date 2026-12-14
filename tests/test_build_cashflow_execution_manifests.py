@@ -48,7 +48,7 @@ def _database(path: Path, events: list[dict[str, object]]) -> tuple[int, str]:
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32))")
-        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('0031')")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('0033')")
     raw_account_identity = "private-provider-account-id"
     with Session(engine) as session:
         item = Item(
@@ -559,6 +559,28 @@ def test_provider_corroboration_date_must_equal_exact_target_date(tmp_path: Path
             "provider_corroboration_date_does_not_match_target_date"
         )
     engine.dispose()
+
+
+def test_pinned_alembic_revision_is_the_reviewed_head() -> None:
+    assert builder.EXPECTED_ALEMBIC_REVISION == "0033"
+
+
+@pytest.mark.parametrize("revision", ["0031", "0032", "0034", "9999"])
+def test_any_other_alembic_revision_is_refused_without_output(
+    tmp_path: Path, revision: str
+) -> None:
+    database, inventory, csv_path = _inputs(tmp_path, _events(1))
+    engine = create_engine(f"sqlite:///{database}", future=True)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE alembic_version SET version_num = ?", (revision,))
+    engine.dispose()
+    before = _sha256(database)
+
+    with pytest.raises(builder.BuildError, match="alembic_revision_mismatch"):
+        _build(database, inventory, csv_path, tmp_path / "output")
+
+    assert _sha256(database) == before
+    assert not (tmp_path / "output").exists()
 
 
 def test_multiple_same_account_candidates_fail_closed_without_output(tmp_path: Path) -> None:

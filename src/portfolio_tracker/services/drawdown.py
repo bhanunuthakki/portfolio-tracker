@@ -127,7 +127,7 @@ def drawdown_from_index(
     max_dd_trough_date = points[0][0]
     # Track the peak that PRECEDED the eventual max-drawdown trough so we can
     # find when (if ever) the book recovered to it.
-    running_peak_date_for_trough = peak_date
+    trough_peak_value = peak_value
 
     for d, eq in points:
         if eq > peak_value:
@@ -140,25 +140,17 @@ def drawdown_from_index(
         if dd < max_dd:
             max_dd = dd
             max_dd_trough_date = d
-            running_peak_date_for_trough = peak_date
             max_dd_peak_date = peak_date
+            trough_peak_value = peak_value
 
-    # Recovery: the peak equity at the max-drawdown trough, and the first day
-    # after the trough that climbs back to it.
-    trough_peak_value: Decimal | None = None
-    for d, eq in points:
-        if d == running_peak_date_for_trough:
-            trough_peak_value = eq
-            break
-    recovery_date: date | None = None
-    if trough_peak_value is not None:
-        for d, eq in points:
-            if d > max_dd_trough_date and eq >= trough_peak_value:
-                recovery_date = d
-                break
+    # Recovery: the first day after the trough that climbs back to the peak
+    # equity that preceded it.
+    recovery_date = next(
+        (d for d, eq in points if d > max_dd_trough_date and eq >= trough_peak_value), None
+    )
     days_to_recovery = (recovery_date - max_dd_trough_date).days if recovery_date else None
 
-    current_dd = underwater[-1].drawdown_pct if underwater else None
+    current_dd = underwater[-1].drawdown_pct
 
     # Annualized return + Calmar.
     total_return = points[-1][1] - Decimal(1)
@@ -167,7 +159,7 @@ def drawdown_from_index(
     if span_days > 0:
         years = Decimal(span_days) / _DAYS_PER_YEAR
         base = Decimal(1) + total_return
-        if base > 0 and years > 0:
+        if base > 0:
             annualized = (base ** (Decimal(1) / years) - Decimal(1)) * Decimal(100)
     calmar: Decimal | None = None
     if annualized is not None and max_dd < 0:

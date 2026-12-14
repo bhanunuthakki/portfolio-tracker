@@ -35,7 +35,8 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.models import Benchmark, PolicyWeight
+from portfolio_tracker.models import Benchmark
+from portfolio_tracker.services.policy import load_policy_weights
 from portfolio_tracker.services.position_alpha import compute_position_alpha
 
 # The 13-week US T-bill yield is stored under this symbol (percent units) by
@@ -363,11 +364,7 @@ def _benchmark_price_daily_returns_for(
     """Raw-price daily returns matching the position price/trade basis."""
     is_policy = symbol.upper() == _POLICY_PSEUDO_SYMBOL
     if is_policy:
-        weights = {
-            r.ticker: Decimal(r.weight_bps) / Decimal(10000)
-            for r in session.execute(select(PolicyWeight)).scalars().all()
-            if r.weight_bps > 0
-        }
+        weights = load_policy_weights(session)
         if not weights:
             return {}
         target_symbols = set(weights.keys())
@@ -386,24 +383,22 @@ def _benchmark_price_daily_returns_for(
         benchmark_series.setdefault(benchmark_symbol, {})[benchmark_date] = Decimal(close)
     if is_policy and weights is not None:
         return _policy_daily_returns_with_weights(weights, benchmark_series)
-    return _benchmark_daily_returns(benchmark_series.get(symbol, {}))
-
-
-# Compatibility name used by the positioning service. The underlying behavior
-# is deliberately raw-price return so every position-derived risk/correlation
-# consumer shares the same price/trade basis.
-_benchmark_daily_returns_for = _benchmark_price_daily_returns_for
+    return _daily_returns(benchmark_series.get(symbol, {}), {})
 
 
 def _policy_daily_returns(  # pyright: ignore[reportUnusedFunction]
     session: Session, benchmark_series: dict[str, dict[date, Decimal]]
 ) -> dict[date, Decimal]:
-    """Weight-weighted sum of component daily returns."""
-    weights = {
-        r.ticker: Decimal(r.weight_bps) / Decimal(10000)
-        for r in session.execute(select(PolicyWeight)).scalars().all()
-        if r.weight_bps > 0
-    }
+    """Weight-weighted sum of component daily returns.
+
+    For each date d:  r_policy(d) = Σ_i w_i × r_i(d)
+
+    Components missing data on a date are skipped — the policy return for
+    that date sums only the weights that had data, which slightly biases
+    high if a holiday-ish ticker drops out, but is the right behavior for
+    sparse benchmark coverage.
+    """
+    weights = load_policy_weights(session)
     if not weights:
         return {}
     return _policy_daily_returns_with_weights(weights, benchmark_series)
@@ -414,7 +409,7 @@ def _policy_daily_returns_with_weights(
 ) -> dict[date, Decimal]:
     component_returns: dict[str, dict[date, Decimal]] = {}
     for ticker in weights:
-        component_returns[ticker] = _benchmark_daily_returns(benchmark_series.get(ticker, {}))
+        component_returns[ticker] = _daily_returns(benchmark_series.get(ticker, {}), {})
     all_dates: set[date] = set()
     for series in component_returns.values():
         all_dates.update(series)
@@ -444,18 +439,6 @@ def _daily_returns(
         if v_prev <= 0:
             continue
         out[d_curr] = (v_curr - v_prev - cf) / v_prev
-    return out
-
-
-def _benchmark_daily_returns(closes: dict[date, Decimal]) -> dict[date, Decimal]:
-    sorted_dates = sorted(closes.keys())
-    out: dict[date, Decimal] = {}
-    for i in range(1, len(sorted_dates)):
-        d_prev, d_curr = sorted_dates[i - 1], sorted_dates[i]
-        c_prev, c_curr = closes[d_prev], closes[d_curr]
-        if c_prev <= 0:
-            continue
-        out[d_curr] = (c_curr - c_prev) / c_prev
     return out
 
 
@@ -542,9 +525,7 @@ def _sharpe(returns: list[float], rf_daily: float) -> float | None:
     n = len(returns)
     if n < 2:
         return None
-    excess = [r - rf_daily for r in returns]
-    mean = sum(excess) / n
-    var = sum((r - mean) ** 2 for r in excess) / (n - 1)
+    mean, var = _mean_and_sample_variance([r - rf_daily for r in returns])
     if var == 0:
         return None
     return (mean / var**0.5) * (_TRADING_DAYS_PER_YEAR**0.5)
@@ -580,9 +561,7 @@ def _information_ratio(p: list[float], m: list[float]) -> tuple[float | None, fl
     """
     if len(p) < 2:
         return (None, None)
-    diff = [pi - mi for pi, mi in zip(p, m, strict=False)]
-    mean = sum(diff) / len(diff)
-    var = sum((d - mean) ** 2 for d in diff) / (len(diff) - 1)
+    mean, var = _mean_and_sample_variance([pi - mi for pi, mi in zip(p, m, strict=False)])
     if var == 0:
         return (None, 0.0)
     te = var**0.5 * (_TRADING_DAYS_PER_YEAR**0.5)
@@ -594,6 +573,11 @@ def _annualized_volatility(returns: list[float]) -> float | None:
     n = len(returns)
     if n < 2:
         return None
-    mean = sum(returns) / n
-    variance = sum((r - mean) ** 2 for r in returns) / (n - 1)
+    _, variance = _mean_and_sample_variance(returns)
     return (variance**0.5) * (_TRADING_DAYS_PER_YEAR**0.5)
+
+
+def _mean_and_sample_variance(values: list[float]) -> tuple[float, float]:
+    """Mean and the (n-1) sample variance; callers ensure at least two values."""
+    mean = sum(values) / len(values)
+    return mean, sum((v - mean) ** 2 for v in values) / (len(values) - 1)

@@ -44,10 +44,6 @@ def test_ols_perfectly_linear():
     assert correlation == pytest.approx(1.0)
 
 
-def test_ols_too_few_points_returns_nones():
-    assert _ols([0.01], [0.02]) == (None, None, None, None)
-
-
 # ---- _alpha_significance -------------------------------------------------
 
 
@@ -60,10 +56,6 @@ def test_alpha_significance_known_value():
     se, t = _alpha_significance(p, m, beta, alpha)
     assert se == pytest.approx(1 / math.sqrt(18))
     assert t == pytest.approx(5.656854, rel=1e-5)
-
-
-def test_alpha_significance_too_few_points():
-    assert _alpha_significance([0.0, 1.0], [0.0, 1.0], 1.0, 0.0) == (None, None)
 
 
 # ---- _window_risk_free ---------------------------------------------------
@@ -192,11 +184,6 @@ def test_alpha_significance_perfect_fit_is_undefined():
     assert _alpha_significance(p, m, beta, alpha) == (None, None)
 
 
-def test_ols_zero_benchmark_variance_returns_nones():
-    # Benchmark constant → var_m == 0 → undefined slope.
-    assert _ols([0.02, 0.03], [0.01, 0.01]) == (None, None, None, None)
-
-
 # ---- _sharpe -------------------------------------------------------------
 
 
@@ -205,14 +192,6 @@ def test_sharpe_known_value():
     expected = (0.02 / math.sqrt(0.0008)) * _SQRT_252
     assert _sharpe([0.0, 0.04], 0.0) == pytest.approx(expected)
     assert _sharpe([0.0, 0.04], 0.0) == pytest.approx(11.224972, rel=1e-5)
-
-
-def test_sharpe_too_few_points_is_none():
-    assert _sharpe([0.02], 0.0) is None
-
-
-def test_sharpe_zero_variance_is_none():
-    assert _sharpe([0.02, 0.02], 0.0) is None
 
 
 # ---- _sortino ------------------------------------------------------------
@@ -224,11 +203,6 @@ def test_sortino_known_value():
     expected = (0.01 / math.sqrt(0.0004)) * _SQRT_252
     assert _sortino([-0.02, 0.04], 0.0) == pytest.approx(expected)
     assert _sortino([-0.02, 0.04], 0.0) == pytest.approx(7.937254, rel=1e-5)
-
-
-def test_sortino_no_downside_is_none():
-    # No return below rf → downside deviation 0 → undefined.
-    assert _sortino([0.02, 0.03], 0.0) is None
 
 
 # ---- _information_ratio --------------------------------------------------
@@ -250,8 +224,48 @@ def test_information_ratio_zero_tracking_error():
     assert te == 0.0
 
 
-def test_information_ratio_too_few_points():
-    assert _information_ratio([0.01], [0.02]) == (None, None)
+# ---- degenerate inputs ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("compute", "expected"),
+    [
+        pytest.param(
+            lambda: _ols([0.01], [0.02]), (None, None, None, None), id="ols_too_few_points"
+        ),
+        # Benchmark constant → var_m == 0 → undefined slope.
+        pytest.param(
+            lambda: _ols([0.02, 0.03], [0.01, 0.01]),
+            (None, None, None, None),
+            id="ols_zero_benchmark_variance",
+        ),
+        pytest.param(
+            lambda: _alpha_significance([0.0, 1.0], [0.0, 1.0], 1.0, 0.0),
+            (None, None),
+            id="alpha_significance_too_few_points",
+        ),
+        pytest.param(
+            lambda: _information_ratio([0.01], [0.02]),
+            (None, None),
+            id="information_ratio_too_few_points",
+        ),
+    ],
+)
+def test_degenerate_input_returns_none_tuple(compute, expected):
+    assert compute() == expected
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [
+        pytest.param(lambda: _sharpe([0.02], 0.0), id="sharpe_too_few_points"),
+        pytest.param(lambda: _sharpe([0.02, 0.02], 0.0), id="sharpe_zero_variance"),
+        # No return below rf → downside deviation 0 → undefined.
+        pytest.param(lambda: _sortino([0.02, 0.03], 0.0), id="sortino_no_downside"),
+    ],
+)
+def test_degenerate_input_ratio_is_none(compute):
+    assert compute() is None
 
 
 # ---- _daily_returns ------------------------------------------------------

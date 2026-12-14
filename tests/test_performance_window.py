@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from factories import holding, transaction, yfinance_split_adjusted_price
 
 from portfolio_tracker.models import (
     Account,
@@ -13,12 +14,7 @@ from portfolio_tracker.models import (
     AccountValuationSourceKind,
     Benchmark,
     CashFlowSourceAttestation,
-    HoldingSnapshot,
-    InvestmentTransaction,
     Item,
-    Price,
-    PriceAdjustmentBasis,
-    PriceSource,
     Security,
 )
 from portfolio_tracker.services.account_valuations import (
@@ -113,24 +109,10 @@ def test_omitted_end_uses_latest_complete_portfolio_observation(session) -> None
     second = _seed_snapshot_account(session, account_key="second")
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=complete_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
-            )
+            holding(account, security, complete_date, 1, institution_value=100)
             for account in (first, second)
         ]
-        + [
-            HoldingSnapshot(
-                snapshot_date=partial_later_date,
-                account_id=first.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(101),
-            )
-        ]
+        + [holding(first, security, partial_later_date, 1, institution_value=101)]
     )
     session.commit()
 
@@ -204,15 +186,15 @@ def test_bank_account_without_activity_does_not_block_a_complete_observation(ses
 def test_bank_account_with_in_window_activity_stays_in_the_universe(session) -> None:
     bank = _seed_bank_account(session)
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="bank-activity",
-            account_id=bank.account_id,
-            date=date(2026, 10, 6),
+        transaction(
+            "bank-activity",
+            bank,
+            date(2026, 10, 6),
+            "cash",
+            quantity=0,
+            amount=10,
             name="Activity",
-            quantity=Decimal(0),
-            amount=Decimal(10),
-            price=Decimal(0),
-            type="cash",
+            price=0,
             subtype="deposit",
             currency="USD",
         )
@@ -281,21 +263,13 @@ def test_single_observation_returns_unavailable_instead_of_crashing(client, sess
     account = _seed_snapshot_account(session, account_key="single-window")
     session.add(security)
     session.flush()
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=observed,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, observed, 1, institution_value=100))
     session.commit()
 
-    response = client.get("/api/portfolio/performance")
+    response = client.get("/api/v1/analytics/performance")
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = response.json()["series"]
     assert payload["calculation_status"] == "unavailable"
     assert "performance_window_too_short" in payload["calculation_reason_codes"]
 
@@ -309,21 +283,15 @@ def test_include_backfill_preserves_two_year_transaction_walkback_default(sessio
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=observed,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="backfill-window-transaction",
-                account_id=account.account_id,
-                date=transaction_date,
+            holding(account, security, observed, 1, institution_value=100),
+            transaction(
+                "backfill-window-transaction",
+                account,
+                transaction_date,
+                "buy",
+                quantity=1,
+                amount=50,
                 name="Buy",
-                quantity=Decimal(1),
-                amount=Decimal(50),
-                type="buy",
                 currency="USD",
             ),
         ]
@@ -346,13 +314,7 @@ def test_omitted_window_selects_one_matched_observation_basis(session) -> None:
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=as_of,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=value,
-            )
+            holding(account, security, as_of, 1, institution_value=value)
             for as_of, value in (
                 (snapshot_start, Decimal(100)),
                 (snapshot_end, Decimal(110)),
@@ -393,13 +355,7 @@ def test_modeled_explicit_start_uses_latest_holdings_end_not_newer_total(session
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=snapshot_end,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(110),
-            ),
+            holding(account, security, snapshot_end, 1, institution_value=110),
             AccountValuationObservation(
                 observation_key="e" * 64,
                 account_id=account.account_id,
@@ -432,54 +388,32 @@ def test_performance_end_remains_exact_when_caller_supplies_it(client, session) 
     session.add(security)
     session.flush()
     account = _seed_snapshot_account(session, account_key="explicit")
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=observed,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, observed, 1, institution_value=100))
     session.commit()
 
     params = {
         "start_date": requested_start.isoformat(),
         "end_date": requested_end.isoformat(),
     }
-    legacy = client.get("/api/portfolio/performance", params=params)
     versioned = client.get("/api/v1/analytics/performance", params=params)
 
-    assert legacy.status_code == 200
     assert versioned.status_code == 200
-    assert legacy.json()["end_date"] == requested_end.isoformat()
-    assert versioned.json()["series"] == legacy.json()
+    assert versioned.json()["series"]["end_date"] == requested_end.isoformat()
 
 
-def test_legacy_and_v1_default_performance_windows_are_identical(client, session) -> None:
+def test_v1_default_performance_window_ends_at_latest_observation(client, session) -> None:
     observed = date(2026, 8, 28)
     security = Security(plaid_security_id="parity-security", ticker="PARITY", type="cs")
     session.add(security)
     session.flush()
     account = _seed_snapshot_account(session, account_key="parity")
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=observed,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, observed, 1, institution_value=100))
     session.commit()
 
-    legacy = client.get("/api/portfolio/performance")
     versioned = client.get("/api/v1/analytics/performance")
 
-    assert legacy.status_code == 200
     assert versioned.status_code == 200
-    assert legacy.json()["end_date"] == observed.isoformat()
-    assert versioned.json()["series"] == legacy.json()
+    assert versioned.json()["series"]["end_date"] == observed.isoformat()
 
 
 @pytest.mark.parametrize(
@@ -590,13 +524,10 @@ def test_complete_account_totals_supply_boundaries_and_receipt_keys(
     assert (resolved_start, resolved_end) == (start, end)
 
     params = {"start_date": start.isoformat(), "end_date": end.isoformat()}
-    legacy = client.get("/api/portfolio/performance", params=params)
     versioned = client.get("/api/v1/analytics/performance", params=params)
 
-    assert legacy.status_code == 200
     assert versioned.status_code == 200
-    payload = legacy.json()
-    assert versioned.json()["series"] == payload
+    payload = versioned.json()["series"]
     assert payload["base_value"] == "1000.000000"
     assert payload["calculation_status"] == "available"
     assert payload["reconstruction_certification"] == expected_certification
@@ -698,13 +629,10 @@ def test_first_class_lookback_horizons_have_legacy_v1_parity_and_exact_receipts(
     session.commit()
 
     params = {"start_date": start.isoformat(), "end_date": end.isoformat()}
-    legacy = client.get("/api/portfolio/performance", params=params)
     versioned = client.get("/api/v1/analytics/performance", params=params)
 
-    assert legacy.status_code == 200
     assert versioned.status_code == 200
-    payload = legacy.json()
-    assert versioned.json()["series"] == payload
+    payload = versioned.json()["series"]
     assert payload["calculation_status"] == "available"
     assert payload["reconstruction_certification"] == "observed_certified"
     assert payload["start_date"] == start.isoformat()
@@ -809,12 +737,12 @@ def test_partial_account_total_boundary_has_precise_unavailable_reason(client, s
     session.commit()
 
     response = client.get(
-        "/api/portfolio/performance",
+        "/api/v1/analytics/performance",
         params={"start_date": start.isoformat(), "end_date": end.isoformat()},
     )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = response.json()["series"]
     assert payload["calculation_status"] == "unavailable"
     assert "partial_account_valuation_end_date" in payload["calculation_reason_codes"]
     assert "portfolio_end_value_unavailable" in payload["calculation_reason_codes"]
@@ -866,13 +794,7 @@ def test_incomplete_account_total_does_not_poison_matched_holdings_boundaries(se
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=as_of,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=value,
-            )
+            holding(account, security, as_of, 1, institution_value=value)
             for as_of, value in ((start, Decimal(100)), (end, Decimal(110)))
         ]
         + [
@@ -913,20 +835,8 @@ def test_incomplete_current_total_does_not_poison_modeled_opening(session) -> No
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(110),
-            ),
-            Price(
-                security_id=security.security_id,
-                date=start,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
+            holding(account, security, end, 1, institution_value=110),
+            yfinance_split_adjusted_price(security, start, 100),
             _valuation_row(
                 account_id=account.account_id,
                 as_of_date=end,
@@ -979,14 +889,14 @@ def test_active_investment_account_without_value_evidence_cannot_disappear(clien
             )
         ]
         + [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="missing-account-deposit",
-                account_id=missing.account_id,
-                date=start + timedelta(days=10),
+            transaction(
+                "missing-account-deposit",
+                missing,
+                start + timedelta(days=10),
+                "cash",
+                quantity=0,
+                amount=-500,
                 name="Deposit",
-                quantity=Decimal(0),
-                amount=Decimal(-500),
-                type="cash",
                 subtype="deposit",
                 currency="USD",
             )
@@ -995,12 +905,12 @@ def test_active_investment_account_without_value_evidence_cannot_disappear(clien
     session.commit()
 
     response = client.get(
-        "/api/portfolio/performance",
+        "/api/v1/analytics/performance",
         params={"start_date": start.isoformat(), "end_date": end.isoformat()},
     )
 
     assert response.status_code == 200
-    payload = response.json()
+    payload = response.json()["series"]
     assert payload["calculation_status"] == "unavailable"
     assert payload["valuation_account_ids"] == sorted([observed.account_id, missing.account_id])
     assert "portfolio_account_universe_coverage_incomplete" in payload["calculation_reason_codes"]
@@ -1027,13 +937,7 @@ def test_account_total_on_only_one_boundary_keeps_matched_holdings_basis(client,
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=as_of,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=value,
-            )
+            holding(account, security, as_of, 1, institution_value=value)
             for as_of, value in ((start, Decimal(900)), (end, Decimal(1100)))
         ]
         + [
@@ -1057,9 +961,9 @@ def test_account_total_on_only_one_boundary_keeps_matched_holdings_basis(client,
     session.commit()
 
     payload = client.get(
-        "/api/portfolio/performance",
+        "/api/v1/analytics/performance",
         params={"start_date": start.isoformat(), "end_date": end.isoformat()},
-    ).json()
+    ).json()["series"]
 
     assert payload["opening_value_provenance"] == "observed_complete_snapshot"
     assert payload["ending_value_provenance"] == "observed_complete_snapshot"
@@ -1088,13 +992,13 @@ def test_account_total_only_book_rejects_index_exclusion(client, session) -> Non
     session.commit()
 
     payload = client.get(
-        "/api/portfolio/performance",
+        "/api/v1/analytics/performance",
         params={
             "start_date": start.isoformat(),
             "end_date": end.isoformat(),
             "exclude_index_etfs": True,
         },
-    ).json()
+    ).json()["series"]
 
     assert payload["calculation_status"] == "unavailable"
     assert "account_valuation_index_exclusion_unsupported" in payload["calculation_reason_codes"]
@@ -1106,22 +1010,14 @@ def test_drawdown_and_risk_defaults_share_performance_observation_window(client,
     account = _seed_snapshot_account(session, account_key="risk-window")
     session.add(security)
     session.flush()
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=observed,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, observed, 1, institution_value=100))
     session.commit()
 
-    legacy = client.get("/api/portfolio/drawdown").json()
     combined = client.get("/api/v1/analytics/risk").json()
     drawdown = client.get("/api/v1/analytics/drawdown").json()
 
-    assert legacy["start_date"] == legacy["end_date"] == observed.isoformat()
+    assert drawdown["drawdown"]["start_date"] == observed.isoformat()
+    assert drawdown["drawdown"]["end_date"] == observed.isoformat()
     assert combined["drawdown"]["start_date"] == observed.isoformat()
     assert combined["drawdown"]["end_date"] == observed.isoformat()
     assert drawdown["drawdown"] == combined["drawdown"]

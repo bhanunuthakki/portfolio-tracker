@@ -10,9 +10,14 @@ The report is read-only. Findings are computed on demand — no caching.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
+from typing import cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -904,3 +909,135 @@ def _find_unconfirmed_option_direction(session: Session) -> list[DataQualityFind
                 )
             )
     return findings
+
+
+# --- post-refresh state-transition diff (value-free, no snooze ledger) ------
+
+_ACTIONABLE_SEVERITIES: frozenset[str] = frozenset({WARNING, ERROR})
+
+# Only non-holding, non-monetary structural identifiers are emitted verbatim.
+# Identity fields that could name a holding or institution are hashed so logs
+# and the local state file never expose positions, balances, or broker names.
+_SAFE_CONTEXT_KEYS: tuple[str, ...] = (
+    "account_id",
+    "item_id",
+    "security_id",
+    "source",
+    "date",
+    "reason",
+    "active_item_ids",
+)
+# `contract` and `account_mask` identify option-direction findings, which carry
+# no `account_id`/`security_id`; without them distinct contracts share one key.
+_HASHED_CONTEXT_KEYS: tuple[str, ...] = (
+    "ticker",
+    "symbol",
+    "missing_tickers",
+    "contract",
+    "account_mask",
+    "plaid_security_id",
+    "institution",
+    "name",
+)
+
+
+@dataclass(frozen=True)
+class DataQualityTransition:
+    """State-transition diff of actionable (`warning`/`error`) findings."""
+
+    active_keys: tuple[str, ...]
+    new_keys: tuple[str, ...]
+    resolved_keys: tuple[str, ...]
+    new_by_category: dict[str, int]
+    active_by_category: dict[str, int]
+    baseline_initialized: bool
+
+
+def finding_key(finding: DataQualityFindingOut) -> str:
+    """Return a deterministic, value-free, holding-free key for one finding."""
+    parts = [finding.category, finding.severity]
+    for key in _SAFE_CONTEXT_KEYS:
+        val = finding.context.get(key)
+        if val:
+            parts.append(f"{key}={val}")
+    hashed_inputs = [
+        f"{key}={finding.context[key]}" for key in _HASHED_CONTEXT_KEYS if finding.context.get(key)
+    ]
+    if hashed_inputs:
+        digest = hashlib.sha256("|".join(hashed_inputs).encode("utf-8")).hexdigest()[:12]
+        parts.append(f"ref={digest}")
+    return "|".join(parts)
+
+
+def _load_previous_keys(state_path: Path) -> frozenset[str] | None:
+    """Return the stored active keys, or None when no usable baseline exists.
+
+    A missing, unreadable, non-JSON, or malformed state file is treated as "no
+    baseline" so one bad write cannot fail every later refresh.
+    """
+    try:
+        raw: object = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    stored = cast("dict[str, object]", raw).get("active_keys")
+    if not isinstance(stored, list):
+        return None
+    items = cast("list[object]", stored)
+    keys = [item for item in items if isinstance(item, str)]
+    if len(keys) != len(items):
+        return None
+    return frozenset(keys)
+
+
+def diff_and_persist_findings(
+    report: DataQualityReportOut,
+    state_path: Path,
+    *,
+    as_of: date,
+) -> DataQualityTransition:
+    """Compare actionable findings against the prior run and atomically save state.
+
+    Stores only active finding keys (no `dismissed_until` or snooze ledger).
+    Intentional exceptions belong exclusively in `services/owner_rulings.py`.
+    """
+    actionable = [f for f in report.findings if f.severity in _ACTIONABLE_SEVERITIES]
+    current_map: dict[str, str] = {}
+    for finding in actionable:
+        current_map[finding_key(finding)] = finding.category
+    current_keys = frozenset(current_map)
+
+    loaded = _load_previous_keys(state_path)
+    baseline_initialized = loaded is None
+    previous_keys: frozenset[str] = loaded if loaded is not None else frozenset()
+
+    new_keys = tuple(sorted(current_keys - previous_keys)) if not baseline_initialized else ()
+    resolved_keys = tuple(sorted(previous_keys - current_keys)) if not baseline_initialized else ()
+
+    new_by_category: dict[str, int] = defaultdict(int)
+    for key in new_keys:
+        new_by_category[current_map[key]] += 1
+
+    active_by_category: dict[str, int] = defaultdict(int)
+    for key in current_keys:
+        active_by_category[current_map[key]] += 1
+
+    payload = {
+        "schema_version": 1,
+        "as_of": as_of.isoformat(),
+        "active_keys": sorted(current_keys),
+    }
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(state_path)
+
+    return DataQualityTransition(
+        active_keys=tuple(sorted(current_keys)),
+        new_keys=new_keys,
+        resolved_keys=resolved_keys,
+        new_by_category=dict(sorted(new_by_category.items())),
+        active_by_category=dict(sorted(active_by_category.items())),
+        baseline_initialized=baseline_initialized,
+    )

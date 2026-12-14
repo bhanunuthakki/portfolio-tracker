@@ -217,3 +217,63 @@ def build_accounts_result(
         generated_at=generated_at,
     )
     return AccountsV1Result(meta=meta, accounts=accounts)
+
+
+def accounts_envelope(
+    accounts: AccountsV1Result,
+    *,
+    as_of: date | None,
+    methodology: str,
+    links: dict[str, str],
+    methodology_version: str = "1",
+    included_account_ids: frozenset[int] | None = None,
+    narrow_sources_to_included: bool = False,
+    warnings: list[V1Warning] | None = None,
+    today: date | None = None,
+    generated_at: datetime | None = None,
+) -> V1Meta:
+    """Envelope for a resource whose sources, coverage, and last sync come
+    from the accounts builder.
+
+    ``included_account_ids`` narrows the coverage: every other account counts
+    as excluded. ``narrow_sources_to_included`` also narrows the source
+    providers and the last successful sync to those accounts.
+    """
+    accounts_meta = accounts.meta
+    coverage = accounts_meta.account_coverage
+    source_providers = accounts_meta.source_providers
+    last_successful_sync_at = accounts_meta.last_successful_sync_at
+    if included_account_ids is not None:
+        previously_included = set(coverage.included_account_ids)
+        coverage = V1AccountCoverage(
+            included_account_ids=sorted(included_account_ids),
+            excluded_account_ids=sorted(
+                set(coverage.excluded_account_ids) | (previously_included - included_account_ids)
+            ),
+            lagging_account_ids=sorted(set(coverage.lagging_account_ids) & included_account_ids),
+        )
+        if narrow_sources_to_included:
+            included_accounts = [
+                account
+                for account in accounts.accounts
+                if account.account_id in included_account_ids
+            ]
+            source_providers = sorted({account.provider for account in included_accounts})
+            sync_times = [
+                account.last_successful_sync_at
+                for account in included_accounts
+                if account.last_successful_sync_at is not None
+            ]
+            last_successful_sync_at = max(sync_times) if sync_times else None
+    return build_meta(
+        as_of=as_of,
+        source_providers=source_providers,
+        coverage=coverage,
+        last_successful_sync_at=last_successful_sync_at,
+        warnings=warnings or [],
+        links=links,
+        methodology=methodology,
+        methodology_version=methodology_version,
+        today=today,
+        generated_at=generated_at,
+    )

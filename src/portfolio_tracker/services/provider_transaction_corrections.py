@@ -9,7 +9,6 @@ SQLite backup are both hash-bound to explicit owner approval.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sqlite3
@@ -27,6 +26,13 @@ from portfolio_tracker.models import (
     CashFlowReconciliationRun,
     InvestmentTransaction,
     ProviderTransactionCorrectionReceipt,
+)
+from portfolio_tracker.services.evidence import (
+    canonical_sha256,
+    decimal_text,
+    file_sha256,
+    optional_decimal_text,
+    sha256_hex,
 )
 
 if TYPE_CHECKING:
@@ -107,19 +113,6 @@ class ProviderTransactionCorrectionApplyResult:
     created: bool
 
 
-def _digest(payload: object) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _decimal_text(value: Decimal | None) -> str | None:
-    if value is None:
-        return None
-    if value == 0:
-        return "0"
-    return format(value.normalize(), "f")
-
-
 def _stored_payload(transaction: InvestmentTransaction) -> dict[str, JsonValue]:
     return {
         "account_id": transaction.account_id,
@@ -127,14 +120,12 @@ def _stored_payload(transaction: InvestmentTransaction) -> dict[str, JsonValue]:
         "date": transaction.date.isoformat(),
         "type": transaction.type,
         "subtype": transaction.subtype,
-        "amount": _decimal_text(Decimal(transaction.amount)),
-        "quantity": _decimal_text(Decimal(transaction.quantity)),
+        "amount": decimal_text(Decimal(transaction.amount)),
+        "quantity": decimal_text(Decimal(transaction.quantity)),
         "price": (
-            _decimal_text(Decimal(transaction.price)) if transaction.price is not None else None
+            decimal_text(Decimal(transaction.price)) if transaction.price is not None else None
         ),
-        "fees": (
-            _decimal_text(Decimal(transaction.fees)) if transaction.fees is not None else None
-        ),
+        "fees": (decimal_text(Decimal(transaction.fees)) if transaction.fees is not None else None),
         "currency": transaction.currency,
         "name": transaction.name,
     }
@@ -158,10 +149,10 @@ def _source_payload(
         "date": transaction.date.isoformat(),
         "type": transaction.type,
         "subtype": transaction.subtype,
-        "amount": _decimal_text(transaction.amount),
-        "quantity": _decimal_text(transaction.quantity),
-        "price": _decimal_text(transaction.price),
-        "fees": _decimal_text(transaction.fees),
+        "amount": optional_decimal_text(transaction.amount),
+        "quantity": optional_decimal_text(transaction.quantity),
+        "price": optional_decimal_text(transaction.price),
+        "fees": optional_decimal_text(transaction.fees),
         "currency": transaction.currency,
         "name": transaction.name,
     }
@@ -212,7 +203,7 @@ def preview_provider_transaction_corrections(
         or not capture.delivery.is_complete
     ):
         raise ProviderTransactionCorrectionError("provider_delivery_binding_invalid")
-    account_identity_sha256 = _digest(
+    account_identity_sha256 = canonical_sha256(
         {
             "provider": capture.delivery.provider,
             "provider_account_id": capture.provider_account_id,
@@ -241,8 +232,8 @@ def preview_provider_transaction_corrections(
                 changed_fields=changes,
                 before_payload=before,
                 after_payload=after,
-                before_payload_sha256=_digest(before),
-                after_payload_sha256=_digest(after),
+                before_payload_sha256=canonical_sha256(before),
+                after_payload_sha256=canonical_sha256(after),
             )
         )
     ordered = tuple(sorted(corrections, key=lambda item: item.provider_record_id))
@@ -257,7 +248,7 @@ def preview_provider_transaction_corrections(
         "corrections": [_correction_payload(item) for item in ordered],
     }
     return ProviderTransactionCorrectionPlan(
-        plan_digest=_digest(digest_payload),
+        plan_digest=canonical_sha256(digest_payload),
         provider=capture.delivery.provider,
         account_id=capture.account_id,
         account_identity_sha256=account_identity_sha256,
@@ -288,18 +279,14 @@ def write_provider_transaction_correction_preview(
     except FileExistsError as exc:
         raise ProviderTransactionCorrectionError("correction_preview_already_exists") from exc
     destination.chmod(0o600)
-    return hashlib.sha256(encoded).hexdigest()
+    return sha256_hex(encoded)
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     try:
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
+        return file_sha256(path)
     except OSError as exc:
         raise ProviderTransactionCorrectionError("approval_evidence_unreadable") from exc
-    return digest.hexdigest()
 
 
 def _verify_preview(
@@ -338,10 +325,10 @@ def _backup_transaction_payload(
         "date": str(row[2]),
         "type": str(row[3]),
         "subtype": str(row[4]) if row[4] is not None else None,
-        "amount": _decimal_text(Decimal(str(row[5]))),
-        "quantity": _decimal_text(Decimal(str(row[6]))),
-        "price": _decimal_text(Decimal(str(row[7]))) if row[7] is not None else None,
-        "fees": _decimal_text(Decimal(str(row[8]))) if row[8] is not None else None,
+        "amount": decimal_text(Decimal(str(row[5]))),
+        "quantity": decimal_text(Decimal(str(row[6]))),
+        "price": decimal_text(Decimal(str(row[7]))) if row[7] is not None else None,
+        "fees": decimal_text(Decimal(str(row[8]))) if row[8] is not None else None,
         "currency": str(row[9]),
         "name": str(row[10]) if row[10] is not None else None,
     }
@@ -362,7 +349,7 @@ def _verify_backup(
                 raise ProviderTransactionCorrectionError("backup_integrity_check_failed")
             for correction in plan.corrections:
                 payload = _backup_transaction_payload(connection, correction.provider_record_id)
-                if payload is None or _digest(payload) != correction.before_payload_sha256:
+                if payload is None or canonical_sha256(payload) != correction.before_payload_sha256:
                     raise ProviderTransactionCorrectionError(
                         "backup_does_not_match_previewed_state"
                     )
@@ -422,7 +409,7 @@ def _verify_existing_apply(
         if (
             correction is None
             or stored is None
-            or _digest(_stored_payload(stored)) != correction.after_payload_sha256
+            or canonical_sha256(_stored_payload(stored)) != correction.after_payload_sha256
             or receipt.before_payload_sha256 != correction.before_payload_sha256
             or receipt.after_payload_sha256 != correction.after_payload_sha256
         ):
@@ -455,7 +442,7 @@ def apply_provider_transaction_corrections(
     if current != plan:
         raise ProviderTransactionCorrectionError("correction_plan_stale")
 
-    run_id = _digest(
+    run_id = canonical_sha256(
         {
             "plan_digest": plan.plan_digest,
             "software_revision": approval.software_revision,

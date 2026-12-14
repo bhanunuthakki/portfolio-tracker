@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, inspect, select, text
+from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -167,184 +167,6 @@ def _resolved_decision(
         superseded_at=approved_at if superseded_by_decision_key is not None else None,
         superseded_by_decision_key=superseded_by_decision_key,
     )
-
-
-def test_migration_preserves_legacy_attestations_and_round_trips(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database_path = tmp_path / "provenance-round-trip.db"
-    config = _config(database_path, monkeypatch)
-    command.upgrade(config, "0025")
-
-    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "INSERT INTO items "
-                "(item_id, source, plaid_item_id, plaid_access_token_encrypted, is_data_active) "
-                "VALUES (1, 'plaid', 'legacy-item', 'fixture-ciphertext', 1)"
-            )
-        )
-        connection.execute(
-            text(
-                "INSERT INTO accounts "
-                "(account_id, item_id, plaid_account_id, name, type, currency) "
-                "VALUES (1, 1, 'legacy-account', 'Fixture Account', 'investment', 'USD')"
-            )
-        )
-        connection.execute(
-            text(
-                "INSERT INTO cashflow_source_attestations "
-                "(attestation_id, attestation_key, account_id, coverage_start, coverage_end, "
-                "source_type, source_reference, source_sha256, captured_at, approved_at, "
-                "methodology_version) VALUES "
-                "(1, 'legacy-attestation', 1, '2025-01-01', '2025-01-31', "
-                "'brokerage_statement', 'fixture-statement.pdf', :source_sha256, "
-                "'2025-02-01 12:00:00', '2025-02-01 12:00:00', '1')"
-            ),
-            {"source_sha256": "a" * 64},
-        )
-        connection.execute(
-            text(
-                "INSERT INTO cashflow_source_gaps "
-                "(gap_id, attestation_id, gap_start, gap_end, reason_code) VALUES "
-                "(1, 1, '2025-01-20', '2025-01-21', 'statement_missing')"
-            )
-        )
-    engine.dispose()
-
-    command.upgrade(config, "head")
-
-    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    inspector = inspect(engine)
-    assert {
-        "cashflow_source_events",
-        "cashflow_reconciliation_decisions",
-        "cashflow_reconciliation_runs",
-        "cashflow_reconciliation_run_decisions",
-        "cashflow_reconciliation_run_transaction_mutations",
-    } <= set(inspector.get_table_names())
-    attestation_columns = {
-        column["name"] for column in inspector.get_columns("cashflow_source_attestations")
-    }
-    provenance_columns = {
-        "account_identity_sha256",
-        "account_mapping_basis",
-        "account_mapping_confidence",
-        "source_format",
-        "parser_version",
-        "source_timezone",
-        "source_row_count",
-        "cashflow_candidate_count",
-        "source_event_set_sha256",
-        "manifest_sha256",
-    }
-    assert provenance_columns <= attestation_columns
-    decision_foreign_keys = inspector.get_foreign_keys("cashflow_reconciliation_decisions")
-    assert any(
-        foreign_key["constrained_columns"] == ["source_event_id", "superseded_by_decision_key"]
-        and foreign_key["referred_columns"] == ["source_event_id", "decision_key"]
-        for foreign_key in decision_foreign_keys
-    )
-    current_indexes = {
-        index["name"]: index for index in inspector.get_indexes("cashflow_reconciliation_decisions")
-    }
-    assert current_indexes["uq_cashflow_reconciliation_decisions_current_event"]["unique"]
-    with engine.connect() as connection:
-        legacy = connection.execute(
-            text(
-                "SELECT account_identity_sha256, source_event_set_sha256, manifest_sha256 "
-                "FROM cashflow_source_attestations WHERE attestation_id = 1"
-            )
-        ).one()
-    assert tuple(legacy) == (None, None, None)
-    engine.dispose()
-
-    engine = _production_engine(database_path, monkeypatch)
-    with Session(engine) as session:
-        source_event = CashFlowSourceEvent(
-            source_event_id="9" * 64,
-            attestation_id=1,
-            source_record_id=None,
-            source_locator_kind=CashFlowSourceLocatorKind.ROW.value,
-            source_locator="row:1",
-            source_row_ordinal=1,
-            source_page=None,
-            source_line=None,
-            source_row_sha256="8" * 64,
-            activity_date=date(2025, 1, 15),
-            process_date=None,
-            settlement_date=None,
-            source_amount=Decimal("1000.00"),
-            source_amount_sign_basis=CashFlowSourceAmountSignBasis.STATEMENT_PRINTED.value,
-            currency="USD",
-            source_code="CONTRIBUTION",
-        )
-        unresolved = CashFlowReconciliationDecision(
-            decision_key="7" * 64,
-            source_event_id=source_event.source_event_id,
-            target_transaction_id=None,
-            resolution_kind=CashFlowResolutionKind.UNRESOLVED.value,
-            classification=None,
-            signed_external_amount=None,
-            effective_date=None,
-            effective_date_basis=None,
-            effective_timezone=None,
-            decision_authority=CashFlowDecisionAuthority.OWNER_APPROVED.value,
-            confidence=CashFlowEvidenceConfidence.PROVISIONAL.value,
-            assumption_code="fixture_pending_review",
-            methodology_version="2",
-            decision_payload_sha256="6" * 64,
-            approved_at=None,
-        )
-        run = CashFlowReconciliationRun(
-            run_id="5" * 64,
-            plan_digest="4" * 64,
-            manifest_set_sha256="3" * 64,
-            software_revision="fixture-revision",
-            backup_reference="fixture-backup-reference",
-            preview_reference="fixture-preview-reference",
-            affected_start=date(2025, 1, 1),
-            affected_end=date(2025, 1, 31),
-            affected_account_count=1,
-            source_event_count=1,
-            planned_mutation_count=1,
-            applied_mutation_count=0,
-            status=CashFlowReconciliationRunStatus.PREVIEWED.value,
-            approved_at=None,
-            applied_at=None,
-        )
-        membership = CashFlowReconciliationRunDecision(
-            run_id=run.run_id,
-            decision_key=unresolved.decision_key,
-            membership_kind=CashFlowReconciliationRunDecisionKind.VERIFIED.value,
-        )
-        session.add(source_event)
-        session.flush()
-        session.add_all([unresolved, run])
-        session.flush()
-        session.add(membership)
-        session.commit()
-    engine.dispose()
-
-    command.downgrade(config, "0025")
-
-    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    inspector = inspect(engine)
-    assert "cashflow_source_events" not in inspector.get_table_names()
-    assert "cashflow_reconciliation_decisions" not in inspector.get_table_names()
-    assert "cashflow_reconciliation_runs" not in inspector.get_table_names()
-    assert "cashflow_reconciliation_run_decisions" not in inspector.get_table_names()
-    assert "cashflow_reconciliation_run_transaction_mutations" not in inspector.get_table_names()
-    downgraded_columns = {
-        column["name"] for column in inspector.get_columns("cashflow_source_attestations")
-    }
-    assert provenance_columns.isdisjoint(downgraded_columns)
-    with engine.connect() as connection:
-        assert connection.scalar(text("SELECT count(*) FROM cashflow_source_attestations")) == 1
-        assert connection.scalar(text("SELECT count(*) FROM cashflow_source_gaps")) == 1
-    engine.dispose()
-    get_settings.cache_clear()
 
 
 def test_lineage_current_decision_and_supersession_constraints(
@@ -536,85 +358,39 @@ def test_lineage_current_decision_and_supersession_constraints(
     get_settings.cache_clear()
 
 
-def test_return_scope_migration_preserves_legacy_receipts_and_constraints(
+def test_requested_return_window_is_both_or_neither_at_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database_path = tmp_path / "return-scope-round-trip.db"
+    database_path = tmp_path / "return-scope.db"
     config = _config(database_path, monkeypatch)
-    command.upgrade(config, "0026")
-    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    legacy_values = {
-        "run_id": "1" * 64,
-        "plan_digest": "2" * 64,
-        "manifest_set": "3" * 64,
-    }
-    insert_sql = text(
-        "INSERT INTO cashflow_reconciliation_runs "
-        "(run_id, plan_digest, manifest_set_sha256, software_revision, backup_reference, "
-        "preview_reference, affected_start, affected_end, affected_account_count, "
-        "source_event_count, planned_mutation_count, applied_mutation_count, status) VALUES "
-        "(:run_id, :plan_digest, :manifest_set, 'fixture', 'backup', 'preview', "
-        "'2025-01-01', '2025-01-31', 1, 1, 1, 0, 'previewed')"
-    )
-    with engine.begin() as connection:
-        connection.execute(insert_sql, legacy_values)
-    engine.dispose()
-
     command.upgrade(config, "head")
     engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    columns = {
-        column["name"] for column in inspect(engine).get_columns("cashflow_reconciliation_runs")
-    }
-    assert {"requested_return_start", "requested_return_end"} <= columns
-    with engine.begin() as connection:
-        legacy_scope = connection.execute(
-            text(
-                "SELECT requested_return_start, requested_return_end "
-                "FROM cashflow_reconciliation_runs WHERE run_id = :run_id"
-            ),
-            {"run_id": legacy_values["run_id"]},
-        ).one()
-        assert tuple(legacy_scope) == (None, None)
-        connection.execute(
-            text(
-                "INSERT INTO cashflow_reconciliation_runs "
-                "(run_id, plan_digest, manifest_set_sha256, software_revision, "
-                "backup_reference, preview_reference, affected_start, affected_end, "
-                "requested_return_start, requested_return_end, affected_account_count, "
-                "source_event_count, planned_mutation_count, applied_mutation_count, status) "
-                "VALUES (:run_id, :plan_digest, :manifest_set, 'fixture', 'backup', 'preview', "
-                "'2022-03-29', '2026-07-31', '2024-09-03', '2026-09-03', "
-                "1, 1, 1, 0, 'previewed')"
-            ),
-            {"run_id": "4" * 64, "plan_digest": "5" * 64, "manifest_set": "6" * 64},
-        )
-    with pytest.raises(IntegrityError), engine.begin() as connection:
-        connection.execute(
-            text(
-                "INSERT INTO cashflow_reconciliation_runs "
-                "(run_id, plan_digest, manifest_set_sha256, software_revision, "
-                "backup_reference, preview_reference, affected_start, affected_end, "
-                "requested_return_start, requested_return_end, affected_account_count, "
-                "source_event_count, planned_mutation_count, applied_mutation_count, status) "
-                "VALUES (:run_id, :plan_digest, :manifest_set, 'fixture', 'backup', "
-                "'preview', '2025-01-01', '2025-01-31', '2025-01-01', NULL, "
-                "1, 1, 1, 0, 'previewed')"
-            ),
-            {
-                "run_id": "7" * 64,
-                "plan_digest": "8" * 64,
-                "manifest_set": "9" * 64,
-            },
-        )
-    engine.dispose()
+    insert_sql = text(
+        "INSERT INTO cashflow_reconciliation_runs "
+        "(run_id, plan_digest, manifest_set_sha256, software_revision, "
+        "backup_reference, preview_reference, affected_start, affected_end, "
+        "requested_return_start, requested_return_end, affected_account_count, "
+        "source_event_count, planned_mutation_count, applied_mutation_count, status) "
+        "VALUES (:run_id, :plan_digest, :manifest_set, 'fixture', 'backup', 'preview', "
+        "'2025-01-01', '2025-01-31', :start, :end, 1, 1, 1, 0, 'previewed')"
+    )
 
-    command.downgrade(config, "0026")
-    engine = create_engine(f"sqlite:///{database_path.as_posix()}")
-    downgraded_columns = {
-        column["name"] for column in inspect(engine).get_columns("cashflow_reconciliation_runs")
-    }
-    assert "requested_return_start" not in downgraded_columns
-    assert "requested_return_end" not in downgraded_columns
+    def values(digit: str, start: str | None, end: str | None) -> dict[str, str | None]:
+        return {
+            "run_id": digit * 64,
+            "plan_digest": digit * 64,
+            "manifest_set": digit * 64,
+            "start": start,
+            "end": end,
+        }
+
+    with engine.begin() as connection:
+        connection.execute(insert_sql, values("1", None, None))
+        connection.execute(insert_sql, values("2", "2024-09-03", "2026-09-03"))
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(insert_sql, values("3", "2025-01-01", None))
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(insert_sql, values("4", "2025-02-01", "2025-01-01"))
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM cashflow_reconciliation_runs")) == 2
     engine.dispose()

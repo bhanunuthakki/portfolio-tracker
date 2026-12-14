@@ -218,3 +218,276 @@ def test_benchmarks_run_with_coverage_flushes_new_rows_before_assessing(
     assert result.rows_written == 2
     assert result.status == "complete"
     assert result.endpoint_coverage.is_complete
+
+
+def test_data_quality_transition_diff_is_value_free_and_detects_new_findings(tmp_path) -> None:
+    from datetime import UTC, datetime
+
+    from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+    from portfolio_tracker.services import data_quality
+
+    state_path = tmp_path / "portfolio.db.dq_state.json"
+    info_only = DataQualityFindingOut(
+        category=data_quality.MISSING_COST_BASIS,
+        severity=data_quality.INFO,
+        title="ACME missing cost basis",
+        detail="SoFi hides cost basis",
+        context={"ticker": "SECRET_TICKER", "account_id": "1"},
+    )
+    existing_warn = DataQualityFindingOut(
+        category=data_quality.ANOMALOUS_BACKFILL_DAY,
+        severity=data_quality.WARNING,
+        title="Jump on 2026-12-01",
+        detail="Value jumped from $999,999 to $1,500,000",
+        context={"date": "2026-12-01", "prev_value": "999999", "curr_value": "1500000"},
+    )
+    new_error = DataQualityFindingOut(
+        category=data_quality.OWNER_RULING_CONTRADICTED,
+        severity=data_quality.ERROR,
+        title="Contradicted ruling on MegaBroker",
+        detail="Account holds $250,000 contrary to zero-value ruling",
+        context={"account_id": "7", "reason": "non_zero_balance", "institution": "MegaBroker"},
+    )
+
+    # 1. Baseline run initializes state without reporting pre-existing items as NEW.
+    t1 = data_quality.diff_and_persist_findings(
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 1, tzinfo=UTC),
+            findings=[info_only, existing_warn],
+            summary_counts={"info": 1, "warning": 1},
+        ),
+        state_path,
+        as_of=date(2026, 12, 1),
+    )
+    assert t1.baseline_initialized is True
+    assert len(t1.active_keys) == 1
+    assert t1.new_keys == ()
+
+    # State file must never leak tickers, institution names, or monetary values.
+    raw_state = state_path.read_text(encoding="utf-8")
+    assert "SECRET_TICKER" not in raw_state
+    assert "999999" not in raw_state
+    assert "1500000" not in raw_state
+
+    # 2. Unchanged run reports 0 new and 0 resolved.
+    t2 = data_quality.diff_and_persist_findings(
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 2, tzinfo=UTC),
+            findings=[info_only, existing_warn],
+            summary_counts={"info": 1, "warning": 1},
+        ),
+        state_path,
+        as_of=date(2026, 12, 2),
+    )
+    assert t2.baseline_initialized is False
+    assert t2.new_keys == ()
+    assert t2.resolved_keys == ()
+
+    # 3. Newly introduced error surfaces in new_keys while prior warning stays quiet.
+    t3 = data_quality.diff_and_persist_findings(
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 3, tzinfo=UTC),
+            findings=[info_only, existing_warn, new_error],
+            summary_counts={"info": 1, "warning": 1, "error": 1},
+        ),
+        state_path,
+        as_of=date(2026, 12, 3),
+    )
+    assert len(t3.new_keys) == 1
+    assert t3.new_by_category == {data_quality.OWNER_RULING_CONTRADICTED: 1}
+    assert t3.resolved_keys == ()
+    raw_state_3 = state_path.read_text(encoding="utf-8")
+    assert "MegaBroker" not in raw_state_3
+    assert "250,000" not in raw_state_3
+    assert "dismissed_until" not in raw_state_3
+
+    # 4. Resolving both findings reports resolved=2, active=0.
+    t4 = data_quality.diff_and_persist_findings(
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 4, tzinfo=UTC),
+            findings=[info_only],
+            summary_counts={"info": 1},
+        ),
+        state_path,
+        as_of=date(2026, 12, 4),
+    )
+    assert t4.new_keys == ()
+    assert len(t4.resolved_keys) == 2
+    assert t4.active_keys == ()
+
+    # 5. Benchmark tickers and option contracts are hashed, never stored verbatim,
+    #    and distinct option contracts keep distinct keys.
+    missing_benchmark = DataQualityFindingOut(
+        category=data_quality.MISSING_POLICY_BENCHMARK,
+        severity=data_quality.WARNING,
+        title="Policy benchmark missing for: SECRETBENCH",
+        detail="No rows",
+        context={"missing_tickers": "SECRETBENCH,OTHERBENCH"},
+    )
+    option_a, option_b = (
+        DataQualityFindingOut(
+            category=data_quality.OPTION_DIRECTION,
+            severity=data_quality.WARNING,
+            title="Direction unconfirmed",
+            detail="No side",
+            context={"account_mask": "4321", "contract": contract, "verdict": "unknown"},
+        )
+        for contract in ("SECRETOPT_A", "SECRETOPT_B")
+    )
+    t5 = data_quality.diff_and_persist_findings(
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 5, tzinfo=UTC),
+            findings=[missing_benchmark, option_a, option_b],
+            summary_counts={"warning": 3},
+        ),
+        state_path,
+        as_of=date(2026, 12, 5),
+    )
+    assert len(t5.new_keys) == 3
+    raw_state_5 = state_path.read_text(encoding="utf-8")
+    for leaked in ("SECRETBENCH", "OTHERBENCH", "SECRETOPT", "4321"):
+        assert leaked not in raw_state_5
+
+
+def test_data_quality_corrupt_state_file_is_treated_as_no_baseline(tmp_path) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+    from portfolio_tracker.services import data_quality
+
+    state_path = tmp_path / "portfolio.db.dq_state.json"
+    warn = DataQualityFindingOut(
+        category=data_quality.ANOMALOUS_BACKFILL_DAY,
+        severity=data_quality.WARNING,
+        title="Jump",
+        detail="Jump",
+        context={"date": "2026-12-01"},
+    )
+    report = DataQualityReportOut(
+        generated_at=datetime(2026, 12, 1, tzinfo=UTC),
+        findings=[warn],
+        summary_counts={"warning": 1},
+    )
+
+    for corrupt in (
+        "",
+        "{not json",
+        "[]",
+        '{"active_keys": "x"}',
+        '{"active_keys": [1, 2]}',
+    ):
+        state_path.write_text(corrupt, encoding="utf-8")
+        t = data_quality.diff_and_persist_findings(report, state_path, as_of=date(2026, 12, 1))
+        assert t.baseline_initialized is True, corrupt
+        assert t.new_keys == ()
+        assert t.resolved_keys == ()
+        stored = json.loads(state_path.read_text(encoding="utf-8"))
+        assert stored["active_keys"] == list(t.active_keys)
+
+    state_path.write_bytes(b"\xff\xfe\x00garbage")
+    t_bytes = data_quality.diff_and_persist_findings(report, state_path, as_of=date(2026, 12, 1))
+    assert t_bytes.baseline_initialized is True
+
+    follow_up = data_quality.diff_and_persist_findings(report, state_path, as_of=date(2026, 12, 2))
+    assert follow_up.baseline_initialized is False
+    assert follow_up.new_keys == ()
+    assert follow_up.resolved_keys == ()
+    assert len(follow_up.active_keys) == 1
+
+
+def test_daily_refresh_runs_post_refresh_data_quality_transition(
+    monkeypatch,
+    capsys,
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from portfolio_tracker.models import Base
+    from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+    from portfolio_tracker.services import data_quality
+
+    eng = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(eng)
+    session_factory = sessionmaker(bind=eng, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(daily_refresh, "SessionLocal", session_factory)
+
+    monkeypatch.setattr(daily_refresh.snapshot, "run", lambda: 0)
+    monkeypatch.setattr(
+        backfill,
+        "run_with_delivery_receipts",
+        lambda **_kwargs: backfill.BackfillRunResult(rows_written=0, item_receipts=()),
+    )
+    monkeypatch.setattr(daily_refresh.daily_values, "run", lambda **_kwargs: 0)
+    monkeypatch.setattr(daily_refresh.reconcile_option_direction, "run", lambda *_a: 0)
+    monkeypatch.setattr(
+        snaptrade_routes,
+        "sync",
+        lambda *_args: SimpleNamespace(
+            items_synced=0,
+            accounts_synced=0,
+            holdings_written=0,
+            transactions_written=0,
+            descriptions_preserved=0,
+        ),
+    )
+    monkeypatch.setattr(
+        benchmarks,
+        "run_with_coverage",
+        lambda *_args: benchmarks.BenchmarkRefreshResult(
+            rows_written=0,
+            endpoint_coverage=benchmarks.BenchmarkEndpointCoverage(
+                requested_start_date=date(2026, 11, 1),
+                requested_end_date=date(2026, 12, 1),
+                symbols=(),
+            ),
+        ),
+    )
+    monkeypatch.setattr(prices, "run", lambda *_args: (0, {}))
+    monkeypatch.setattr(
+        classify_securities,
+        "run",
+        lambda **_kwargs: {"classified": 0, "no_data": 0},
+    )
+
+    state_path = tmp_path / "portfolio.db.dq_state.json"
+    reports = [
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 2, tzinfo=UTC),
+            findings=[],
+            summary_counts={},
+        ),
+        DataQualityReportOut(
+            generated_at=datetime(2026, 12, 3, tzinfo=UTC),
+            findings=[
+                DataQualityFindingOut(
+                    category=data_quality.OPTION_DIRECTION,
+                    severity=data_quality.WARNING,
+                    title="Unconfirmed option",
+                    detail="Cannot infer side",
+                    context={"account_id": "2", "symbol": "PRIVATE_OPT"},
+                )
+            ],
+            summary_counts={"warning": 1},
+        ),
+    ]
+    monkeypatch.setattr(
+        data_quality,
+        "build_report",
+        lambda _session, **_kwargs: reports.pop(0),
+    )
+
+    assert daily_refresh.run(dq_state_path=state_path) == 0
+    first_out = capsys.readouterr().out
+    assert "data_quality: baseline recorded (active=0; none)" in first_out
+
+    assert daily_refresh.run(dq_state_path=state_path) == 0
+    second_out = capsys.readouterr().out
+    assert (
+        "data_quality: ATTENTION — 1 NEW warning/error finding(s) (option_direction=1)"
+        in second_out
+    )
+    assert "PRIVATE_OPT" not in second_out

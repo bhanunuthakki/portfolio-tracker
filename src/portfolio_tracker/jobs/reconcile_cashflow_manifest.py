@@ -14,16 +14,12 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import io
 import json
-import os
 import re
 import sqlite3
-import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -50,6 +46,15 @@ from portfolio_tracker.models import (
 from portfolio_tracker.services.active_items import valued_account_ids
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
+)
+from portfolio_tracker.services.evidence import (
+    canonical_json,
+    canonical_sha256,
+    decimal_text,
+    file_sha256,
+    paths_alias,
+    sha256_hex,
+    write_private_file,
 )
 from portfolio_tracker.services.external_flow_ledger import (
     classify_transaction_cashflow,
@@ -310,10 +315,10 @@ class _Event:
             "activity_date": self.activity_date.isoformat(),
             "process_date": self.process_date.isoformat() if self.process_date else None,
             "settlement_date": (self.settlement_date.isoformat() if self.settlement_date else None),
-            "source_amount": _decimal_text(self.source_amount),
+            "source_amount": decimal_text(self.source_amount),
             "source_amount_sign_basis": self.source_amount_sign_basis,
             "signed_external_amount": (
-                _decimal_text(self.signed_external_amount)
+                decimal_text(self.signed_external_amount)
                 if self.signed_external_amount is not None
                 else None
             ),
@@ -463,7 +468,7 @@ class _ProviderUnresolvedResolutionPlan:
             key: (
                 value.isoformat()
                 if isinstance(value, date)
-                else _decimal_text(value)
+                else decimal_text(value)
                 if isinstance(value, Decimal)
                 else value
             )
@@ -549,26 +554,8 @@ class _TransactionMutationReceipt:
     after_payload_sha256: str
 
 
-def _canonical_json(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def _sha256_bytes(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _sha256_text(payload: str) -> str:
-    return _sha256_bytes(payload.encode("utf-8"))
-
-
-def _digest(payload: object) -> str:
-    return _sha256_text(_canonical_json(payload))
-
-
-def _decimal_text(value: Decimal) -> str:
-    if value == 0:
-        return "0"
-    return format(value.normalize(), "f")
+    return sha256_hex(payload.encode("utf-8"))
 
 
 def _datetime_text(value: datetime) -> str:
@@ -692,7 +679,7 @@ def _parse_robinhood_csv(source_bytes: bytes) -> tuple[_SourceRow, ...]:
                 row[5],
                 row[6],
                 row[8],
-                _digest(
+                canonical_sha256(
                     {
                         header: value.strip()
                         for header, value in zip(_ROBINHOOD_HEADERS, row, strict=True)
@@ -782,17 +769,17 @@ def transaction_identity_sha256(transaction_id: str) -> str:
 
 def transaction_payload_sha256(transaction: InvestmentTransaction) -> str:
     """Hash every persisted business field used to guard an existing row."""
-    return _digest(
+    return canonical_sha256(
         {
             "transaction_id": transaction.plaid_investment_transaction_id,
             "account_id": transaction.account_id,
             "security_id": transaction.security_id,
             "date": transaction.date.isoformat(),
             "name": transaction.name,
-            "quantity": _decimal_text(transaction.quantity),
-            "amount": _decimal_text(transaction.amount),
-            "price": (_decimal_text(transaction.price) if transaction.price is not None else None),
-            "fees": _decimal_text(transaction.fees) if transaction.fees is not None else None,
+            "quantity": decimal_text(transaction.quantity),
+            "amount": decimal_text(transaction.amount),
+            "price": (decimal_text(transaction.price) if transaction.price is not None else None),
+            "fees": decimal_text(transaction.fees) if transaction.fees is not None else None,
             "type": transaction.type,
             "subtype": transaction.subtype,
             "currency": transaction.currency,
@@ -802,7 +789,7 @@ def transaction_payload_sha256(transaction: InvestmentTransaction) -> str:
 
 
 def _override_payload_sha256(classification: str, notes: str) -> str:
-    return _digest({"classification": classification, "notes": notes})
+    return canonical_sha256({"classification": classification, "notes": notes})
 
 
 def _manual_transaction_id(source_event_id: str) -> str:
@@ -831,24 +818,7 @@ def _manual_payload(event: _Event, account_id: int) -> dict[str, object]:
 
 
 def _manual_payload_sha256(event: _Event, account_id: int) -> str:
-    values = _manual_payload(event, account_id)
-    return _digest(
-        {
-            "transaction_id": values["plaid_investment_transaction_id"],
-            "account_id": account_id,
-            "security_id": None,
-            "date": cast(date, values["date"]).isoformat(),
-            "name": values["name"],
-            "quantity": "0",
-            "amount": _decimal_text(cast(Decimal, values["amount"])),
-            "price": None,
-            "fees": None,
-            "type": "cash",
-            "subtype": "transfer",
-            "currency": event.currency,
-            "origin": "manual",
-        }
-    )
+    return transaction_payload_sha256(InvestmentTransaction(**_manual_payload(event, account_id)))
 
 
 def _parse_event(
@@ -1095,7 +1065,7 @@ def _parse_event(
                 f"{context} owner_resolved requires owner authority and assumption"
             )
 
-    source_event_id = _digest(
+    source_event_id = canonical_sha256(
         {
             "identity_version": "cashflow_source_row.v2",
             "source_document_sha256": source_sha256,
@@ -1235,7 +1205,7 @@ def _parse_manifest(session: Session, source: ManifestSource) -> _Manifest:
     source_sha256 = _expect_sha256(
         payload["source_document_sha256"], "manifest.source_document_sha256"
     )
-    if _sha256_bytes(source_bytes) != source_sha256:
+    if sha256_hex(source_bytes) != source_sha256:
         raise ManifestValidationError("manifest source hash verification failed")
     source_rows = _parse_robinhood_csv(source_bytes)
     coverage_start = _expect_date(payload["coverage_start"], "manifest.coverage_start")
@@ -1454,7 +1424,7 @@ def _parse_manifest(session: Session, source: ManifestSource) -> _Manifest:
         )
     if cashflow_candidate_count != len(parsed_candidate_ordinals):
         raise ManifestValidationError("manifest cashflow candidate count does not match evidence")
-    actual_event_set_sha256 = _digest(
+    actual_event_set_sha256 = canonical_sha256(
         sorted(source_rows[ordinal - 1].source_row_sha256 for ordinal in event_ordinals)
     )
     if source_event_set_sha256 != actual_event_set_sha256:
@@ -1489,7 +1459,7 @@ def _parse_manifest(session: Session, source: ManifestSource) -> _Manifest:
         "gaps": [gap.digest_payload() for gap in gaps],
         "source_event_ids": sorted(event.source_event_id for event in events),
     }
-    identity_digest = _digest(identity_payload)
+    identity_digest = canonical_sha256(identity_payload)
     attestation_key = f"cashflow:v2:{identity_digest[:52]}"
     manifest_payload = {
         **identity_payload,
@@ -1510,7 +1480,7 @@ def _parse_manifest(session: Session, source: ManifestSource) -> _Manifest:
         manifest_payload["provider_unresolved_resolutions"] = [
             resolution.digest_payload() for resolution in provider_unresolved_resolutions
         ]
-    manifest_digest = _digest(manifest_payload)
+    manifest_digest = canonical_sha256(manifest_payload)
     return _Manifest(
         source=source,
         schema_version=cast(Literal["2", "3", "4"], schema_version),
@@ -1590,17 +1560,26 @@ def _effective_flow_matches(event: _Event, tx: InvestmentTransaction, override: 
 
 
 def _plan_event(session: Session, manifest: _Manifest, event: _Event) -> PlanEntry:
-    if event.resolution_kind == "no_transaction":
+    def entry(
+        status: EntryStatus,
+        reason_code: str,
+        transaction_id: str | None = None,
+        payload_sha256: str | None = None,
+        override: str | None = None,
+    ) -> PlanEntry:
         return PlanEntry(
             event.source_event_id,
-            "excluded",
-            f"source_event_{event.disposition}",
+            status,
+            reason_code,
             manifest.account_id,
             event,
-            None,
-            None,
-            None,
+            transaction_id,
+            payload_sha256,
+            override,
         )
+
+    if event.resolution_kind == "no_transaction":
+        return entry("excluded", f"source_event_{event.disposition}")
     if event.resolution_kind == "manual_transaction":
         transaction_id = _manual_transaction_id(event.source_event_id)
         tx = session.get(InvestmentTransaction, transaction_id)
@@ -1608,73 +1587,29 @@ def _plan_event(session: Session, manifest: _Manifest, event: _Event) -> PlanEnt
         current_override = override.classification if override is not None else None
         if tx is None:
             if override is not None:
-                return PlanEntry(
-                    event.source_event_id,
-                    "conflict",
-                    "orphan_manual_override",
-                    manifest.account_id,
-                    event,
-                    transaction_id,
-                    None,
-                    current_override,
+                return entry(
+                    "conflict", "orphan_manual_override", transaction_id, None, current_override
                 )
-            return PlanEntry(
-                event.source_event_id,
-                "missing_insert",
-                "manual_transaction_absent",
-                manifest.account_id,
-                event,
-                transaction_id,
-                None,
-                None,
-            )
+            return entry("missing_insert", "manual_transaction_absent", transaction_id)
         current_payload = transaction_payload_sha256(tx)
         if current_payload != _manual_payload_sha256(event, manifest.account_id):
-            return PlanEntry(
-                event.source_event_id,
-                "conflict",
-                "deterministic_manual_payload_conflict",
-                manifest.account_id,
-                event,
+            reason = "deterministic_manual_payload_conflict"
+        elif current_override != event.classification:
+            reason = "deterministic_manual_override_conflict"
+        else:
+            return entry(
+                "existing_exact",
+                "manual_transaction_exact",
                 transaction_id,
                 current_payload,
                 current_override,
             )
-        if current_override != event.classification:
-            return PlanEntry(
-                event.source_event_id,
-                "conflict",
-                "deterministic_manual_override_conflict",
-                manifest.account_id,
-                event,
-                transaction_id,
-                current_payload,
-                current_override,
-            )
-        return PlanEntry(
-            event.source_event_id,
-            "existing_exact",
-            "manual_transaction_exact",
-            manifest.account_id,
-            event,
-            transaction_id,
-            current_payload,
-            current_override,
-        )
+        return entry("conflict", reason, transaction_id, current_payload, current_override)
 
     tx, identity_error = _resolve_transaction_by_identity(session, event)
     fallback_id = event.transaction_id or "opaque-transaction-identity"
     if identity_error is not None or tx is None:
-        return PlanEntry(
-            event.source_event_id,
-            "conflict",
-            identity_error or "explicit_transaction_not_found",
-            manifest.account_id,
-            event,
-            fallback_id,
-            None,
-            None,
-        )
+        return entry("conflict", identity_error or "explicit_transaction_not_found", fallback_id)
     transaction_id = tx.plaid_investment_transaction_id
     current_payload = transaction_payload_sha256(tx)
     override = session.get(TransactionOverride, transaction_id)
@@ -1695,51 +1630,25 @@ def _plan_event(session: Session, manifest: _Manifest, event: _Event) -> PlanEnt
         and event.ledger_effective_date != tx.date
     ):
         reason = "provider_corroboration_date_does_not_match_target_date"
-    else:
-        reason = ""
-    if reason:
-        return PlanEntry(
-            event.source_event_id,
-            "conflict",
-            reason,
-            manifest.account_id,
-            event,
-            transaction_id,
-            current_payload,
-            current_override,
-        )
-    if _effective_flow_matches(event, tx, current_override):
-        return PlanEntry(
-            event.source_event_id,
+    elif _effective_flow_matches(event, tx, current_override):
+        return entry(
             "existing_exact",
             "existing_transaction_exact",
-            manifest.account_id,
-            event,
             transaction_id,
             current_payload,
             current_override,
         )
-    if current_override != event.expected_current_override:
-        return PlanEntry(
-            event.source_event_id,
-            "conflict",
-            "existing_override_changed",
-            manifest.account_id,
-            event,
+    elif current_override != event.expected_current_override:
+        reason = "existing_override_changed"
+    else:
+        return entry(
+            "override_required",
+            "explicit_classification_override_required",
             transaction_id,
             current_payload,
             current_override,
         )
-    return PlanEntry(
-        event.source_event_id,
-        "override_required",
-        "explicit_classification_override_required",
-        manifest.account_id,
-        event,
-        transaction_id,
-        current_payload,
-        current_override,
-    )
+    return entry("conflict", reason, transaction_id, current_payload, current_override)
 
 
 def _source_event_values(event: _Event, attestation_id: int) -> dict[str, object]:
@@ -1782,12 +1691,12 @@ def _decision_values(event: _Event, target_transaction_id: str | None) -> dict[s
         "assumption_code": event.assumption_code,
         "methodology_version": "2",
     }
-    payload_sha256 = _digest(
+    payload_sha256 = canonical_sha256(
         {
             key: (
                 value.isoformat()
                 if isinstance(value, date)
-                else _decimal_text(value)
+                else decimal_text(value)
                 if isinstance(value, Decimal)
                 else value
             )
@@ -1795,7 +1704,7 @@ def _decision_values(event: _Event, target_transaction_id: str | None) -> dict[s
         }
     )
     return {
-        "decision_key": _digest(
+        "decision_key": canonical_sha256(
             {
                 "identity_version": "cashflow_reconciliation_decision.v1",
                 "source_event_id": event.source_event_id,
@@ -2061,7 +1970,7 @@ def _plan_attestation(session: Session, manifest: _Manifest) -> _AttestationPlan
             manifest.manifest_digest,
             "conflict",
             "source_attestation_interpretation_conflict",
-            _digest(sorted(row.attestation_key for row in competing)),
+            canonical_sha256(sorted(row.attestation_key for row in competing)),
             0,
         )
     if existing is None:
@@ -2073,7 +1982,7 @@ def _plan_attestation(session: Session, manifest: _Manifest) -> _AttestationPlan
             1 + len(manifest.gaps),
         )
     current_payload, _ = _attestation_current_payload(session, existing)
-    current_digest = _digest(current_payload)
+    current_digest = canonical_sha256(current_payload)
     if current_payload != manifest.attestation_payload():
         return _AttestationPlan(
             manifest.manifest_digest,
@@ -2272,7 +2181,7 @@ def build_reconciliation_plan(
         status_counts=status_counts,
         planned_mutation_count=planned_mutations,
         conflict_count=conflict_count,
-        plan_digest=_digest(plan_payload),
+        plan_digest=canonical_sha256(plan_payload),
     )
 
 
@@ -2564,8 +2473,8 @@ def _persist_run_receipt(
 ) -> tuple[int, str | None]:
     if applied_mutation_count == 0:
         return 0, None
-    manifest_set_sha256 = _digest(sorted(item.manifest_digest for item in plan.manifests))
-    run_id = _digest(
+    manifest_set_sha256 = canonical_sha256(sorted(item.manifest_digest for item in plan.manifests))
+    run_id = canonical_sha256(
         {
             "plan_digest": plan.plan_digest,
             "manifest_set_sha256": manifest_set_sha256,
@@ -2803,14 +2712,10 @@ def _verify_applied_state(session: Session, plan: ReconciliationPlan) -> None:
 
 
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     try:
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
+        return file_sha256(path)
     except OSError:
         raise ReconciliationConflictError("backup_artifact_unavailable") from None
-    return digest.hexdigest()
 
 
 def _live_sqlite_path(session: Session) -> Path:
@@ -2839,15 +2744,6 @@ def _database_revision(session: Session) -> tuple[str, ...]:
     return revisions
 
 
-def _paths_alias(first: Path, second: Path) -> bool:
-    if first.resolve(strict=False) == second.resolve(strict=False):
-        return True
-    try:
-        return first.exists() and second.exists() and os.path.samefile(first, second)
-    except OSError:
-        return False
-
-
 def _expected_backup_sha256(reference: str) -> str:
     if not reference.startswith("sha256:"):
         raise ReconciliationConflictError("backup_reference_must_bind_sha256")
@@ -2870,7 +2766,7 @@ def _verify_backup_artifact(
     if not resolved.is_file():
         raise ReconciliationConflictError("backup_artifact_unavailable")
     live_path = _live_sqlite_path(session)
-    if _paths_alias(resolved, live_path):
+    if paths_alias(resolved, live_path):
         raise ReconciliationConflictError("backup_must_be_distinct_from_live_database")
     expected_sha256 = _expected_backup_sha256(backup_reference)
     actual_sha256 = _file_sha256(resolved)
@@ -3127,7 +3023,7 @@ def write_private_preview_artifact(plan: ReconciliationPlan, destination: Path) 
     totals_by_status = {
         status: {
             "event_count": sum(entry.status == status for entry in plan.entries),
-            "net_external_cashflow": _decimal_text(
+            "net_external_cashflow": decimal_text(
                 sum(
                     (
                         entry.event.signed_external_amount
@@ -3152,9 +3048,9 @@ def write_private_preview_artifact(plan: ReconciliationPlan, destination: Path) 
             plan.requested_return_end.isoformat() if plan.requested_return_end is not None else None
         ),
         "private_totals": {
-            "external_in": _decimal_text(external_in_total),
-            "external_out": _decimal_text(external_out_total),
-            "net_external_cashflow": _decimal_text(external_in_total + external_out_total),
+            "external_in": decimal_text(external_in_total),
+            "external_out": decimal_text(external_out_total),
+            "net_external_cashflow": decimal_text(external_in_total + external_out_total),
         },
         "private_totals_by_status": totals_by_status,
         "entries": [
@@ -3173,9 +3069,9 @@ def write_private_preview_artifact(plan: ReconciliationPlan, destination: Path) 
                     if entry.event.settlement_date is not None
                     else None
                 ),
-                "source_amount": _decimal_text(entry.event.source_amount),
+                "source_amount": decimal_text(entry.event.source_amount),
                 "signed_external_amount": (
-                    _decimal_text(entry.event.signed_external_amount)
+                    decimal_text(entry.event.signed_external_amount)
                     if entry.event.signed_external_amount is not None
                     else None
                 ),
@@ -3235,23 +3131,11 @@ def write_private_preview_artifact(plan: ReconciliationPlan, destination: Path) 
             for resolution in plan.provider_unresolved_resolutions
         ],
     }
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    write_private_file(
+        destination,
+        (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+        replace=True,
     )
-    temporary_path = Path(temporary_name)
-    try:
-        os.fchmod(file_descriptor, 0o600)
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, destination)
-    except Exception:
-        with suppress(OSError):
-            os.close(file_descriptor)
-        temporary_path.unlink(missing_ok=True)
-        raise
 
 
 def _parse_cli_datetime(value: str) -> datetime:
@@ -3319,7 +3203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.preview_path is not None:
                 write_private_preview_artifact(plan, args.preview_path)
                 preview_reference = (
-                    f"private:preview:sha256:{_sha256_bytes(args.preview_path.read_bytes())}"
+                    f"private:preview:sha256:{sha256_hex(args.preview_path.read_bytes())}"
                 )
             if args.commit:
                 assert preview_reference is not None
@@ -3336,17 +3220,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 summary = result.console_summary()
             else:
                 summary = plan.console_summary()
-        print(_canonical_json(summary))
+        print(canonical_json(summary))
         return 0 if summary.get("conflict_count", 0) == 0 else 2
     except (ManifestValidationError, ReconciliationConflictError):
         # Never echo an exception whose text could contain a private path or ID.
-        print(_canonical_json({"committed": False, "error_code": "reconciliation_failed"}))
+        print(canonical_json({"committed": False, "error_code": "reconciliation_failed"}))
         return 2
     except Exception:
         # Database and filesystem exceptions may contain private paths, SQL
         # parameters, transaction identifiers, or amounts. Fail closed without
         # reflecting exception content to an operator-visible stream.
-        print(_canonical_json({"committed": False, "error_code": "reconciliation_failed"}))
+        print(canonical_json({"committed": False, "error_code": "reconciliation_failed"}))
         return 2
 
 

@@ -5,12 +5,11 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+from factories import benchmark_rows, holding, transaction
+
 from portfolio_tracker.models import (
     Account,
-    Benchmark,
     CashFlowSourceAttestation,
-    HoldingSnapshot,
-    InvestmentTransaction,
     Item,
     Security,
 )
@@ -79,38 +78,22 @@ def test_drawdown_propagates_unpriceable_external_share_transfer(session):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=_START,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(0),
-                institution_value=Decimal(0),
-            ),
-            HoldingSnapshot(
-                snapshot_date=_END,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="transfer-1",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=date(2025, 1, 3),
-                type="transfer",
+            holding(account, security, _START, 0, institution_value=0),
+            holding(account, security, _END, 10, institution_value=1000),
+            transaction(
+                "transfer-1",
+                account,
+                date(2025, 1, 3),
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
                 subtype="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
             ),
-            Benchmark(symbol="SPY", date=date(2024, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="SPY", date=_START, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2025, 1, 3), close=Decimal(100)),
-            Benchmark(symbol="SPY", date=_END, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2024, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=_START, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2025, 1, 3), close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=_END, close=Decimal(100)),
+            *benchmark_rows(
+                ("SPY", "QQQ"),
+                {date(2024, 12, 31): 100, _START: 100, date(2025, 1, 3): 100, _END: 100},
+            ),
             CashFlowSourceAttestation(
                 attestation_key="synthetic-drawdown-source",
                 account_id=account.account_id,

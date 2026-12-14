@@ -13,14 +13,12 @@ of structural ledger issues is never treated as evidence of completeness.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -36,10 +34,10 @@ from portfolio_tracker.schemas import (
     CashFlowAccountSourceCoverageOut,
     CashFlowSourceAttestationOut,
     CashFlowSourceCoverageOut,
-    CashFlowSourceGapOut,
     SourceCoverageRangeOut,
 )
 from portfolio_tracker.services._session_cache import get_session_cache
+from portfolio_tracker.services.evidence import canonical_sha256
 from portfolio_tracker.services.provider_decision_rules import (
     resolve_events as resolve_events_by_rule,
 )
@@ -66,6 +64,7 @@ BrokerArchiveCoverage = Literal[
     "unasserted", "provider_asserted", "statement_attested", "owner_asserted"
 ]
 BrokerArchiveStatus = Literal["complete", "partial", "unasserted"]
+_EmptyStatusT = TypeVar("_EmptyStatusT", bound=str)
 
 
 def _broker_archive_coverage(attestation: CashFlowSourceAttestation) -> BrokerArchiveCoverage:
@@ -80,13 +79,6 @@ def _broker_archive_coverage(attestation: CashFlowSourceAttestation) -> BrokerAr
     return "unasserted"
 
 
-def _canonical_digest(payload: object) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _decimal_text(value: object) -> str | None:
     if value is None:
         return None
@@ -98,12 +90,12 @@ def _decimal_text(value: object) -> str | None:
 
 def canonical_source_event_set_sha256(events: tuple[CashFlowSourceEvent, ...]) -> str:
     """Recompute the producer's ordered source-row set commitment."""
-    return _canonical_digest(sorted(event.source_row_sha256 for event in events))
+    return canonical_sha256(sorted(event.source_row_sha256 for event in events))
 
 
 def canonical_decision_payload_sha256(decision: CashFlowReconciliationDecision) -> str:
     """Recompute the immutable decision payload commitment."""
-    return _canonical_digest(
+    return canonical_sha256(
         {
             "source_event_id": decision.source_event_id,
             "target_transaction_id": decision.target_transaction_id,
@@ -214,6 +206,10 @@ class CashFlowSourceCoverageAssessment:
     attestations: tuple[SourceAttestationEvidence, ...]
 
 
+def _ranges_out(ranges: tuple[DateRange, ...]) -> list[SourceCoverageRangeOut]:
+    return [SourceCoverageRangeOut(start_date=start, end_date=end) for start, end in ranges]
+
+
 def source_coverage_out(
     assessment: CashFlowSourceCoverageAssessment,
 ) -> CashFlowSourceCoverageOut:
@@ -231,67 +227,33 @@ def source_coverage_out(
             CashFlowAccountSourceCoverageOut(
                 account_id=account.account_id,
                 status=account.status,
-                covered_ranges=[
-                    SourceCoverageRangeOut(start_date=start, end_date=end)
-                    for start, end in account.covered_ranges
-                ],
-                uncovered_ranges=[
-                    SourceCoverageRangeOut(start_date=start, end_date=end)
-                    for start, end in account.uncovered_ranges
-                ],
+                covered_ranges=_ranges_out(account.covered_ranges),
+                uncovered_ranges=_ranges_out(account.uncovered_ranges),
                 attestation_keys=list(account.attestation_keys),
                 broker_archive_status=account.broker_archive_status,
-                broker_archive_covered_ranges=[
-                    SourceCoverageRangeOut(start_date=start, end_date=end)
-                    for start, end in account.broker_archive_covered_ranges
-                ],
-                broker_archive_uncovered_ranges=[
-                    SourceCoverageRangeOut(start_date=start, end_date=end)
-                    for start, end in account.broker_archive_uncovered_ranges
-                ],
+                broker_archive_covered_ranges=_ranges_out(account.broker_archive_covered_ranges),
+                broker_archive_uncovered_ranges=_ranges_out(
+                    account.broker_archive_uncovered_ranges
+                ),
             )
             for account in assessment.accounts
         ],
+        # The evidence dataclasses carry the read model's field names, so the
+        # public rows are validated straight from their attributes.
         attestations=[
-            CashFlowSourceAttestationOut(
-                attestation_key=row.attestation_key,
-                account_id=row.account_id,
-                coverage_start=row.coverage_start,
-                coverage_end=row.coverage_end,
-                source_type=row.source_type,
-                broker_archive_coverage=row.broker_archive_coverage,
-                source_reference=row.source_reference,
-                source_sha256=row.source_sha256,
-                captured_at=row.captured_at,
-                approved_at=row.approved_at,
-                lifecycle_status=row.lifecycle_status,
-                superseded_at=row.superseded_at,
-                superseded_by_attestation_key=row.superseded_by_attestation_key,
-                methodology_version=row.methodology_version,
-                account_identity_sha256=row.account_identity_sha256,
-                account_mapping_basis=row.account_mapping_basis,
-                account_mapping_confidence=row.account_mapping_confidence,
-                source_format=row.source_format,
-                parser_version=row.parser_version,
-                source_timezone=row.source_timezone,
-                source_row_count=row.source_row_count,
-                cashflow_candidate_count=row.cashflow_candidate_count,
-                persisted_source_event_count=row.persisted_source_event_count,
-                source_event_set_sha256=row.source_event_set_sha256,
-                manifest_sha256=row.manifest_sha256,
-                gaps=[
-                    CashFlowSourceGapOut(
-                        start_date=gap.start_date,
-                        end_date=gap.end_date,
-                        reason_code=gap.reason_code,
-                    )
-                    for gap in row.gaps
-                ],
-                validation_reason_codes=list(row.validation_reason_codes),
-            )
+            CashFlowSourceAttestationOut.model_validate(row, from_attributes=True)
             for row in assessment.attestations
         ],
     )
+
+
+def _coverage_status(
+    complete: bool, any_covered: bool, empty: _EmptyStatusT
+) -> Literal["complete", "partial"] | _EmptyStatusT:
+    """Return complete, else partial when anything is covered, else ``empty``."""
+    if complete:
+        return "complete"
+    return "partial" if any_covered else empty
 
 
 def _merge_ranges(ranges: list[DateRange]) -> tuple[DateRange, ...]:
@@ -681,6 +643,7 @@ def assess_cashflow_source_coverage(
     verified_event_sets: set[tuple[int, str, int]] = cache.setdefault(
         ("cashflow_source_coverage", "verified_event_sets"), set()
     )
+    current_decision_view = {key: tuple(value) for key, value in current_decisions.items()}
     evidence: list[SourceAttestationEvidence] = []
     coverable_by_account: dict[int, list[DateRange]] = defaultdict(list)
     archive_coverable_by_account: dict[int, list[DateRange]] = defaultdict(list)
@@ -772,53 +735,35 @@ def assess_cashflow_source_coverage(
         uncovered = _uncovered_ranges((required_start, end_date), covered)
         archive_covered = _merge_ranges(archive_coverable_by_account[account_id])
         archive_uncovered = _uncovered_ranges((required_start, end_date), archive_covered)
-        if not uncovered:
-            status = "complete"
-        elif covered:
-            status = "partial"
-        else:
-            status = "missing"
-        archive_status: BrokerArchiveStatus
-        if not archive_uncovered:
-            archive_status = "complete"
-        elif archive_covered:
-            archive_status = "partial"
-        else:
-            archive_status = "unasserted"
         account_results.append(
             AccountSourceCoverage(
                 account_id=account_id,
-                status=status,
+                status=_coverage_status(not uncovered, bool(covered), "missing"),
                 covered_ranges=covered,
                 uncovered_ranges=uncovered,
                 attestation_keys=tuple(keys_by_account[account_id]),
-                broker_archive_status=archive_status,
+                broker_archive_status=_coverage_status(
+                    not archive_uncovered, bool(archive_covered), "unasserted"
+                ),
                 broker_archive_covered_ranges=archive_covered,
                 broker_archive_uncovered_ranges=archive_uncovered,
             )
         )
 
     complete = all(account.status == "complete" for account in account_results)
-    if complete:
-        overall_status = "complete"
-    elif any(account.covered_ranges for account in account_results):
-        overall_status = "partial"
-    else:
-        overall_status = "missing"
     archive_complete = all(
         account.broker_archive_status == "complete" for account in account_results
     )
-    archive_status: BrokerArchiveStatus
-    if archive_complete:
-        archive_status = "complete"
-    elif any(account.broker_archive_covered_ranges for account in account_results):
-        archive_status = "partial"
-    else:
-        archive_status = "unasserted"
     return CashFlowSourceCoverageAssessment(
-        status=overall_status,
+        status=_coverage_status(
+            complete, any(account.covered_ranges for account in account_results), "missing"
+        ),
         is_complete=complete,
-        broker_archive_status=archive_status,
+        broker_archive_status=_coverage_status(
+            archive_complete,
+            any(account.broker_archive_covered_ranges for account in account_results),
+            "unasserted",
+        ),
         broker_archive_is_complete=archive_complete,
         requested_start_date=start_date,
         requested_end_date=end_date,

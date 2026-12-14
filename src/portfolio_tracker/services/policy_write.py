@@ -7,7 +7,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.engine import CursorResult
@@ -62,30 +62,22 @@ def read_policy(session: Session) -> PolicyOut:
         # Migration 0023 creates the singleton. This fallback keeps metadata-
         # created test databases and pre-migration read-only clients legible.
         latest_update = max((row.updated_at for row in rows), default=None)
-        as_of = _as_utc(latest_update or datetime.now(UTC))
-        return PolicyOut(
-            weights=weights,
-            total_pct=total,
-            is_balanced=abs(total - Decimal(100)) <= _BALANCE_TOLERANCE_PCT,
-            revision=0,
-            source="legacy",
-            as_of=as_of,
-            recomputation=PolicyRecomputationOut(status="current", policy_revision=0),
-        )
-    benchmark_status: Literal["current", "required"] = (
-        "required" if state.benchmark_status == "required" else "current"
-    )
+        revision, source, as_of = 0, "legacy", latest_update or datetime.now(UTC)
+        required = False
+    else:
+        revision, source, as_of = state.revision, state.source, state.as_of
+        required = state.benchmark_status == "required"
     return PolicyOut(
         weights=weights,
         total_pct=total,
         is_balanced=abs(total - Decimal(100)) <= _BALANCE_TOLERANCE_PCT,
-        revision=state.revision,
-        source=state.source,
-        as_of=_as_utc(state.as_of),
+        revision=revision,
+        source=source,
+        as_of=_as_utc(as_of),
         recomputation=PolicyRecomputationOut(
-            status=benchmark_status,
-            policy_revision=state.revision,
-            reason=("policy_weights_changed" if state.benchmark_status == "required" else None),
+            status="required" if required else "current",
+            policy_revision=revision,
+            reason="policy_weights_changed" if required else None,
         ),
     )
 
@@ -164,12 +156,7 @@ def replace_policy(session: Session, request: PolicyReplaceIn) -> tuple[PolicyOu
     session.flush()
 
     response = read_policy(session)
-    response.receipt = PolicyWriteReceiptOut(
-        receipt_id=receipt.receipt_id,
-        idempotency_key=receipt.idempotency_key,
-        outcome="applied",
-        recorded_at=_as_utc(receipt.created_at),
-    )
+    response.receipt = _applied_receipt_out(receipt)
     receipt.response_json = response.model_dump_json()
     session.commit()
 
@@ -180,13 +167,17 @@ def replace_policy(session: Session, request: PolicyReplaceIn) -> tuple[PolicyOu
     persisted_receipt = session.get(PolicyWriteReceipt, receipt.receipt_id)
     if persisted_receipt is None:  # pragma: no cover - database invariant
         raise RuntimeError("policy write receipt disappeared after commit")
-    fresh.receipt = PolicyWriteReceiptOut(
-        receipt_id=persisted_receipt.receipt_id,
-        idempotency_key=persisted_receipt.idempotency_key,
-        outcome="applied",
-        recorded_at=_as_utc(persisted_receipt.created_at),
-    )
+    fresh.receipt = _applied_receipt_out(persisted_receipt)
     return fresh, False
+
+
+def _applied_receipt_out(receipt: PolicyWriteReceipt) -> PolicyWriteReceiptOut:
+    return PolicyWriteReceiptOut(
+        receipt_id=receipt.receipt_id,
+        idempotency_key=receipt.idempotency_key,
+        outcome="applied",
+        recorded_at=_as_utc(receipt.created_at),
+    )
 
 
 def _normalized_rows(request: PolicyReplaceIn) -> list[tuple[str, int, str | None]]:

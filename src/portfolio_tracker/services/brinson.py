@@ -210,7 +210,8 @@ def brinson_fachler(sectors: list[SectorInput]) -> BrinsonAttribution:
     alloc_sum = Decimal(0)
     sel_sum = Decimal(0)
     inter_sum = Decimal(0)
-    any_alloc = any_sel = any_inter = False
+    # Selection and interaction are always computed together.
+    any_alloc = any_sel_inter = False
 
     for s in sectors:
         allocation: Decimal | None = None
@@ -225,8 +226,7 @@ def brinson_fachler(sectors: list[SectorInput]) -> BrinsonAttribution:
             interaction = (s.w_p - s.w_b) * (s.r_p - s.r_b)
             sel_sum += selection
             inter_sum += interaction
-            any_sel = True
-            any_inter = True
+            any_sel_inter = True
         parts = [x for x in (allocation, selection, interaction) if x is not None]
         total = sum(parts, Decimal(0)) if parts else None
         rows.append(
@@ -247,18 +247,16 @@ def brinson_fachler(sectors: list[SectorInput]) -> BrinsonAttribution:
     total_parts: list[Decimal] = []
     if any_alloc:
         total_parts.append(alloc_sum)
-    if any_sel:
-        total_parts.append(sel_sum)
-    if any_inter:
-        total_parts.append(inter_sum)
+    if any_sel_inter:
+        total_parts.extend((sel_sum, inter_sum))
     total_active = sum(total_parts, Decimal(0)) if total_parts else None
 
     return BrinsonAttribution(
         benchmark_return=r_b_total,
         portfolio_return=r_p_total,
         allocation=alloc_sum if any_alloc else None,
-        selection=sel_sum if any_sel else None,
-        interaction=inter_sum if any_inter else None,
+        selection=sel_sum if any_sel_inter else None,
+        interaction=inter_sum if any_sel_inter else None,
         total_active=total_active,
         sectors=rows,
     )

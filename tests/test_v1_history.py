@@ -9,17 +9,14 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+from factories import holding, transaction, yfinance_split_adjusted_price
+
 from portfolio_tracker.models import (
     Account,
     CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
     CashFlowSourceEvent,
-    HoldingSnapshot,
-    InvestmentTransaction,
     Item,
-    Price,
-    PriceAdjustmentBasis,
-    PriceSource,
     Security,
     TransactionOverride,
 )
@@ -57,15 +54,15 @@ def _seed(session):
 
     def tx(txid: str, d: date, type_: str, subtype: str | None, amount: str, name: str | None):
         session.add(
-            InvestmentTransaction(
-                plaid_investment_transaction_id=txid,
-                account_id=acct.account_id,
+            transaction(
+                txid,
+                acct,
+                d,
+                type_,
+                quantity=0,
+                amount=amount,
                 security_id=None,
-                date=d,
                 name=name,
-                quantity=Decimal(0),
-                amount=Decimal(amount),
-                type=type_,
                 subtype=subtype,
                 currency="USD",
             )
@@ -78,29 +75,20 @@ def _seed(session):
     tx("t3", _FRESH - timedelta(days=1), "cash", "deposit", "500", "ACH deposit")
     tx("t2", _FRESH - timedelta(days=2), "cash", "withdrawal", "50", "cash - DIVIDEND USD")
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="t1",
-            account_id=acct.account_id,
-            security_id=sec.security_id,
-            date=_FRESH - timedelta(days=2),
+        transaction(
+            "t1",
+            acct,
+            _FRESH - timedelta(days=2),
+            "buy",
+            security=sec,
+            quantity=1,
+            amount=-100,
             name="Buy AAPL",
-            quantity=Decimal(1),
-            amount=Decimal(-100),
-            type="buy",
             subtype="buy",
             currency="USD",
         )
     )
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=_FRESH,
-            account_id=acct.account_id,
-            security_id=sec.security_id,
-            quantity=Decimal(10),
-            institution_value=Decimal(1000),
-            cost_basis=Decimal(900),
-        )
-    )
+    session.add(holding(acct, sec, _FRESH, 10, institution_value=1000, cost_basis=900))
     session.add(
         CashFlowSourceAttestation(
             attestation_key="synthetic-v1-history",
@@ -284,28 +272,20 @@ def test_synthesized_share_transfer_is_visible_in_cash_flow_ledger(client, sessi
     security = session.query(Security).filter_by(ticker="AAPL").one()
     transfer_date = _FRESH - timedelta(days=4)
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="acat-in-aapl",
-            account_id=acct.account_id,
-            security_id=security.security_id,
-            date=transfer_date,
+        transaction(
+            "acat-in-aapl",
+            acct,
+            transfer_date,
+            "cash",
+            security=security,
+            quantity="2",
+            amount=0,
             name="External asset transfer in",
-            quantity=Decimal("2"),
-            amount=Decimal(0),
-            type="cash",
             subtype="external_asset_transfer_in",
             currency="USD",
         )
     )
-    session.add(
-        Price(
-            security_id=security.security_id,
-            date=transfer_date,
-            close=Decimal("125"),
-            source=PriceSource.YFINANCE.value,
-            adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-        )
-    )
+    session.add(yfinance_split_adjusted_price(security, transfer_date, "125"))
     session.commit()
 
     payload = client.get(
@@ -428,26 +408,28 @@ def test_risk_split_resources_match_the_combined_read(client, session):
     assert "beta" not in drawdown_only
 
 
-def test_legacy_analytics_results_embed_methodology_markers(client, session):
+def test_analytics_results_embed_methodology_markers(client, session):
     _seed(session)
     params = {
         "start_date": (_FRESH - timedelta(days=365)).isoformat(),
         "end_date": _FRESH.isoformat(),
     }
+    # path -> (result key inside the v1 envelope, methodology, version)
     expected = {
-        "/api/portfolio/performance": ("performance.modified_dietz", "2"),
-        "/api/portfolio/position-alpha": (
+        "/api/v1/analytics/performance": ("series", "performance.modified_dietz", "2"),
+        "/api/v1/analytics/position-performance": (
+            "result",
             "position_alpha.split_normalized_price_trade_modified_dietz",
             "3",
         ),
-        "/api/portfolio/beta": ("risk.beta_drawdown", "2"),
-        "/api/portfolio/drawdown": ("risk.beta_drawdown", "2"),
+        "/api/v1/analytics/beta": ("beta", "risk.beta_drawdown", "2"),
+        "/api/v1/analytics/drawdown": ("drawdown", "risk.beta_drawdown", "2"),
     }
 
-    for path, (methodology, version) in expected.items():
+    for path, (key, methodology, version) in expected.items():
         response = client.get(path, params=params)
         assert response.status_code == 200
-        payload = response.json()
+        payload = response.json()[key]
         assert payload["methodology"] == methodology
         assert payload["methodology_version"] == version
 

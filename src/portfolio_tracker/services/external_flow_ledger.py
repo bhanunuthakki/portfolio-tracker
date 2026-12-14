@@ -12,11 +12,11 @@ valuations, account scope, and window totals cannot drift between them.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -48,6 +48,7 @@ from portfolio_tracker.services.provider_decision_rules import (
 )
 from portfolio_tracker.services.splits import load_split_factors
 
+_TextT = TypeVar("_TextT", bound=str)
 FlowClassification = Literal["external_in", "external_out", "internal"]
 ClassificationSource = Literal[
     "override",
@@ -349,31 +350,6 @@ def classify_transaction_cashflow(
             # dollar effect is represented once by the synthesized ledger row.
             return None
     return None
-
-
-def signed_cashflow(
-    tx_type: str,
-    tx_subtype: str | None,
-    amount: Decimal,
-    override: str | None = None,
-    name: str | None = None,
-) -> Decimal:
-    decision = classify_transaction_cashflow(
-        tx_type, tx_subtype, amount, override=override, name=name
-    )
-    return decision.signed_external_amount if decision is not None else Decimal(0)
-
-
-def is_external_cashflow(
-    tx_type: str,
-    tx_subtype: str | None,
-    override: str | None = None,
-    name: str | None = None,
-) -> bool:
-    decision = classify_transaction_cashflow(
-        tx_type, tx_subtype, Decimal(1), override=override, name=name
-    )
-    return decision is not None and decision.classification != "internal"
 
 
 def effective_classification(
@@ -836,6 +812,10 @@ def _is_share_transfer_candidate(transaction: InvestmentTransaction) -> bool:
     )
 
 
+def _sorted_unique(values: Iterable[_TextT]) -> tuple[_TextT, ...]:
+    return tuple(sorted(set(values)))
+
+
 def build_external_flow_ledger(
     session: Session,
     start_date: date,
@@ -899,33 +879,21 @@ def build_external_flow_ledger(
             managed = managed_group[0]
             decision = managed.decision
             if any(transaction.account_id != row.attestation.account_id for row in managed_group):
-                issues.append(
-                    ExternalFlowIssue(
-                        "provenance_target_transaction_account_mismatch",
-                        decision.effective_date or transaction.date,
-                        managed.event.source_event_id,
-                        (transaction_id,),
-                    )
-                )
-                continue
-            if any(transaction.currency != row.event.currency for row in managed_group):
-                issues.append(
-                    ExternalFlowIssue(
-                        "provenance_target_transaction_economics_mismatch",
-                        decision.effective_date or transaction.date,
-                        managed.event.source_event_id,
-                        (transaction_id,),
-                    )
-                )
-                continue
-            if any(
+                mismatch = "provenance_target_transaction_account_mismatch"
+            elif any(transaction.currency != row.event.currency for row in managed_group):
+                mismatch = "provenance_target_transaction_economics_mismatch"
+            elif any(
                 row.decision.effective_date_basis == "provider_posting"
                 and row.decision.effective_date != transaction.date
                 for row in managed_group
             ):
+                mismatch = "provenance_effective_date_basis_mismatch"
+            else:
+                mismatch = None
+            if mismatch is not None:
                 issues.append(
                     ExternalFlowIssue(
-                        "provenance_effective_date_basis_mismatch",
+                        mismatch,
                         decision.effective_date or transaction.date,
                         managed.event.source_event_id,
                         (transaction_id,),
@@ -977,45 +945,28 @@ def build_external_flow_ledger(
                     source_event_ids=tuple(
                         sorted(row.event.source_event_id for row in managed_group)
                     ),
-                    source_attestation_keys=tuple(
-                        sorted({row.attestation.attestation_key for row in managed_group})
+                    source_attestation_keys=_sorted_unique(
+                        row.attestation.attestation_key for row in managed_group
                     ),
                     active_decision_keys=tuple(
                         sorted(row.decision.decision_key for row in managed_group)
                     ),
-                    decision_authorities=tuple(
-                        sorted(
-                            {
-                                cast(DecisionAuthority, row.decision.decision_authority)
-                                for row in managed_group
-                            }
-                        )
+                    decision_authorities=_sorted_unique(
+                        cast(DecisionAuthority, row.decision.decision_authority)
+                        for row in managed_group
                     ),
-                    decision_confidences=tuple(
-                        sorted(
-                            {
-                                cast(DecisionConfidence, row.decision.confidence)
-                                for row in managed_group
-                            }
-                        )
+                    decision_confidences=_sorted_unique(
+                        cast(DecisionConfidence, row.decision.confidence) for row in managed_group
                     ),
-                    assumption_codes=tuple(
-                        sorted(
-                            {
-                                row.decision.assumption_code
-                                for row in managed_group
-                                if row.decision.assumption_code
-                            }
-                        )
+                    assumption_codes=_sorted_unique(
+                        row.decision.assumption_code
+                        for row in managed_group
+                        if row.decision.assumption_code
                     ),
-                    effective_date_bases=tuple(
-                        sorted(
-                            {
-                                cast(EffectiveDateBasis, row.decision.effective_date_basis)
-                                for row in managed_group
-                                if row.decision.effective_date_basis
-                            }
-                        )
+                    effective_date_bases=_sorted_unique(
+                        cast(EffectiveDateBasis, row.decision.effective_date_basis)
+                        for row in managed_group
+                        if row.decision.effective_date_basis
                     ),
                 )
             )

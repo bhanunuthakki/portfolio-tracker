@@ -8,8 +8,6 @@ activities remain explicit unresolved Source events with date-local gaps.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -47,6 +45,7 @@ from portfolio_tracker.provider_delivery import (
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
 )
+from portfolio_tracker.services.evidence import canonical_sha256
 from portfolio_tracker.services.external_flow_ledger import (
     classify_by_name,
     transaction_name_semantics,
@@ -147,12 +146,6 @@ class ProviderAttestationWriteResult:
 
         return self.unresolved_event_count == 0 and self.provider_history_gap_count == 0
 
-    @property
-    def provider_attestation_is_certifying(self) -> bool:
-        """Backward-compatible alias for source-coverage certification only."""
-
-        return self.provider_response_has_no_known_gaps
-
 
 @dataclass(frozen=True)
 class _DecisionSpec:
@@ -188,16 +181,6 @@ def _normalized_history_gaps(
     return tuple(merged)
 
 
-def _digest(payload: object) -> str:
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _normalize_captured_at(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
@@ -230,7 +213,22 @@ def _validate_storage_economics(transaction: PlaidInvestmentTransaction) -> None
 def _classify_candidate(transaction: PlaidInvestmentTransaction) -> _DecisionSpec | None:
     tx_type = transaction.type.lower().strip()
     subtype = (transaction.subtype or "").lower().strip()
-    target = transaction.plaid_investment_transaction_id
+
+    def resolved(
+        kind: str, classification: str, amount: Decimal, confidence: str, assumption_code: str
+    ) -> _DecisionSpec:
+        return _DecisionSpec(
+            kind,
+            classification,
+            amount,
+            transaction.date,
+            CashFlowEffectiveDateBasis.PROVIDER_POSTING,
+            _SOURCE_TIMEZONE,
+            transaction.plaid_investment_transaction_id,
+            confidence,
+            assumption_code,
+        )
+
     if tx_type in _KNOWN_NON_CANDIDATE_TYPES:
         return None
     if tx_type not in {"cash", "transfer"}:
@@ -243,14 +241,10 @@ def _classify_candidate(transaction: PlaidInvestmentTransaction) -> _DecisionSpe
     # subtype direction, and their lower confidence is retained explicitly.
     name_classification = classify_by_name(transaction.name)
     if name_classification == "internal":
-        return _DecisionSpec(
+        return resolved(
             CashFlowResolutionKind.INTERNAL,
             "internal",
             Decimal(0),
-            transaction.date,
-            CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-            _SOURCE_TIMEZONE,
-            target,
             CashFlowEvidenceConfidence.HIGH,
             "provider_name_rule_internal",
         )
@@ -258,14 +252,10 @@ def _classify_candidate(transaction: PlaidInvestmentTransaction) -> _DecisionSpe
         if transaction.amount == 0:
             return _unresolved("provider_external_cash_amount_zero")
         direction = Decimal(1) if name_classification == "external_in" else Decimal(-1)
-        return _DecisionSpec(
+        return resolved(
             CashFlowResolutionKind.PROVIDER_EXACT,
             name_classification,
             direction * abs(transaction.amount),
-            transaction.date,
-            CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-            _SOURCE_TIMEZONE,
-            target,
             CashFlowEvidenceConfidence.HIGH,
             f"provider_name_rule_{name_classification}",
         )
@@ -273,54 +263,38 @@ def _classify_candidate(transaction: PlaidInvestmentTransaction) -> _DecisionSpe
         if subtype in _EXTERNAL_IN_CASH_SUBTYPES:
             if transaction.amount == 0:
                 return _unresolved("provider_external_cash_amount_zero")
-            return _DecisionSpec(
+            return resolved(
                 CashFlowResolutionKind.PROVIDER_EXACT,
                 "external_in",
                 abs(transaction.amount),
-                transaction.date,
-                CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-                _SOURCE_TIMEZONE,
-                target,
                 CashFlowEvidenceConfidence.EXACT,
                 f"provider_cash_{subtype}",
             )
         if subtype in _EXTERNAL_OUT_CASH_SUBTYPES:
             if transaction.amount == 0:
                 return _unresolved("provider_external_cash_amount_zero")
-            return _DecisionSpec(
+            return resolved(
                 CashFlowResolutionKind.PROVIDER_EXACT,
                 "external_out",
                 -abs(transaction.amount),
-                transaction.date,
-                CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-                _SOURCE_TIMEZONE,
-                target,
                 CashFlowEvidenceConfidence.EXACT,
                 f"provider_cash_{subtype}",
             )
         if subtype in _INTERNAL_CASH_SUBTYPES:
-            return _DecisionSpec(
+            return resolved(
                 CashFlowResolutionKind.INTERNAL,
                 "internal",
                 Decimal(0),
-                transaction.date,
-                CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-                _SOURCE_TIMEZONE,
-                target,
                 CashFlowEvidenceConfidence.EXACT,
                 f"provider_internal_{subtype.replace(' ', '_')}",
             )
         return _unresolved("provider_cash_classification_unresolved")
     if tx_type == "transfer":
         if subtype in _INTERNAL_TRANSFER_SUBTYPES:
-            return _DecisionSpec(
+            return resolved(
                 CashFlowResolutionKind.INTERNAL,
                 "internal",
                 Decimal(0),
-                transaction.date,
-                CashFlowEffectiveDateBasis.PROVIDER_POSTING,
-                _SOURCE_TIMEZONE,
-                target,
                 CashFlowEvidenceConfidence.EXACT,
                 f"provider_internal_{subtype.replace(' ', '_')}",
             )
@@ -495,8 +469,8 @@ def _event_specs(
             if pre_dumped_rows is not None
             else transaction.model_dump(mode="json")
         )
-        row_sha256 = _digest(payload)
-        source_event_id = _digest(
+        row_sha256 = canonical_sha256(payload)
+        source_event_id = canonical_sha256(
             {
                 "identity_version": "provider_source_event.v2",
                 "provider": provider,
@@ -558,7 +532,7 @@ def _decision_row(event: _EventSpec, approved_at: datetime) -> CashFlowReconcili
         superseded_by_decision_key=None,
     )
     row.decision_payload_sha256 = canonical_decision_payload_sha256(row)
-    row.decision_key = _digest(
+    row.decision_key = canonical_sha256(
         {
             "identity_version": "provider_reconciliation_decision.v1",
             "source_event_id": row.source_event_id,
@@ -620,7 +594,7 @@ def _owner_resolution_payload_matches_provider_event(
         or decision.effective_date != event.transaction.date
     ):
         return False
-    expected_key = _digest(
+    expected_key = canonical_sha256(
         {
             "identity_version": "cashflow_reconciliation_decision.v1",
             "source_event_id": decision.source_event_id,
@@ -900,13 +874,13 @@ def persist_provider_account_attestation(
     captured_at = _normalize_captured_at(capture.captured_at)
     normalized_rows = [transaction.model_dump(mode="json") for transaction in capture.transactions]
     source_sha256 = canonical_normalized_record_set_sha256(normalized_rows)
-    account_identity_sha256 = _digest(
+    account_identity_sha256 = canonical_sha256(
         {
             "provider": capture.delivery.provider,
             "provider_account_id": capture.provider_account_id,
         }
     )
-    attestation_key = _digest(
+    attestation_key = canonical_sha256(
         {
             "identity_version": "provider_api_attestation.v1",
             "account_identity_sha256": account_identity_sha256,
@@ -958,8 +932,8 @@ def persist_provider_account_attestation(
             }
         )
     )
-    source_event_set_sha256 = _digest(sorted(event.source_row_sha256 for event in events))
-    manifest_sha256 = _digest(
+    source_event_set_sha256 = canonical_sha256(sorted(event.source_row_sha256 for event in events))
+    manifest_sha256 = canonical_sha256(
         {
             "manifest_version": "provider_api_capture.v1",
             "attestation_key": attestation_key,
