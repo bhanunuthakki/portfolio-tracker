@@ -14,6 +14,7 @@ inputs is still stale").
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Protocol
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -27,13 +28,11 @@ from portfolio_tracker.services.brinson import BrinsonResult
 from portfolio_tracker.services.drawdown import DrawdownResult
 from portfolio_tracker.services.exit_quality import ExitQualityResult
 from portfolio_tracker.services.position_alpha import PositionAlphaResult
-from portfolio_tracker.services.v1_accounts import build_accounts_result
+from portfolio_tracker.services.v1_accounts import accounts_envelope, build_accounts_result
 from portfolio_tracker.services.v1_common import (
     W_CALCULATION_UNAVAILABLE,
-    V1AccountCoverage,
     V1Meta,
     V1Warning,
-    build_meta,
 )
 
 
@@ -50,40 +49,15 @@ def _analytics_meta(
     generated_at: datetime | None = None,
 ) -> V1Meta:
     accounts_result = build_accounts_result(session, today=today, generated_at=generated_at)
-    accounts_meta = accounts_result.meta
-    coverage = accounts_meta.account_coverage
-    source_providers = accounts_meta.source_providers
-    last_successful_sync_at = accounts_meta.last_successful_sync_at
-    if included_account_ids is not None:
-        previously_included = set(coverage.included_account_ids)
-        coverage = V1AccountCoverage(
-            included_account_ids=sorted(included_account_ids),
-            excluded_account_ids=sorted(
-                set(coverage.excluded_account_ids) | (previously_included - included_account_ids)
-            ),
-            lagging_account_ids=sorted(set(coverage.lagging_account_ids) & included_account_ids),
-        )
-        included_accounts = [
-            account
-            for account in accounts_result.accounts
-            if account.account_id in included_account_ids
-        ]
-        source_providers = sorted({account.provider for account in included_accounts})
-        sync_times = [
-            account.last_successful_sync_at
-            for account in included_accounts
-            if account.last_successful_sync_at is not None
-        ]
-        last_successful_sync_at = max(sync_times) if sync_times else None
-    return build_meta(
-        as_of=as_of_override or accounts_meta.as_of,
-        source_providers=source_providers,
-        coverage=coverage,
-        last_successful_sync_at=last_successful_sync_at,
-        warnings=warnings or [],
-        links=links,
+    return accounts_envelope(
+        accounts_result,
+        as_of=as_of_override or accounts_result.meta.as_of,
         methodology=methodology,
+        links=links,
         methodology_version=methodology_version,
+        included_account_ids=included_account_ids,
+        narrow_sources_to_included=True,
+        warnings=warnings,
         today=today,
         generated_at=generated_at,
     )
@@ -233,81 +207,54 @@ def benchmark_estimate_meta(
     )
 
 
-def position_performance_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-        methodology_version="3",
-        links={"performance": "/api/v1/analytics/performance"},
-        today=today,
-        generated_at=generated_at,
-    )
+class _StaticMeta(Protocol):
+    def __call__(
+        self, session: Session, *, today: date | None = None, generated_at: datetime | None = None
+    ) -> V1Meta: ...
 
 
-def risk_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="risk.beta_drawdown",
-        methodology_version="2",
-        links={
-            "performance": "/api/v1/analytics/performance",
-            "positioning": "/api/v1/analytics/positioning",
-        },
-        today=today,
-        generated_at=generated_at,
-    )
+def _static_meta(
+    methodology: str, links: dict[str, str], methodology_version: str = "1"
+) -> _StaticMeta:
+    """Meta builder for an analytics resource whose envelope needs no result."""
+
+    def meta(
+        session: Session, *, today: date | None = None, generated_at: datetime | None = None
+    ) -> V1Meta:
+        return _analytics_meta(
+            session,
+            methodology=methodology,
+            methodology_version=methodology_version,
+            links=links,
+            today=today,
+            generated_at=generated_at,
+        )
+
+    return meta
 
 
-def after_tax_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="after_tax.realized_1099b",
-        links={"transactions": "/api/v1/transactions"},
-        today=today,
-        generated_at=generated_at,
-    )
-
-
-def attribution_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="attribution.brinson_fachler_sector",
-        links={
-            "position_performance": "/api/v1/analytics/position-performance",
-            "securities": "/api/v1/securities",
-        },
-        today=today,
-        generated_at=generated_at,
-    )
-
-
-def benchmark_policy_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="benchmark_policy.weights",
-        links={"performance": "/api/v1/analytics/performance"},
-        today=today,
-        generated_at=generated_at,
-    )
-
-
-def exit_quality_meta(
-    session: Session, *, today: date | None = None, generated_at: datetime | None = None
-) -> V1Meta:
-    return _analytics_meta(
-        session,
-        methodology="exit_quality.repricing",
-        links={"transactions": "/api/v1/transactions"},
-        today=today,
-        generated_at=generated_at,
-    )
+position_performance_meta = _static_meta(
+    "position_alpha.split_normalized_price_trade_modified_dietz",
+    {"performance": "/api/v1/analytics/performance"},
+    methodology_version="3",
+)
+risk_meta = _static_meta(
+    "risk.beta_drawdown",
+    {
+        "performance": "/api/v1/analytics/performance",
+        "positioning": "/api/v1/analytics/positioning",
+    },
+    methodology_version="2",
+)
+after_tax_meta = _static_meta("after_tax.realized_1099b", {"transactions": "/api/v1/transactions"})
+attribution_meta = _static_meta(
+    "attribution.brinson_fachler_sector",
+    {
+        "position_performance": "/api/v1/analytics/position-performance",
+        "securities": "/api/v1/securities",
+    },
+)
+benchmark_policy_meta = _static_meta(
+    "benchmark_policy.weights", {"performance": "/api/v1/analytics/performance"}
+)
+exit_quality_meta = _static_meta("exit_quality.repricing", {"transactions": "/api/v1/transactions"})

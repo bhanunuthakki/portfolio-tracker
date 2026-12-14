@@ -197,7 +197,7 @@ def test_provider_deposit_persists_certifying_event_and_approved_decision(sessio
     session.flush()
 
     assert result.created is True
-    assert result.provider_attestation_is_certifying is True
+    assert result.provider_response_has_no_known_gaps is True
     attestation = session.scalar(select(CashFlowSourceAttestation))
     event = session.scalar(select(CashFlowSourceEvent))
     decision = session.scalar(select(CashFlowReconciliationDecision))
@@ -336,7 +336,7 @@ def test_ambiguous_in_kind_and_unknown_events_create_localized_gap(
     result = persist_provider_account_attestation(session, _capture(account, (transaction,)))
     session.flush()
 
-    assert result.provider_attestation_is_certifying is False
+    assert result.provider_response_has_no_known_gaps is False
     gap = session.scalar(select(CashFlowSourceGap))
     decision = session.scalar(select(CashFlowReconciliationDecision))
     assert gap is not None

@@ -263,6 +263,38 @@ def _quantize(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.000001"))
 
 
+def _boundary_values(points: Sequence[DailyValuePoint]) -> list[BoundaryValue]:
+    return [BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in points]
+
+
+def _unavailable_window(
+    lookback_days: int,
+    reason: str,
+    *,
+    start_date: date | None = None,
+    end_point: Sequence[DailyValuePoint] = (),
+) -> LookbackComparison:
+    return LookbackComparison(
+        lookback_days=lookback_days,
+        tier="unavailable",
+        unavailable_reason=reason,
+        start_date=start_date,
+        end_date=end_point[0].as_of if end_point else None,
+        opening=[],
+        ending=_boundary_values(end_point),
+        opening_is_modeled=False,
+        opening_error_fraction=Decimal(0),
+        net_external_cashflow_in=None,
+        modified_dietz_denominator=None,
+        portfolio_return_pct=None,
+        benchmarks=[],
+        matched_internal_share_transfers=[],
+        unresolved_flow_issue_count=0,
+        canonical=None,
+        assumptions=[],
+    )
+
+
 def _compare_window(
     session: Session,
     lookback_days: int,
@@ -279,27 +311,10 @@ def _compare_window(
     opening_points = _boundary(
         points, target_start, holding_accounts, _OBSERVED_BASES
     ) or _boundary(points, target_start, holding_accounts, ("legacy_cached_model",))
-    empty = LookbackComparison(
-        lookback_days=lookback_days,
-        tier="unavailable",
-        unavailable_reason="no_retained_value_near_opening_date",
-        start_date=None,
-        end_date=end,
-        opening=[],
-        ending=[BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in end_point],
-        opening_is_modeled=False,
-        opening_error_fraction=Decimal(0),
-        net_external_cashflow_in=None,
-        modified_dietz_denominator=None,
-        portfolio_return_pct=None,
-        benchmarks=[],
-        matched_internal_share_transfers=[],
-        unresolved_flow_issue_count=0,
-        canonical=None,
-        assumptions=[],
-    )
     if not opening_points:
-        return empty
+        return _unavailable_window(
+            lookback_days, "no_retained_value_near_opening_date", end_point=end_point
+        )
     start = opening_points[0].as_of
     opening_is_modeled = all(p.basis == "legacy_cached_model" for p in opening_points)
     error = Decimal(0)
@@ -323,16 +338,14 @@ def _compare_window(
         for sign in ((Decimal(-1), Decimal(0), Decimal(1)) if error else (Decimal(0),))
     ]
     central_scenario = _Scenario(opening=opening_points[0].value, ending=end_point[0].value)
-    results = [
-        _modified_dietz(s.opening, s.ending, start, end, flows)
-        for s in [central_scenario, *scenarios]
-    ]
+    all_scenarios = [central_scenario, *scenarios]
+    results = [_modified_dietz(s.opening, s.ending, start, end, flows) for s in all_scenarios]
     if any(scenario_denominator <= 0 for _, _, scenario_denominator in results):
-        return empty.model_copy(
-            update={
-                "unavailable_reason": "non_positive_modified_dietz_denominator",
-                "start_date": start,
-            }
+        return _unavailable_window(
+            lookback_days,
+            "non_positive_modified_dietz_denominator",
+            start_date=start,
+            end_point=end_point,
         )
     central_return, net, denominator = results[0]
     portfolio_band = _band(
@@ -362,14 +375,13 @@ def _compare_window(
         bench_returns: list[Decimal] = []
         gaps: list[Decimal] = []
         dollars: list[Decimal] = []
-        for scenario in [central_scenario, *scenarios]:
+        for scenario, (port_return, scenario_net, scenario_denominator) in zip(
+            all_scenarios, results, strict=True
+        ):
             shares = scenario.opening / resolved[start] + sum(
                 (amount / resolved[flow_date] for flow_date, amount in flows), Decimal(0)
             )
             bench_end = shares * resolved[end]
-            port_return, scenario_net, scenario_denominator = _modified_dietz(
-                scenario.opening, scenario.ending, start, end, flows
-            )
             bench_return = (bench_end - scenario.opening - scenario_net) / scenario_denominator
             bench_returns.append(_quantize(bench_return * 100))
             gaps.append(_quantize((port_return - bench_return) * 100))
@@ -418,10 +430,8 @@ def _compare_window(
         unavailable_reason=None,
         start_date=start,
         end_date=end,
-        opening=[
-            BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in opening_points
-        ],
-        ending=[BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in end_point],
+        opening=_boundary_values(opening_points),
+        ending=_boundary_values(end_point),
         opening_is_modeled=opening_is_modeled,
         opening_error_fraction=_quantize(error),
         net_external_cashflow_in=net,
@@ -461,8 +471,9 @@ def build_benchmark_estimate(
     end_point: list[DailyValuePoint] = []
     if observed:
         latest = max(p.as_of for p in observed)
+        # Every returned point is dated `latest`: an observed full-book point
+        # exists on that date, and `_boundary` keeps only its latest date.
         end_point = _boundary(points, latest, holding_accounts, _OBSERVED_BASES)
-        end_point = [p for p in end_point if p.as_of == latest]
     earliest_observed = min(
         (p.as_of for p in points if p.basis in _OBSERVED_BASES and _full_book(p, holding_accounts)),
         default=None,
@@ -470,27 +481,7 @@ def build_benchmark_estimate(
     windows: list[LookbackComparison] = []
     for days in lookback_days:
         if not end_point:
-            windows.append(
-                LookbackComparison(
-                    lookback_days=days,
-                    tier="unavailable",
-                    unavailable_reason="no_observed_ending_value",
-                    start_date=None,
-                    end_date=None,
-                    opening=[],
-                    ending=[],
-                    opening_is_modeled=False,
-                    opening_error_fraction=Decimal(0),
-                    net_external_cashflow_in=None,
-                    modified_dietz_denominator=None,
-                    portfolio_return_pct=None,
-                    benchmarks=[],
-                    matched_internal_share_transfers=[],
-                    unresolved_flow_issue_count=0,
-                    canonical=None,
-                    assumptions=[],
-                )
-            )
+            windows.append(_unavailable_window(days, "no_observed_ending_value"))
             continue
         windows.append(
             _compare_window(

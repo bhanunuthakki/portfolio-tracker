@@ -1,19 +1,21 @@
-"""v1 successors for the legacy-only after-tax, Brinson, by-account, and policy reads."""
+"""v1 reads for after-tax, Brinson attribution, and the benchmark policy."""
 
 from __future__ import annotations
 
-import pytest
+from decimal import Decimal
+
+from portfolio_tracker.services.after_tax import compute_after_tax
 
 
-def test_after_tax_v1_envelope_and_methodology(client):
+def test_after_tax_v1_envelope_and_methodology(client, session):
     resp = client.get("/api/v1/analytics/after-tax", params={"st_rate": 0.3, "lt_rate": 0.15})
 
     assert resp.status_code == 200
     body = resp.json()
     assert body["meta"]["methodology"] == "after_tax.realized_1099b"
     assert body["meta"]["methodology_version"] == "1"
-    legacy = client.get("/api/portfolio/after-tax", params={"st_rate": 0.3, "lt_rate": 0.15})
-    assert body["after_tax"] == legacy.json()
+    direct = compute_after_tax(session, None, Decimal("0.3"), Decimal("0.15"))
+    assert body["after_tax"] == direct.model_dump(mode="json")
 
 
 def test_attribution_v1_envelope_and_window_validation(client):
@@ -42,18 +44,3 @@ def test_benchmark_policy_v1_matches_operator_read(client):
     assert {k: v for k, v in body["policy"].items() if k != "as_of"} == {
         k: v for k, v in operator.items() if k != "as_of"
     }
-
-
-@pytest.mark.parametrize(
-    ("legacy", "successor"),
-    [
-        ("/api/portfolio/holdings/by-account", "/api/v1/portfolio/positions"),
-        ("/api/portfolio/after-tax", "/api/v1/analytics/after-tax"),
-        ("/api/portfolio/brinson", "/api/v1/analytics/attribution"),
-    ],
-)
-def test_legacy_reads_point_to_v1_successor(client, legacy, successor):
-    resp = client.get(legacy)
-
-    assert resp.headers.get("Deprecation") == "true"
-    assert f"<{successor}>" in resp.headers.get("Link", "")

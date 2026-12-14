@@ -9,8 +9,6 @@ returned observation key in their boundary provenance.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -24,6 +22,7 @@ from portfolio_tracker.models import (
     AccountValuationObservation,
     AccountValuationSourceKind,
 )
+from portfolio_tracker.services.evidence import canonical_sha256, optional_decimal_text
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
@@ -81,14 +80,6 @@ class AccountValuationBoundaryEvidence:
     is_empty: bool
 
 
-def _decimal_text(value: Decimal | None) -> str | None:
-    if value is None:
-        return None
-    if value == 0:
-        return "0"
-    return format(value.normalize(), "f")
-
-
 def _utc_text(value: datetime | None) -> str | None:
     if value is None:
         return None
@@ -116,13 +107,12 @@ def canonical_account_balance_source_sha256(
         "provider_account_id": provider_account_id,
         "source_reference": source_reference,
         "as_of_date": as_of_date.isoformat(),
-        "total_value": _decimal_text(total_value),
-        "cash_value": _decimal_text(cash_value),
+        "total_value": optional_decimal_text(total_value),
+        "cash_value": optional_decimal_text(cash_value),
         "currency": currency,
         "normalization_version": _NORMALIZATION_VERSION,
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return canonical_sha256(payload)
 
 
 def _validate_money(name: str, value: Decimal) -> None:
@@ -185,12 +175,7 @@ def _validate_input(value: NewAccountValuationObservation) -> None:
 def account_valuation_observation_key(value: NewAccountValuationObservation) -> str:
     """Return the stable identity of one exact provider capture occurrence."""
     _validate_input(value)
-    encoded = json.dumps(
-        account_valuation_observation_payload(value),
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return canonical_sha256(account_valuation_observation_payload(value))
 
 
 def account_valuation_observation_payload(
@@ -202,8 +187,8 @@ def account_valuation_observation_payload(
         "account_id": value.account_id,
         "as_of_date": value.as_of_date.isoformat(),
         "as_of_at": _utc_text(value.as_of_at),
-        "total_value": _decimal_text(value.total_value),
-        "cash_value": _decimal_text(value.cash_value),
+        "total_value": optional_decimal_text(value.total_value),
+        "cash_value": optional_decimal_text(value.cash_value),
         "currency": value.currency,
         "source_kind": AccountValuationSourceKind(value.source_kind).value,
         "source_provider": value.source_provider,
@@ -250,8 +235,7 @@ def stored_account_valuation_observation_payload(
         is_empty=observation.is_empty,
     )
     payload = account_valuation_observation_payload(value)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    actual_key = hashlib.sha256(encoded).hexdigest()
+    actual_key = canonical_sha256(payload)
     if actual_key != observation.observation_key:
         raise ValueError("stored account valuation payload does not match observation_key")
     return payload

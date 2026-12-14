@@ -56,7 +56,7 @@ portfolio.
   $30k in SGOV) and/or strip broad-market US ETFs (VTI/VOO/SPY/IVV/RSP) so
   you can see the active stock-picking portion in isolation.
 
-**Risk metrics** (`/api/portfolio/beta`)
+**Risk metrics** (`/api/v1/analytics/risk`)
 - Beta + alpha + R² (regression vs any benchmark), Sharpe, Sortino,
   Information Ratio, tracking error, annualized σ. Same carve-out toggles
   apply.
@@ -75,10 +75,6 @@ portfolio.
 **Operations**
 - One-shot `daily_refresh` orchestrates Plaid snapshot → Plaid activity capture → SnapTrade sync →
   cache rebuild → benchmarks pull.
-- `dedupe_securities` merges duplicate `securities` rows that arose from
-  Plaid + SnapTrade ingesting the same ticker under different opaque IDs.
-- `migrate_broker_to_snaptrade` repoints accounts from Plaid to SnapTrade
-  while preserving history.
 - Daily SQLite backup (`jobs.backup --keep 365`) — point the folder at
   iCloud/Dropbox/OneDrive for off-machine durability.
 
@@ -139,7 +135,7 @@ is classified by NAME, not sign:
 | `optionassignment`, `optionexpiration`, `rei` | internal — share-moving with no external cash effect |
 | `dividend`, `interest`, `buy`, `sell`, `fee` | internal — affects value, not basis |
 
-Inspect via `GET /api/portfolio/cashflow-audit`.
+Inspect via `GET /api/v1/cash-flows?include_internal=true`.
 
 ## Data preservation
 
@@ -291,18 +287,6 @@ Some institutions don't expose `cost_basis` (notably SoFi via Plaid). The
   internal codes, foreign listings), enter a yfinance-compatible symbol,
   re-run `jobs.prices`.
 
-## Maintenance jobs
-
-```bash
-# Merge duplicate `securities` rows when Plaid and SnapTrade keyed the
-# same instrument under different opaque IDs (one-shot, idempotent):
-python -m portfolio_tracker.jobs.dedupe_securities --commit
-
-# Re-anchor Plaid-linked accounts onto SnapTrade equivalents (preserves
-# history; flips Item to inactive on the old aggregator):
-python -m portfolio_tracker.jobs.migrate_broker_to_snaptrade --commit
-```
-
 ## Checks
 
 ```bash
@@ -331,9 +315,9 @@ or in `PYTHON_BIN`.
 - **Vite shows ERR_CONNECTION_REFUSED**: IPv4/IPv6 binding mismatch.
   `vite.config.ts` binds `host: true` and proxies `127.0.0.1:8000`.
 - **Phantom V steps in the historical chart**: usually a duplicate
-  `securities` row (run `dedupe_securities`) or an ACATS that wasn't in
+  `securities` row or an ACATS that wasn't in
   the cashflow series (already handled, but check
-  `/api/portfolio/cashflow-audit` for unclassified subtypes).
+  `/api/v1/cash-flows?include_internal=true` for unclassified subtypes).
 
 ## License
 

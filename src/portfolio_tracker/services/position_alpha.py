@@ -47,6 +47,7 @@ from portfolio_tracker.services import external_flow_ledger
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.option_contracts import option_from_occ
 from portfolio_tracker.services.performance import (
+    modified_dietz_denominator_at,
     modified_dietz_denominators_are_positive,
     modified_dietz_series,
     superseded_share_transfer_ids,
@@ -279,15 +280,21 @@ def compute_position_alpha(
     parameter — the position-alpha methodology measures positions only,
     so cash carve-outs don't shift the comparison.
     """
-    accts = active_account_ids(session)
-    if not accts:
+
+    def unavailable(
+        reason_codes: list[str],
+        *,
+        excluded_positions: list[PositionAlphaExclusion] | None = None,
+        has_policy: bool = False,
+    ) -> PositionAlphaResult:
         return PositionAlphaResult(
             methodology="position_alpha.split_normalized_price_trade_modified_dietz",
             methodology_version="3",
+            excluded_positions=excluded_positions or [],
             start_date=start_date,
             end_date=end_date,
             calculation_status="unavailable",
-            calculation_reason_codes=[_NO_ACTIVE_ACCOUNTS],
+            calculation_reason_codes=reason_codes,
             rows=[],
             total_actual_pl=None,
             total_spy_pl=None,
@@ -296,7 +303,12 @@ def compute_position_alpha(
             total_alpha=None,
             total_alpha_vs_qqq=None,
             total_alpha_vs_policy=None,
+            has_policy=has_policy,
         )
+
+    accts = active_account_ids(session)
+    if not accts:
+        return unavailable([_NO_ACTIVE_ACCOUNTS])
 
     # 1. Quantities per ticker at start_date and end_date (walk-back if needed)
     qty_at_start = _qty_per_ticker_at_date(session, start_date, accts)
@@ -342,22 +354,15 @@ def compute_position_alpha(
             b["sells"].append((event.date, -event.capital_flow))
 
     # Make sure every ticker with a non-zero start or end qty also has an entry
-    for t_up, qty in qty_at_start.items():
-        if t_up in _CASH_EQUIV_TICKERS or t_up in cash_equivalent_tickers:
-            continue
-        if exclude_broad_index and t_up in _BROAD_INDEX_TICKERS:
-            continue
-        if qty != 0 and t_up not in by_ticker:
-            name, sid = security_info.get(t_up, (None, None))
-            by_ticker[t_up] = {"name": name, "buys": [], "sells": [], "sid": sid}
-    for t_up, qty in qty_at_end.items():
-        if t_up in _CASH_EQUIV_TICKERS or t_up in cash_equivalent_tickers:
-            continue
-        if exclude_broad_index and t_up in _BROAD_INDEX_TICKERS:
-            continue
-        if qty != 0 and t_up not in by_ticker:
-            name, sid = security_info.get(t_up, (None, None))
-            by_ticker[t_up] = {"name": name, "buys": [], "sells": [], "sid": sid}
+    for qty_map in (qty_at_start, qty_at_end):
+        for t_up, qty in qty_map.items():
+            if t_up in _CASH_EQUIV_TICKERS or t_up in cash_equivalent_tickers:
+                continue
+            if exclude_broad_index and t_up in _BROAD_INDEX_TICKERS:
+                continue
+            if qty != 0 and t_up not in by_ticker:
+                name, sid = security_info.get(t_up, (None, None))
+                by_ticker[t_up] = {"name": name, "buys": [], "sells": [], "sid": sid}
 
     excluded_positions = _exclude_unpriced_options(
         session, by_ticker, qty_at_start, qty_at_end, ledger.events, start_date, end_date
@@ -366,25 +371,10 @@ def compute_position_alpha(
     # 3. Price-at-start and price-at-end per ticker
     all_tickers = list(by_ticker.keys())
     if not all_tickers:
-        return PositionAlphaResult(
-            methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-            methodology_version="3",
+        # Ledger defects still govern when every position was excluded.
+        return unavailable(
+            sorted(set(ledger.calculation_reason_codes)) or [_NO_INVESTED_POSITION_CAPITAL],
             excluded_positions=excluded_positions,
-            start_date=start_date,
-            end_date=end_date,
-            calculation_status="unavailable",
-            # Ledger defects still govern when every position was excluded.
-            calculation_reason_codes=(
-                sorted(set(ledger.calculation_reason_codes)) or [_NO_INVESTED_POSITION_CAPITAL]
-            ),
-            rows=[],
-            total_actual_pl=None,
-            total_spy_pl=None,
-            total_qqq_pl=None,
-            total_policy_pl=None,
-            total_alpha=None,
-            total_alpha_vs_qqq=None,
-            total_alpha_vs_policy=None,
         )
     prices_start = _price_per_ticker_at_date(
         session, all_tickers, start_date, require_position_basis=True
@@ -447,24 +437,9 @@ def compute_position_alpha(
         end_date,
     )
     if not spy_available or spy_start is None or spy_end is None:
-        return PositionAlphaResult(
-            methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-            methodology_version="3",
+        return unavailable(
+            sorted({*ledger.calculation_reason_codes, _PRIMARY_BENCHMARK_PRICE_UNAVAILABLE}),
             excluded_positions=excluded_positions,
-            start_date=start_date,
-            end_date=end_date,
-            calculation_status="unavailable",
-            calculation_reason_codes=sorted(
-                {*ledger.calculation_reason_codes, _PRIMARY_BENCHMARK_PRICE_UNAVAILABLE}
-            ),
-            rows=[],
-            total_actual_pl=None,
-            total_spy_pl=None,
-            total_qqq_pl=None,
-            total_policy_pl=None,
-            total_alpha=None,
-            total_alpha_vs_qqq=None,
-            total_alpha_vs_policy=None,
             has_policy=has_policy,
         )
 
@@ -472,10 +447,8 @@ def compute_position_alpha(
         session,
         start_date,
         end_date,
-        accts,
         list(by_ticker.keys()),
         qty_at_start,
-        prices_start,
         spy_closes,
         Decimal(str(spy_start)),
         qqq_closes,
@@ -514,6 +487,10 @@ def compute_position_alpha(
         calculation_reason_codes.append(_NONPOSITIVE_DIETZ_DENOMINATOR)
     calculation_reason_codes = sorted(set(calculation_reason_codes))
     calculation_available = not calculation_reason_codes
+
+    def gated_money(value: Decimal, leg_available: bool = True) -> Decimal | None:
+        """Cent-rounded value, or None unless the calculation and its leg are available."""
+        return value.quantize(Decimal("0.01")) if calculation_available and leg_available else None
 
     # 5. Compute per-ticker alpha (against SPY, QQQ, POLICY)
     rows: list[PositionAlphaRow] = []
@@ -592,31 +569,13 @@ def compute_position_alpha(
                 bought_in_window=bought_sum.quantize(Decimal("0.01")),
                 sold_in_window=sold_sum.quantize(Decimal("0.01")),
                 value_at_end=v_end.quantize(Decimal("0.01")),
-                actual_pl=(actual_pl.quantize(Decimal("0.01")) if calculation_available else None),
-                spy_counterfactual_pl=(
-                    spy_pl.quantize(Decimal("0.01")) if calculation_available else None
-                ),
-                qqq_counterfactual_pl=(
-                    qqq_pl.quantize(Decimal("0.01"))
-                    if calculation_available and qqq_available
-                    else None
-                ),
-                policy_counterfactual_pl=(
-                    policy_pl.quantize(Decimal("0.01"))
-                    if calculation_available and policy_available
-                    else None
-                ),
-                alpha=(alpha.quantize(Decimal("0.01")) if calculation_available else None),
-                alpha_vs_qqq=(
-                    alpha_qqq.quantize(Decimal("0.01"))
-                    if calculation_available and qqq_available
-                    else None
-                ),
-                alpha_vs_policy=(
-                    alpha_policy.quantize(Decimal("0.01"))
-                    if calculation_available and policy_available
-                    else None
-                ),
+                actual_pl=gated_money(actual_pl),
+                spy_counterfactual_pl=gated_money(spy_pl),
+                qqq_counterfactual_pl=gated_money(qqq_pl, qqq_available),
+                policy_counterfactual_pl=gated_money(policy_pl, policy_available),
+                alpha=gated_money(alpha),
+                alpha_vs_qqq=gated_money(alpha_qqq, qqq_available),
+                alpha_vs_policy=gated_money(alpha_policy, policy_available),
                 incomplete=incomplete,
             )
         )
@@ -673,29 +632,13 @@ def compute_position_alpha(
         calculation_status="available" if calculation_available else "unavailable",
         calculation_reason_codes=calculation_reason_codes,
         rows=rows,
-        total_actual_pl=(total_actual.quantize(Decimal("0.01")) if calculation_available else None),
-        total_spy_pl=(total_spy.quantize(Decimal("0.01")) if calculation_available else None),
-        total_qqq_pl=(
-            total_qqq.quantize(Decimal("0.01")) if calculation_available and qqq_available else None
-        ),
-        total_policy_pl=(
-            total_policy.quantize(Decimal("0.01"))
-            if calculation_available and policy_available
-            else None
-        ),
-        total_alpha=(
-            (total_actual - total_spy).quantize(Decimal("0.01")) if calculation_available else None
-        ),
-        total_alpha_vs_qqq=(
-            (total_actual - total_qqq).quantize(Decimal("0.01"))
-            if calculation_available and qqq_available
-            else None
-        ),
-        total_alpha_vs_policy=(
-            (total_actual - total_policy).quantize(Decimal("0.01"))
-            if calculation_available and policy_available
-            else None
-        ),
+        total_actual_pl=gated_money(total_actual),
+        total_spy_pl=gated_money(total_spy),
+        total_qqq_pl=gated_money(total_qqq, qqq_available),
+        total_policy_pl=gated_money(total_policy, policy_available),
+        total_alpha=gated_money(total_actual - total_spy),
+        total_alpha_vs_qqq=gated_money(total_actual - total_qqq, qqq_available),
+        total_alpha_vs_policy=gated_money(total_actual - total_policy, policy_available),
         series=series,
         v_start=agg_v_start.quantize(Decimal("0.01")),
         v_end=agg_v_end.quantize(Decimal("0.01")),
@@ -758,17 +701,7 @@ def _matched_return_denominator(
     daily_cashflow: dict[date, Decimal],
 ) -> Decimal | None:
     """Return the positive Modified-Dietz capital base, if one exists."""
-    period_days = (end_date - start_date).days
-    if period_days <= 0:
-        return None
-
-    weighted_cashflow = Decimal(0)
-    for flow_date, amount in daily_cashflow.items():
-        if flow_date <= start_date or flow_date > end_date or amount == 0:
-            continue
-        weight = Decimal((end_date - flow_date).days) / Decimal(period_days)
-        weighted_cashflow += amount * weight
-    denominator = v_start + weighted_cashflow
+    denominator = modified_dietz_denominator_at(start_date, end_date, daily_cashflow, v_start)
     return denominator if denominator > 0 else None
 
 
@@ -1243,19 +1176,17 @@ def _compute_alpha_series(
     session: Session,
     start_date: date,
     end_date: date,
-    accts: frozenset[int],
     tickers: list[str],
     qty_at_start: dict[str, Decimal],
-    prices_at_start: dict[str, Decimal],
     spy_closes: dict[date, Decimal],
     spy_start: Decimal,
-    qqq_closes: dict[date, Decimal] | None = None,
-    qqq_start: Decimal | None = None,
-    policy_weights: dict[str, Decimal] | None = None,
-    policy_closes_per_ticker: dict[str, dict[date, Decimal]] | None = None,
-    v_start_by_ticker: dict[str, Decimal] | None = None,
-    v_end_by_ticker: dict[str, Decimal] | None = None,
-    ledger: _PositionEventLedger | None = None,
+    qqq_closes: dict[date, Decimal] | None,
+    qqq_start: Decimal | None,
+    policy_weights: dict[str, Decimal] | None,
+    policy_closes_per_ticker: dict[str, dict[date, Decimal]] | None,
+    v_start_by_ticker: dict[str, Decimal],
+    v_end_by_ticker: dict[str, Decimal],
+    ledger: _PositionEventLedger,
 ) -> tuple[list[PositionAlphaTimePoint], bool]:
     """Build the daily aggregate V and benchmark V series for the chart.
 
@@ -1282,15 +1213,6 @@ def _compute_alpha_series(
     if not sid_to_ticker:
         return ([], False)
 
-    if ledger is None:
-        ledger = _load_position_event_ledger(
-            session,
-            start_date,
-            end_date,
-            accts,
-            exclude_broad_index=False,
-        )
-
     # Initialize state at start_date
     qty: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
     spy_shares_per_ticker: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
@@ -1312,13 +1234,8 @@ def _compute_alpha_series(
         qty[t] = q
         # Seed each benchmark sleeve from the SAME split-normalized V_start
         # the table uses, so every line on the chart anchors to the table's
-        # V_start. Fall back to qty × Price.close only if the caller didn't
-        # supply the precomputed map (keeps the helper independently callable).
-        if v_start_by_ticker is not None:
-            v_start_t = v_start_by_ticker.get(t, Decimal(0))
-        else:
-            p = prices_at_start.get(t)
-            v_start_t = q * p if (q != 0 and p is not None) else Decimal(0)
+        # V_start.
+        v_start_t = v_start_by_ticker.get(t, Decimal(0))
         if v_start_t != 0:
             if spy_start > 0:
                 spy_shares_per_ticker[t] = v_start_t / spy_start
@@ -1379,11 +1296,11 @@ def _compute_alpha_series(
         # V_portfolio. Pin the endpoints to the table's split-normalized
         # V_start / V_end so the chart reconciles to the headline exactly;
         # interior days use the same eligible price series.
-        if cur == start_date and v_start_by_ticker is not None:
+        if cur == start_date:
             v_port = sum(
                 (v.quantize(Decimal("0.01")) for v in v_start_by_ticker.values()), Decimal(0)
             )
-        elif cur == end_date and v_end_by_ticker is not None:
+        elif cur == end_date:
             v_port = sum(
                 (v.quantize(Decimal("0.01")) for v in v_end_by_ticker.values()), Decimal(0)
             )
@@ -1529,7 +1446,7 @@ def _qty_from_snapshot_forward(
     for tx in forward_tx:
         if tx.security_id is None or tx.plaid_investment_transaction_id in superseded:
             continue
-        delta = _forward_quantity_delta(tx)
+        delta = transaction_quantity_delta(tx)
         if delta is not None:
             qty[tx.security_id] += delta * factors.factor_after(tx.security_id, tx.date)
     return _resolve_tickers(session, qty)
@@ -1609,12 +1526,8 @@ def _qty_walk_back(
     return _resolve_tickers(session, qty_by_sid)
 
 
-def _forward_quantity_delta(tx: InvestmentTransaction) -> Decimal | None:
-    return transaction_quantity_delta(tx)
-
-
 def _reverse_quantity_delta(tx: InvestmentTransaction) -> Decimal | None:
-    delta = _forward_quantity_delta(tx)
+    delta = transaction_quantity_delta(tx)
     return -delta if delta is not None else None
 
 
@@ -1849,12 +1762,7 @@ def _last_known_fresh_positive_price(closes: dict[date, Decimal], target: date) 
 def _benchmark_has_positive_coverage(
     closes: dict[date, Decimal], start_date: date, end_date: date
 ) -> bool:
-    current_date = start_date
-    while current_date <= end_date:
-        candidates = [d for d, price in closes.items() if d <= current_date and price > 0]
-        if not candidates or current_date - max(candidates) > timedelta(
-            days=_MAX_ASOF_PRICE_AGE_DAYS
-        ):
-            return False
-        current_date += timedelta(days=1)
-    return True
+    return all(
+        _last_known_fresh_positive_price(closes, start_date + timedelta(days=offset)) is not None
+        for offset in range((end_date - start_date).days + 1)
+    )

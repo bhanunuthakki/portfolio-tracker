@@ -31,7 +31,6 @@ not. Every resolution is reported with its rule code.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -275,19 +274,3 @@ def resolve(
         ):
             return found("rsu_net_share_delivery", "external_in")
     return None
-
-
-def resolve_events(
-    session: Session,
-    rows: Iterable[
-        tuple[CashFlowSourceEvent, CashFlowSourceAttestation, CashFlowReconciliationDecision]
-    ],
-    universe: frozenset[int],
-) -> dict[str, RuleResolution]:
-    """Resolve each eligible (event, attestation, current decision) triple."""
-    resolved: dict[str, RuleResolution] = {}
-    for event, attestation, decision in rows:
-        resolution = resolve(session, event, attestation, decision, universe)
-        if resolution is not None:
-            resolved[event.source_event_id] = resolution
-    return resolved

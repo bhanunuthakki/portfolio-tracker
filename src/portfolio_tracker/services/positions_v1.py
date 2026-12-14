@@ -18,8 +18,8 @@ subtype / account-name / type medium; bare individual-joint low).
 
 This module is split so the math is testable without a database: the pure
 :func:`tax_treatment` mapping and :func:`build_positions_result` assembler know
-nothing about SQLAlchemy; the thin DB-facing route (`api/routes/positions_v1.py`)
-fetches + consolidates and calls the assembler.
+nothing about SQLAlchemy; the thin DB-facing `services/v1_snapshot.build_positions`
+(used by `api/routes/positions_v1.py`) fetches + consolidates and calls the assembler.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """Unit + integration tests for services/performance.py.
 
 Three documented bug-prone areas:
-  * `_modified_dietz_series` — the cumulative TWR-ish % with cashflow weighting.
+  * `modified_dietz_series` — the cumulative TWR-ish % with cashflow weighting.
   * `_reverse_transaction_quantity` / `_reverse_transaction_cash_delta` — the
     sign machine for the walk-back (many past sign-flip bugs).
   * `_backfill_values_from_transactions` — reconstructs historical V with a
@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from factories import benchmark_rows, holding, transaction, yfinance_split_adjusted_price
 
 from portfolio_tracker.models import (
     Account,
@@ -22,32 +23,28 @@ from portfolio_tracker.models import (
     CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
     CashFlowSourceEvent,
-    HoldingSnapshot,
     InvestmentTransaction,
     Item,
     PortfolioValueDaily,
-    Price,
-    PriceAdjustmentBasis,
-    PriceSource,
     Security,
-    StockSplit,
 )
 from portfolio_tracker.services import performance as performance_service
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
     canonical_source_event_set_sha256,
 )
-from portfolio_tracker.services.external_flow_ledger import classify_transaction_cashflow
+from portfolio_tracker.services.external_flow_ledger import (
+    classify_transaction_cashflow,
+    is_transfer_shaped_fee,
+)
 from portfolio_tracker.services.performance import (
     _backfill_values_from_transactions,
-    _is_transfer_shaped_fee,
-    _modified_dietz_series,
     _money_flow_matched_value,
     _policy_matched_value,
     _reverse_transaction_cash_delta,
     _reverse_transaction_quantity,
-    _share_transfer_external_cashflows,
     compute_performance_series,
+    modified_dietz_series,
 )
 
 
@@ -106,13 +103,13 @@ def _approve_source_coverage(
 
 
 # ---------------------------------------------------------------------------
-# _modified_dietz_series
+# modified_dietz_series
 # ---------------------------------------------------------------------------
 
 
 def test_modified_dietz_no_cashflow():
     d0, d10 = date(2025, 1, 1), date(2025, 1, 11)
-    out = _modified_dietz_series(
+    out = modified_dietz_series(
         [d0, d10],
         {d0: Decimal(1000), d10: Decimal(1100)},
         {},
@@ -124,7 +121,7 @@ def test_modified_dietz_no_cashflow():
 
 def test_modified_dietz_weights_midwindow_cashflow():
     d0, mid, d10 = date(2025, 1, 1), date(2025, 1, 6), date(2025, 1, 11)
-    out = _modified_dietz_series(
+    out = modified_dietz_series(
         [d0, d10],
         {d0: Decimal(1000), d10: Decimal(1600)},
         {mid: Decimal(500)},  # deposit 5 days into a 10-day window
@@ -138,7 +135,7 @@ def test_modified_dietz_weights_midwindow_cashflow():
 
 def test_modified_dietz_nonpositive_denominator_is_zero():
     d0, d10 = date(2025, 1, 1), date(2025, 1, 11)
-    out = _modified_dietz_series(
+    out = modified_dietz_series(
         [d0, d10],
         {d0: Decimal(100), d10: Decimal(200)},
         {},
@@ -147,9 +144,28 @@ def test_modified_dietz_nonpositive_denominator_is_zero():
     assert out[d10] == Decimal(0)
 
 
-def test_money_flow_match_does_not_double_count_start_date_cashflow():
+def _policy_book(
+    dates: list[date],
+    v_start: Decimal,
+    flows: dict[date, Decimal],
+    closes: dict[date, Decimal],
+) -> dict[date, Decimal]:
+    """The policy book with one SPY component at full weight."""
+    return _policy_matched_value(dates, v_start, flows, {"SPY": closes}, {"SPY": Decimal(1)})
+
+
+# Each case runs once against the money-flow book and once against the policy book.
+_MATCHED_BOOKS = pytest.mark.parametrize(
+    "matched_value",
+    [_money_flow_matched_value, _policy_book],
+    ids=["money_flow", "policy"],
+)
+
+
+@_MATCHED_BOOKS
+def test_matched_value_does_not_double_count_start_date_cashflow(matched_value):
     d0, d10 = date(2025, 1, 2), date(2025, 1, 10)
-    out = _money_flow_matched_value(
+    out = matched_value(
         [d0, d10],
         Decimal(1000),
         {d0: Decimal(1000)},
@@ -176,30 +192,18 @@ def test_money_flow_match_rejects_stale_benchmark_endpoint():
     )
 
 
-def test_policy_match_does_not_double_count_start_date_cashflow():
-    d0, d10 = date(2025, 1, 2), date(2025, 1, 10)
-    out = _policy_matched_value(
-        [d0, d10],
-        Decimal(1000),
-        {d0: Decimal(1000)},
-        {"SPY": {d0: Decimal(100), d10: Decimal(110)}},
-        {"SPY": Decimal(1)},
-    )
-    assert out[d0] == Decimal(1000)
-    assert out[d10] == Decimal(1100)
-
-
 # ---------------------------------------------------------------------------
 # Cash-flow-matched benchmark books
 # ---------------------------------------------------------------------------
 
 
-def test_money_flow_matched_value_invests_flow_between_observation_dates():
+@_MATCHED_BOOKS
+def test_matched_value_invests_flow_between_observation_dates(matched_value):
     start = date(2025, 1, 2)
     flow_date = date(2025, 1, 6)
     end = date(2025, 1, 10)
 
-    out = _money_flow_matched_value(
+    out = matched_value(
         [start, end],
         Decimal(1000),
         {flow_date: Decimal(550)},
@@ -214,33 +218,12 @@ def test_money_flow_matched_value_invests_flow_between_observation_dates():
     assert out[end] == Decimal(1815)
 
 
-def test_policy_matched_value_invests_flow_between_observation_dates():
-    start = date(2025, 1, 2)
-    flow_date = date(2025, 1, 6)
-    end = date(2025, 1, 10)
-
-    out = _policy_matched_value(
-        [start, end],
-        Decimal(1000),
-        {flow_date: Decimal(550)},
-        {
-            "SPY": {
-                start: Decimal(100),
-                flow_date: Decimal(110),
-                end: Decimal(121),
-            }
-        },
-        {"SPY": Decimal(1)},
-    )
-
-    assert out[end] == Decimal(1815)
-
-
-def test_money_flow_matched_value_excludes_start_flow_and_includes_end_flow():
+@_MATCHED_BOOKS
+def test_matched_value_excludes_start_flow_and_includes_end_flow(matched_value):
     start = date(2025, 1, 2)
     end = date(2025, 1, 3)
 
-    out = _money_flow_matched_value(
+    out = matched_value(
         [start, end],
         Decimal(1000),
         {
@@ -255,25 +238,6 @@ def test_money_flow_matched_value_excludes_start_flow_and_includes_end_flow():
 
     # The opening value already contains start-date activity. The end-date
     # withdrawal is part of (start, end] and sells benchmark shares at close.
-    assert out[start] == Decimal(1000)
-    assert out[end] == Decimal(1000)
-
-
-def test_policy_matched_value_excludes_start_flow_and_includes_end_flow():
-    start = date(2025, 1, 2)
-    end = date(2025, 1, 3)
-
-    out = _policy_matched_value(
-        [start, end],
-        Decimal(1000),
-        {
-            start: Decimal(500),
-            end: Decimal(-200),
-        },
-        {"SPY": {start: Decimal(100), end: Decimal(120)}},
-        {"SPY": Decimal(1)},
-    )
-
     assert out[start] == Decimal(1000)
     assert out[end] == Decimal(1000)
 
@@ -830,40 +794,17 @@ def test_backfill_cash_adjustment_prevents_vstart_collapse(session):
     session.flush()
 
     anchor = date(2025, 1, 10)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            quantity=Decimal(10),
-            institution_price=Decimal(100),
-            institution_value=Decimal(1000),
-        )
-    )
+    session.add(holding(account, aapl, anchor, 10, institution_price=100, institution_value=1000))
     # Bought 4 shares for $400 on Jan 5. Walking back, positions drop to 6 but
     # the +$400 cash adjustment compensates: at a flat $100 price, V stays
     # $1000 every day (no fake ramp from the deployment).
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-buy",
-            account_id=account.account_id,
-            security_id=aapl.security_id,
-            date=date(2025, 1, 5),
-            type="buy",
-            quantity=Decimal(4),
-            amount=Decimal(400),
+        transaction(
+            "tx-buy", account, date(2025, 1, 5), "buy", security=aapl, quantity=4, amount=400
         )
     )
     for day in range(1, 11):
-        session.add(
-            Price(
-                security_id=aapl.security_id,
-                date=date(2025, 1, day),
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            )
-        )
+        session.add(yfinance_split_adjusted_price(aapl, date(2025, 1, day), 100))
     session.commit()
 
     result = _backfill_values_from_transactions(session, date(2025, 1, 1), date(2025, 1, 9))
@@ -904,38 +845,25 @@ def test_backfill_applies_statement_activity_date_not_later_provider_posting(ses
     transaction_id = "provider-shifted-deposit"
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=anchor_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(11),
-                institution_price=Decimal(100),
-                institution_value=Decimal(1100),
+            holding(
+                account, security, anchor_date, 11, institution_price=100, institution_value=1100
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id=transaction_id,
-                account_id=account.account_id,
+            transaction(
+                transaction_id,
+                account,
+                provider_date,
+                "cash",
+                quantity=0,
+                amount=-100,
                 security_id=None,
-                date=provider_date,
                 name="Incoming transfer",
-                quantity=Decimal(0),
-                amount=Decimal(-100),
-                type="cash",
                 subtype="transfer",
                 currency="USD",
             ),
         ]
     )
     for day in range(1, 11):
-        session.add(
-            Price(
-                security_id=security.security_id,
-                date=date(2025, 1, day),
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            )
-        )
+        session.add(yfinance_split_adjusted_price(security, date(2025, 1, day), 100))
     attestation = CashFlowSourceAttestation(
         attestation_key="shifted-flow-attestation",
         account_id=account.account_id,
@@ -1028,23 +956,18 @@ def test_preperiod_in_kind_transfer_remains_in_opening_positions(session):
     anchor_date = date(2025, 1, 10)
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=anchor_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(10),
-                institution_price=Decimal(100),
-                institution_value=Decimal(1000),
+            holding(
+                account, security, anchor_date, 10, institution_price=100, institution_value=1000
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="preperiod-in-kind-transfer",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=start_date - timedelta(days=1),
+            transaction(
+                "preperiod-in-kind-transfer",
+                account,
+                start_date - timedelta(days=1),
+                "cash",
+                security=security,
+                quantity=10,
+                amount=0,
                 name="Incoming account transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
-                type="cash",
                 subtype="external_asset_transfer_in",
                 currency="USD",
             ),
@@ -1052,12 +975,8 @@ def test_preperiod_in_kind_transfer_remains_in_opening_positions(session):
     )
     for offset in range(0, 11):
         session.add(
-            Price(
-                security_id=security.security_id,
-                date=start_date - timedelta(days=1) + timedelta(days=offset),
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
+            yfinance_split_adjusted_price(
+                security, start_date - timedelta(days=1) + timedelta(days=offset), 100
             )
         )
     session.commit()
@@ -1087,13 +1006,8 @@ def test_modeled_opening_rejects_future_snapshot_price_as_fallback(session):
     session.add_all([item, account, security])
     session.flush()
     session.add(
-        HoldingSnapshot(
-            snapshot_date=date(2025, 1, 10),
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(10),
-            institution_price=Decimal(100),
-            institution_value=Decimal(1000),
+        holding(
+            account, security, date(2025, 1, 10), 10, institution_price=100, institution_value=1000
         )
     )
     session.commit()
@@ -1132,13 +1046,7 @@ def test_modeled_values_ignore_stale_cache_after_transaction_mutation(session):
     )
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=anchor,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(10),
-                institution_value=Decimal(1000),
-            ),
+            holding(account, security, anchor, 10, institution_value=1000),
             transaction,
             PortfolioValueDaily(
                 date=start,
@@ -1149,15 +1057,7 @@ def test_modeled_values_ignore_stale_cache_after_transaction_mutation(session):
         ]
     )
     for day in range(1, 11):
-        session.add(
-            Price(
-                security_id=security.security_id,
-                date=date(2025, 1, day),
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            )
-        )
+        session.add(yfinance_split_adjusted_price(security, date(2025, 1, day), 100))
     session.commit()
 
     transaction.amount = Decimal(500)
@@ -1166,191 +1066,6 @@ def test_modeled_values_ignore_stale_cache_after_transaction_mutation(session):
 
     assert assessment.values[start] == Decimal(1100)
     assert assessment.provenance[start] == "modeled_transaction_walkback"
-
-
-def test_share_transfer_cashflow_nets_provider_ids_after_split_normalization(session):
-    item = Item(source="plaid", plaid_item_id="itm-1", institution_name="RH", is_data_active=True)
-    session.add(item)
-    session.flush()
-    first = Account(item_id=item.item_id, plaid_account_id="a-1", name="Taxable", type="investment")
-    second = Account(item_id=item.item_id, plaid_account_id="a-2", name="IRA", type="investment")
-    old_sid = Security(plaid_security_id="plaid:aapl", ticker="aapl", type="cs")
-    new_sid = Security(plaid_security_id="snaptrade:aapl", ticker="AAPL", type="cs")
-    session.add_all([first, second, old_sid, new_sid])
-    session.flush()
-    movement_date = date(2025, 5, 15)
-    session.add_all(
-        [
-            StockSplit(
-                security_id=old_sid.security_id,
-                split_date=date(2025, 5, 20),
-                ratio=Decimal(2),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-out",
-                account_id=first.account_id,
-                security_id=old_sid.security_id,
-                date=movement_date,
-                type="cash",
-                subtype="external_asset_transfer_out",
-                quantity=Decimal(-10),
-                amount=Decimal(0),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in",
-                account_id=second.account_id,
-                security_id=new_sid.security_id,
-                date=movement_date,
-                type="cash",
-                subtype="external_asset_transfer_in",
-                quantity=Decimal(20),
-                amount=Decimal(0),
-            ),
-        ]
-    )
-    session.commit()
-
-    assert (
-        _share_transfer_external_cashflows(
-            session,
-            date(2025, 5, 1),
-            date(2025, 6, 1),
-            frozenset({first.account_id, second.account_id}),
-        )
-        == {}
-    )
-
-
-def test_share_transfer_cashflow_requires_eligible_split_adjusted_price(session):
-    item = Item(source="plaid", plaid_item_id="itm-1", institution_name="RH", is_data_active=True)
-    account = Account(item=item, plaid_account_id="a-1", name="Taxable", type="investment")
-    security = Security(plaid_security_id="s-aapl", ticker="AAPL", type="cs")
-    session.add_all([item, account, security])
-    session.flush()
-    movement_date = date(2025, 5, 15)
-    session.add_all(
-        [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="cash",
-                subtype="external_asset_transfer_in",
-                quantity=Decimal(10),
-                amount=Decimal(0),
-            ),
-            Price(
-                security_id=security.security_id,
-                date=movement_date,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-        ]
-    )
-    session.commit()
-
-    assert _share_transfer_external_cashflows(
-        session,
-        date(2025, 5, 1),
-        date(2025, 6, 1),
-        frozenset({account.account_id}),
-    ) == {movement_date: Decimal(1000)}
-
-
-def test_share_transfer_cashflow_uses_freshest_eligible_ticker_price(session):
-    item = Item(source="plaid", plaid_item_id="itm-1", institution_name="RH", is_data_active=True)
-    account = Account(item=item, plaid_account_id="a-1", name="Taxable", type="investment")
-    older = Security(plaid_security_id="plaid:nu", ticker="NU", type="cs")
-    fresher = Security(plaid_security_id="snaptrade:nu", ticker="NU", type="cs")
-    session.add_all([item, account, older, fresher])
-    session.flush()
-    movement_date = date(2025, 5, 15)
-    session.add_all(
-        [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in-old-id",
-                account_id=account.account_id,
-                security_id=older.security_id,
-                date=movement_date,
-                type="cash",
-                subtype="external_asset_transfer_in",
-                quantity=Decimal(10),
-                amount=Decimal(0),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-in-new-id",
-                account_id=account.account_id,
-                security_id=fresher.security_id,
-                date=movement_date,
-                type="cash",
-                subtype="external_asset_transfer_in",
-                quantity=Decimal(1),
-                amount=Decimal(0),
-            ),
-            Price(
-                security_id=older.security_id,
-                date=movement_date - timedelta(days=8),
-                close=Decimal(90),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-            Price(
-                security_id=fresher.security_id,
-                date=movement_date,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-        ]
-    )
-    session.commit()
-
-    assert _share_transfer_external_cashflows(
-        session,
-        date(2025, 5, 1),
-        date(2025, 6, 1),
-        frozenset({account.account_id}),
-    ) == {movement_date: Decimal(1100)}
-
-
-def test_plain_zero_amount_share_transfer_is_valued_as_external_cashflow(session):
-    item = Item(source="plaid", plaid_item_id="itm-1", institution_name="RH", is_data_active=True)
-    account = Account(item=item, plaid_account_id="a-1", name="Taxable", type="investment")
-    security = Security(plaid_security_id="s-aapl", ticker="AAPL", type="cs")
-    session.add_all([item, account, security])
-    session.flush()
-    movement_date = date(2025, 5, 15)
-    session.add_all(
-        [
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-plain-transfer-in",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
-                subtype="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
-            ),
-            Price(
-                security_id=security.security_id,
-                date=movement_date,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-        ]
-    )
-    session.commit()
-
-    assert _share_transfer_external_cashflows(
-        session,
-        date(2025, 5, 1),
-        date(2025, 6, 1),
-        frozenset({account.account_id}),
-    ) == {movement_date: Decimal(1000)}
 
 
 def test_whole_account_performance_fails_closed_on_unpriceable_share_transfer(client, session):
@@ -1364,36 +1079,19 @@ def test_whole_account_performance_fails_closed_on_unpriceable_share_transfer(cl
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(11),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-unpriceable-transfer",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
+            holding(account, security, start, 1, institution_value=100),
+            holding(account, security, end, 11, institution_value=1100),
+            transaction(
+                "tx-unpriceable-transfer",
+                account,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
                 subtype="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
             ),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2025, 5, 30), close=Decimal(110)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2025, 5, 30), close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(110)),
+            *benchmark_rows(("SPY", "QQQ"), {start: 100, date(2025, 5, 30): 110, end: 110}),
         ]
     )
     _approve_source_coverage(session, account, start, end)
@@ -1430,52 +1128,23 @@ def test_whole_account_performance_uses_priceable_share_transfer_cashflow(sessio
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=movement_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(11),
-                institution_value=Decimal(1100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(11),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="tx-priceable-transfer",
-                account_id=account.account_id,
-                security_id=security.security_id,
-                date=movement_date,
-                type="transfer",
+            holding(account, security, start, 1, institution_value=100),
+            holding(account, security, movement_date, 11, institution_value=1100),
+            holding(account, security, end, 11, institution_value=1100),
+            transaction(
+                "tx-priceable-transfer",
+                account,
+                movement_date,
+                "transfer",
+                security=security,
+                quantity=10,
+                amount=0,
                 subtype="transfer",
-                quantity=Decimal(10),
-                amount=Decimal(0),
             ),
-            Price(
-                security_id=security.security_id,
-                date=movement_date,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
+            yfinance_split_adjusted_price(security, movement_date, 100),
+            *benchmark_rows(
+                ("SPY", "QQQ"), {start: 100, date(2025, 5, 30): 110, movement_date: 105, end: 110}
             ),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2025, 5, 30), close=Decimal(110)),
-            Benchmark(symbol="SPY", date=movement_date, close=Decimal(105)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2025, 5, 30), close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=movement_date, close=Decimal(105)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(110)),
         ]
     )
     source_attestation = _approve_source_coverage(session, account, start, end)
@@ -1511,36 +1180,19 @@ def test_whole_account_performance_rejects_nonpositive_dietz_denominator(session
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(0),
-                institution_value=Decimal(0),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(1100),
-                institution_value=Decimal(1100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="deposit-at-end",
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                date=end,
-                type="cash",
+            holding(account, cash, start, 0, institution_value=0),
+            holding(account, cash, end, 1100, institution_value=1100),
+            transaction(
+                "deposit-at-end",
+                account,
+                end,
+                "cash",
+                security=cash,
+                quantity=1000,
+                amount=1000,
                 subtype="deposit",
-                quantity=Decimal(1000),
-                amount=Decimal(1000),
             ),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2025, 5, 9), close=Decimal(100)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2025, 5, 9), close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(100)),
+            *benchmark_rows(("SPY", "QQQ"), {start: 100, date(2025, 5, 9): 100, end: 100}),
         ]
     )
     _approve_source_coverage(session, account, start, end)
@@ -1570,36 +1222,19 @@ def test_nonpositive_denominator_is_reported_with_missing_source_coverage(sessio
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(100),
-                institution_value=Decimal(100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(100),
-                institution_value=Decimal(100),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="large-withdrawal",
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                date=flow_date,
-                type="cash",
+            holding(account, cash, start, 100, institution_value=100),
+            holding(account, cash, end, 100, institution_value=100),
+            transaction(
+                "large-withdrawal",
+                account,
+                flow_date,
+                "cash",
+                security=cash,
+                quantity=1000,
+                amount=1000,
                 subtype="withdrawal",
-                quantity=Decimal(1000),
-                amount=Decimal(1000),
             ),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=flow_date, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=flow_date, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(100)),
+            *benchmark_rows(("SPY", "QQQ"), {start: 100, flow_date: 100, end: 100}),
         ]
     )
     session.commit()
@@ -1639,24 +1274,10 @@ def test_performance_rejects_partial_requested_end_boundary(session):
     end = date(2026, 1, 2)
     for account in accounts:
         session.add(
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_price=Decimal(100),
-                institution_value=Decimal(100),
-            )
+            holding(account, security, start, 1, institution_price=100, institution_value=100)
         )
     session.add(
-        HoldingSnapshot(
-            snapshot_date=end,
-            account_id=accounts[0].account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_price=Decimal(101),
-            institution_value=Decimal(101),
-        )
+        holding(accounts[0], security, end, 1, institution_price=101, institution_value=101)
     )
     # A stale cache row must not disguise the partial observed boundary.
     session.add(
@@ -1702,32 +1323,10 @@ def test_unpriceable_holding_makes_observed_boundary_unavailable(session):
     end = date(2026, 1, 2)
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=priced.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=priced.security_id,
-                quantity=Decimal(1),
-                institution_value=Decimal(110),
-            ),
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=missing.security_id,
-                quantity=Decimal(1),
-                institution_value=None,
-                institution_price=None,
-            ),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(110)),
+            holding(account, priced, start, 1, institution_value=100),
+            holding(account, priced, end, 1, institution_value=110),
+            holding(account, missing, end, 1, institution_value=None, institution_price=None),
+            *benchmark_rows(("SPY", "QQQ"), {start: 100, end: 110}),
         ]
     )
     _approve_source_coverage(session, account, start, end)
@@ -1762,14 +1361,7 @@ def test_performance_reports_observed_boundary_provenance(session):
     end = date(2026, 1, 2)
     for on_date, value in ((start, Decimal(100)), (end, Decimal(110))):
         session.add(
-            HoldingSnapshot(
-                snapshot_date=on_date,
-                account_id=account.account_id,
-                security_id=security.security_id,
-                quantity=Decimal(1),
-                institution_price=value,
-                institution_value=value,
-            )
+            holding(account, security, on_date, 1, institution_price=value, institution_value=value)
         )
     session.commit()
 
@@ -1798,25 +1390,8 @@ def test_performance_reports_supported_modeled_opening_provenance(session):
     session.flush()
     start = date(2026, 1, 1)
     end = date(2026, 1, 3)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=end,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_price=Decimal(110),
-            institution_value=Decimal(110),
-        )
-    )
-    session.add(
-        Price(
-            security_id=security.security_id,
-            date=start,
-            close=Decimal(100),
-            source=PriceSource.YFINANCE.value,
-            adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-        )
-    )
+    session.add(holding(account, security, end, 1, institution_price=110, institution_value=110))
+    session.add(yfinance_split_adjusted_price(security, start, 100))
     session.add(
         AccountValuationObservation(
             observation_key="8" * 64,
@@ -1837,14 +1412,10 @@ def test_performance_reports_supported_modeled_opening_provenance(session):
     _approve_source_coverage(session, account, start, end)
     session.add_all(
         [
-            Benchmark(symbol="SPY", date=date(2025, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2026, 1, 2), close=Decimal(105)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=date(2025, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2026, 1, 2), close=Decimal(105)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(110)),
+            *benchmark_rows(
+                ("SPY", "QQQ"),
+                {date(2025, 12, 31): 100, start: 100, date(2026, 1, 2): 105, end: 110},
+            ),
         ]
     )
     session.commit()
@@ -1886,24 +1457,16 @@ def test_modeled_opening_requires_full_account_anchor(session):
     # no full-book anchor from which the opening can be reconstructed.
     for index, on_date in enumerate((date(2026, 1, 2), end)):
         session.add(
-            HoldingSnapshot(
-                snapshot_date=on_date,
-                account_id=accounts[index].account_id,
-                security_id=securities[index].security_id,
-                quantity=Decimal(1),
-                institution_price=Decimal(100),
-                institution_value=Decimal(100),
+            holding(
+                accounts[index],
+                securities[index],
+                on_date,
+                1,
+                institution_price=100,
+                institution_value=100,
             )
         )
-        session.add(
-            Price(
-                security_id=securities[index].security_id,
-                date=start,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            )
-        )
+        session.add(yfinance_split_adjusted_price(securities[index], start, 100))
     session.commit()
 
     result = compute_performance_series(session, start, end)
@@ -1931,16 +1494,7 @@ def test_modeled_opening_fails_closed_when_anchor_position_cannot_be_valued(sess
     session.flush()
     start = date(2026, 1, 1)
     end = date(2026, 1, 3)
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=end,
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_price=None,
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, end, 1, institution_price=None, institution_value=100))
     session.commit()
 
     result = compute_performance_series(session, start, end)
@@ -1968,26 +1522,17 @@ def test_backfill_does_not_reverse_cash_equivalent_quantity_and_cash_twice(sessi
     session.flush()
     start = date(2026, 1, 1)
     anchor = date(2026, 1, 3)
+    session.add(holding(account, cash, anchor, 1500, institution_price=1, institution_value=1500))
     session.add(
-        HoldingSnapshot(
-            snapshot_date=anchor,
-            account_id=account.account_id,
-            security_id=cash.security_id,
-            quantity=Decimal(1500),
-            institution_price=Decimal(1),
-            institution_value=Decimal(1500),
-        )
-    )
-    session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="cash-deposit",
-            account_id=account.account_id,
-            security_id=cash.security_id,
-            date=date(2026, 1, 2),
+        transaction(
+            "cash-deposit",
+            account,
+            date(2026, 1, 2),
+            "cash",
+            security=cash,
+            quantity=-500,
+            amount=-500,
             name="deposit",
-            quantity=Decimal(-500),
-            amount=Decimal(-500),
-            type="cash",
             subtype="deposit",
         )
     )
@@ -2019,54 +1564,40 @@ def test_backfill_skips_broker_transfer_duplicated_by_acats_pair(session):
     transfer_day = date(2025, 1, 5)
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=anchor,
-                account_id=sender.account_id,
-                security_id=aapl.security_id,
-                quantity=Decimal(1),
-                institution_price=Decimal(100),
-                institution_value=Decimal(100),
-            ),
-            HoldingSnapshot(
-                snapshot_date=anchor,
-                account_id=receiver.account_id,
-                security_id=vti.security_id,
-                quantity=Decimal(372),
-                institution_price=Decimal(100),
-                institution_value=Decimal(37200),
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="broker-outgoing",
-                account_id=sender.account_id,
-                security_id=vti.security_id,
-                date=transfer_day,
+            holding(sender, aapl, anchor, 1, institution_price=100, institution_value=100),
+            holding(receiver, vti, anchor, 372, institution_price=100, institution_value=37200),
+            transaction(
+                "broker-outgoing",
+                sender,
+                transfer_day,
+                "transfer",
+                security=vti,
+                quantity=372,
+                amount=0,
                 name="Completed outgoing transfer of 372.000000 long shares of VTI",
-                quantity=Decimal(372),
-                amount=Decimal(0),
-                type="transfer",
                 subtype="transfer",
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="manual:acats-out-vti",
-                account_id=sender.account_id,
-                security_id=vti.security_id,
-                date=transfer_day,
+            transaction(
+                "manual:acats-out-vti",
+                sender,
+                transfer_day,
+                "cash",
+                security=vti,
+                quantity=-372,
+                amount=0,
                 name="Synthetic ACATS OUT (VTI)",
-                quantity=Decimal(-372),
-                amount=Decimal(0),
-                type="cash",
                 subtype="external_asset_transfer_out",
                 origin="manual",
             ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="manual:acats-in-vti",
-                account_id=receiver.account_id,
-                security_id=vti.security_id,
-                date=transfer_day,
+            transaction(
+                "manual:acats-in-vti",
+                receiver,
+                transfer_day,
+                "cash",
+                security=vti,
+                quantity=372,
+                amount=0,
                 name="Synthetic ACATS IN (VTI)",
-                quantity=Decimal(372),
-                amount=Decimal(0),
-                type="cash",
                 subtype="external_asset_transfer_in",
                 origin="manual",
             ),
@@ -2074,15 +1605,7 @@ def test_backfill_skips_broker_transfer_duplicated_by_acats_pair(session):
     )
     for day in range(1, 11):
         for security in (vti, aapl):
-            session.add(
-                Price(
-                    security_id=security.security_id,
-                    date=date(2025, 1, day),
-                    close=Decimal(100),
-                    source=PriceSource.YFINANCE.value,
-                    adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-                )
-            )
+            session.add(yfinance_split_adjusted_price(security, date(2025, 1, day), 100))
     session.commit()
 
     result = _backfill_values_from_transactions(session, date(2025, 1, 1), date(2025, 1, 9))
@@ -2093,10 +1616,10 @@ def test_backfill_skips_broker_transfer_duplicated_by_acats_pair(session):
 
 
 def test_transfer_shaped_fee_is_cash_neutral():
-    assert _is_transfer_shaped_fee("fee - TRANSFER IN VTI")
-    assert _is_transfer_shaped_fee("fee - TRANSFER OUT BN")
-    assert not _is_transfer_shaped_fee("fee - MARGIN INTEREST USD")
-    assert not _is_transfer_shaped_fee(None)
+    assert is_transfer_shaped_fee("fee - TRANSFER IN VTI")
+    assert is_transfer_shaped_fee("fee - TRANSFER OUT BN")
+    assert not is_transfer_shaped_fee("fee - MARGIN INTEREST USD")
+    assert not is_transfer_shaped_fee(None)
     assert _reverse_transaction_cash_delta(
         _tx("fee", amount=Decimal(134957), name="fee - TRANSFER IN VTI"),
         frozenset(),
@@ -2129,40 +1652,23 @@ def _option_history_book(session, *, exited=False):
     session.flush()
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(10300),
-                institution_value=Decimal(10300),
-            ),
-            Price(
-                security_id=option.security_id,
-                date=start,
-                close=Decimal(3),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-            InvestmentTransaction(
-                plaid_investment_transaction_id="synthetic-option-sell",
-                account_id=account.account_id,
-                security_id=option.security_id,
-                date=end,
-                type="sell",
-                quantity=Decimal(1),
-                amount=Decimal(300),
+            holding(account, cash, end, 10300, institution_value=10300),
+            yfinance_split_adjusted_price(option, start, 3),
+            transaction(
+                "synthetic-option-sell",
+                account,
+                end,
+                "sell",
+                security=option,
+                quantity=1,
+                amount=300,
             ),
         ]
     )
     if not exited:
         session.add(
-            HoldingSnapshot(
-                snapshot_date=end,
-                account_id=account.account_id,
-                security_id=option.security_id,
-                quantity=Decimal(-100),
-                quantity_unit="underlying_units",
-                institution_value=Decimal(-300),
+            holding(
+                account, option, end, -100, quantity_unit="underlying_units", institution_value=-300
             )
         )
     session.commit()
@@ -2246,21 +1752,15 @@ def test_complete_marked_option_snapshots_do_not_need_activity_unit_reconstructi
     start, end, account, option, cash = _option_history_book(session)
     session.add_all(
         [
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=option.security_id,
-                quantity=Decimal(-100),
+            holding(
+                account,
+                option,
+                start,
+                -100,
                 quantity_unit="underlying_units",
-                institution_value=Decimal(-300),
+                institution_value=-300,
             ),
-            HoldingSnapshot(
-                snapshot_date=start,
-                account_id=account.account_id,
-                security_id=cash.security_id,
-                quantity=Decimal(10300),
-                institution_value=Decimal(10300),
-            ),
+            holding(account, cash, start, 10300, institution_value=10300),
         ]
     )
     session.commit()

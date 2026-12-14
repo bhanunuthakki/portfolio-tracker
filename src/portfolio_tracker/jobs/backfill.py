@@ -72,11 +72,6 @@ class BackfillRunResult:
     item_receipts: tuple[BackfillItemDeliveryReceipt, ...]
 
 
-def run(start_date: date | None = None, end_date: date | None = None) -> int:
-    """Compatibility entry point returning only newly inserted row count."""
-    return run_with_delivery_receipts(start_date=start_date, end_date=end_date).rows_written
-
-
 def run_with_delivery_receipts(
     start_date: date | None = None,
     end_date: date | None = None,
@@ -99,41 +94,18 @@ def run_with_delivery_receipts(
             .all()
         )
         for item in items:
-            rows_written += _backfill_item(
+            receipt = _backfill_item_with_delivery_receipt(
                 session,
                 item,
                 start_date,
                 end_date,
-                delivery_receipts=receipts,
                 transaction_correction_approvals=transaction_correction_approvals,
             )
+            if receipt is not None:
+                receipts.append(receipt)
+                rows_written += receipt.rows_written
         session.commit()
     return BackfillRunResult(rows_written=rows_written, item_receipts=tuple(receipts))
-
-
-def _backfill_item(
-    session: Session,
-    item: Item,
-    start_date: date,
-    end_date: date,
-    *,
-    delivery_receipts: list[BackfillItemDeliveryReceipt] | None = None,
-    transaction_correction_approvals: Mapping[str, ProviderTransactionCorrectionApproval]
-    | None = None,
-) -> int:
-    """Compatibility helper returning only newly inserted row count."""
-    receipt = _backfill_item_with_delivery_receipt(
-        session,
-        item,
-        start_date,
-        end_date,
-        transaction_correction_approvals=transaction_correction_approvals,
-    )
-    if receipt is None:
-        return 0
-    if delivery_receipts is not None:
-        delivery_receipts.append(receipt)
-    return receipt.rows_written
 
 
 def _backfill_item_with_delivery_receipt(
@@ -248,5 +220,5 @@ def _backfill_item_with_delivery_receipt(
 
 
 if __name__ == "__main__":
-    written = run()
+    written = run_with_delivery_receipts().rows_written
     print(f"backfill complete: {written} new transactions stored")

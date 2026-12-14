@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from enum import StrEnum
@@ -47,8 +46,8 @@ from portfolio_tracker.schemas import (
 )
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.beta import (
-    _benchmark_daily_returns,  # pyright: ignore[reportPrivateUsage]
-    _benchmark_daily_returns_for,  # pyright: ignore[reportPrivateUsage]
+    _benchmark_price_daily_returns_for,  # pyright: ignore[reportPrivateUsage]
+    _daily_returns,  # pyright: ignore[reportPrivateUsage]
     _ols,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -231,23 +230,7 @@ def country_to_region(country: str | None) -> str:
     return "US" if country.strip().lower() in _US_COUNTRY_NAMES else "International"
 
 
-@dataclass(frozen=True)
-class Concentration:
-    """Concentration summary for a set of position market values."""
-
-    num_positions: int
-    top1_weight_pct: Decimal | None
-    top5_weight_pct: Decimal | None
-    top10_weight_pct: Decimal | None
-    # Herfindahl-Hirschman Index on the 0-10000 scale (sum of squared percent
-    # weights): 10000 = one position, falling toward 0 as holdings spread out.
-    hhi: float | None
-    # Effective number of holdings = 1 / sum(weight_fraction^2). The intuitive
-    # read of HHI: "this book behaves like ~N equally-weighted positions."
-    effective_holdings: float | None
-
-
-def concentration_metrics(values: list[Decimal]) -> Concentration:
+def concentration_metrics(values: list[Decimal]) -> ConcentrationOut:
     """Top-N weights, HHI, and effective holdings from raw position values.
 
     Non-positive values are ignored. An empty / all-zero input yields a
@@ -256,7 +239,7 @@ def concentration_metrics(values: list[Decimal]) -> Concentration:
     positives = sorted((v for v in values if v > 0), reverse=True)
     total = sum(positives, Decimal(0))
     if not positives or total <= 0:
-        return Concentration(
+        return ConcentrationOut(
             num_positions=len(positives),
             top1_weight_pct=None,
             top5_weight_pct=None,
@@ -270,7 +253,7 @@ def concentration_metrics(values: list[Decimal]) -> Concentration:
 
     fractions = [v / total for v in positives]
     sum_sq = sum((f * f for f in fractions), Decimal(0))
-    return Concentration(
+    return ConcentrationOut(
         num_positions=len(positives),
         top1_weight_pct=top_n_pct(1),
         top5_weight_pct=top_n_pct(5),
@@ -350,17 +333,6 @@ def _aggregate_buckets(
     return buckets
 
 
-def _concentration_out(c: Concentration) -> ConcentrationOut:
-    return ConcentrationOut(
-        num_positions=c.num_positions,
-        top1_weight_pct=c.top1_weight_pct,
-        top5_weight_pct=c.top5_weight_pct,
-        top10_weight_pct=c.top10_weight_pct,
-        hhi=c.hhi,
-        effective_holdings=c.effective_holdings,
-    )
-
-
 def _latest_active_holdings(
     session: Session,
 ) -> tuple[list[tuple[HoldingSnapshot, Account, Security]], date | None]:
@@ -401,10 +373,12 @@ def _build_correlations(
     the names that have one, and the count of positions with no usable price
     history.
     """
-    spy_returns = _benchmark_daily_returns_for(session, "SPY", start_date, end_date)
-    qqq_returns = _benchmark_daily_returns_for(session, "QQQ", start_date, end_date)
+    spy_returns = _benchmark_price_daily_returns_for(session, "SPY", start_date, end_date)
+    qqq_returns = _benchmark_price_daily_returns_for(session, "QQQ", start_date, end_date)
     policy_returns = (
-        _benchmark_daily_returns_for(session, "POLICY", start_date, end_date) if has_policy else {}
+        _benchmark_price_daily_returns_for(session, "POLICY", start_date, end_date)
+        if has_policy
+        else {}
     )
 
     security_ids = list(value_by_security.keys())
@@ -432,7 +406,7 @@ def _build_correlations(
         asset_type = classify_asset_type(security.type, security.is_cash_equivalent)
         if asset_type is AssetType.CASH:
             continue
-        security_returns = _benchmark_daily_returns(closes_by_security.get(security_id, {}))
+        security_returns = _daily_returns(closes_by_security.get(security_id, {}), {})
         corr_spy, beta_spy, sample = correlation_beta(security_returns, spy_returns)
         corr_qqq, beta_qqq, _ = correlation_beta(security_returns, qqq_returns)
         corr_policy, beta_policy, _ = (
@@ -515,7 +489,7 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
             by_sector=[],
             by_region=[],
             by_account_type=[],
-            concentration=_concentration_out(concentration_metrics([])),
+            concentration=concentration_metrics([]),
             correlations=[],
             weighted_avg_correlation_spy=None,
             has_policy=has_policy,
@@ -575,7 +549,7 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
         by_sector=_aggregate_buckets(sector_items, total),
         by_region=_aggregate_buckets(region_items, total),
         by_account_type=_aggregate_buckets(account_items, total),
-        concentration=_concentration_out(concentration_metrics(list(value_by_security.values()))),
+        concentration=concentration_metrics(list(value_by_security.values())),
         correlations=correlations,
         weighted_avg_correlation_spy=weighted_avg_corr_spy,
         has_policy=has_policy,

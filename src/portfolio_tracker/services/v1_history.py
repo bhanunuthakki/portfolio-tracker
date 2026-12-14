@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, Field
@@ -49,8 +49,8 @@ from portfolio_tracker.services.external_flow_ledger import (
 from portfolio_tracker.services.option_contracts import OptionContract, stored_option
 from portfolio_tracker.services.performance import performance_account_ids
 from portfolio_tracker.services.positioning import classify_asset_type
-from portfolio_tracker.services.v1_accounts import build_accounts_result
-from portfolio_tracker.services.v1_common import V1AccountCoverage, V1Meta, build_meta
+from portfolio_tracker.services.v1_accounts import accounts_envelope, build_accounts_result
+from portfolio_tracker.services.v1_common import V1Meta, trailing_window
 
 DEFAULT_PAGE_SIZE = 500
 MAX_PAGE_SIZE = 1000
@@ -92,25 +92,13 @@ def _history_meta(
     """Envelope for history endpoints — coverage/sync from the accounts
     builder; ``as_of`` is the query window end (event streams have no single
     observation date)."""
-    accounts_meta = build_accounts_result(session).meta
-    coverage = accounts_meta.account_coverage
-    if included_account_ids is not None:
-        previously_included = set(coverage.included_account_ids)
-        excluded = set(coverage.excluded_account_ids) | (previously_included - included_account_ids)
-        coverage = V1AccountCoverage(
-            included_account_ids=sorted(included_account_ids),
-            excluded_account_ids=sorted(excluded),
-            lagging_account_ids=sorted(set(coverage.lagging_account_ids) & included_account_ids),
-        )
-    return build_meta(
+    return accounts_envelope(
+        build_accounts_result(session),
         as_of=as_of,
-        source_providers=accounts_meta.source_providers,
-        coverage=coverage,
-        last_successful_sync_at=accounts_meta.last_successful_sync_at,
-        warnings=[],
-        links=links,
         methodology=methodology,
+        links=links,
         methodology_version=methodology_version,
+        included_account_ids=included_account_ids,
         # History windows are user-chosen; the *holdings* staleness signal
         # lives on snapshot/accounts responses. Suppress date-based staleness
         # by evaluating against the window end itself.
@@ -153,14 +141,6 @@ class TransactionsV1Result(BaseModel):
     next_cursor: str | None
 
 
-def _bounded_window(
-    start_date: date | None, end_date: date | None, default_days: int
-) -> tuple[date, date]:
-    end = end_date or date.today()
-    start = start_date or (end - timedelta(days=default_days))
-    return start, end
-
-
 def build_transactions_page(
     session: Session,
     *,
@@ -170,7 +150,7 @@ def build_transactions_page(
     cursor: str | None,
     generated_at: datetime | None = None,
 ) -> TransactionsV1Result:
-    start, end = _bounded_window(start_date, end_date, TRANSACTIONS_DEFAULT_DAYS)
+    start, end = trailing_window(start_date, end_date, TRANSACTIONS_DEFAULT_DAYS)
     accts = active_account_ids(session)
     links = {"cash_flows": "/api/v1/cash-flows", "accounts": "/api/v1/accounts"}
     meta = _history_meta(
@@ -334,7 +314,7 @@ def build_cash_flows_page(
     cursor: str | None,
     generated_at: datetime | None = None,
 ) -> CashFlowsV1Result:
-    start, end = _bounded_window(start_date, end_date, TRANSACTIONS_DEFAULT_DAYS)
+    start, end = trailing_window(start_date, end_date, TRANSACTIONS_DEFAULT_DAYS)
     accts = performance_account_ids(session, start, end)
     links = {"transactions": "/api/v1/transactions"}
     meta = _history_meta(
@@ -383,43 +363,7 @@ def build_cash_flows_page(
     if after is not None:
         eligible = [entry for entry in eligible if (entry.date, entry.flow_id) < after]
     page = eligible[:limit]
-    out = [
-        CashFlowV1(
-            flow_id=entry.flow_id,
-            transaction_id=entry.transaction_id,
-            component_transaction_ids=list(entry.component_transaction_ids),
-            account_id=entry.account_id,
-            account_ids=list(entry.account_ids),
-            account_name=entry.account_name,
-            date=entry.date,
-            name=entry.name,
-            type=entry.type,
-            subtype=entry.subtype,
-            amount=entry.amount,
-            signed_external_amount=entry.signed_external_amount,
-            classification=entry.classification,
-            classification_source=entry.classification_source,
-            classification_rule=entry.classification_rule,
-            source_kind=entry.source_kind,
-            source_provider=entry.source_provider,
-            currency=entry.currency,
-            security_id=entry.security_id,
-            security_ids=list(entry.security_ids),
-            ticker=entry.ticker,
-            valuation_price=entry.valuation_price,
-            valuation_price_date=entry.valuation_price_date,
-            valuation_price_source=entry.valuation_price_source,
-            transaction_origin=entry.transaction_origin,
-            source_event_ids=list(entry.source_event_ids),
-            source_attestation_keys=list(entry.source_attestation_keys),
-            active_decision_keys=list(entry.active_decision_keys),
-            decision_authorities=list(entry.decision_authorities),
-            decision_confidences=list(entry.decision_confidences),
-            assumption_codes=list(entry.assumption_codes),
-            effective_date_bases=list(entry.effective_date_bases),
-        )
-        for entry in page
-    ]
+    out = [CashFlowV1.model_validate(entry, from_attributes=True) for entry in page]
     next_cursor = None
     if len(eligible) > limit:
         last = page[-1]
@@ -437,13 +381,7 @@ def build_cash_flows_page(
         source_coverage=source_coverage_read,
         is_complete=is_complete,
         issues=[
-            CashFlowIssueV1(
-                code=issue.code,
-                date=issue.date,
-                security_key=issue.security_key,
-                component_transaction_ids=list(issue.component_transaction_ids),
-            )
-            for issue in ledger.issues
+            CashFlowIssueV1.model_validate(issue, from_attributes=True) for issue in ledger.issues
         ],
         next_cursor=next_cursor,
     )
@@ -485,7 +423,7 @@ def build_position_snapshots_page(
     cursor: str | None,
     generated_at: datetime | None = None,
 ) -> PositionSnapshotsV1Result:
-    start, end = _bounded_window(start_date, end_date, SNAPSHOTS_DEFAULT_DAYS)
+    start, end = trailing_window(start_date, end_date, SNAPSHOTS_DEFAULT_DAYS)
     accts = active_account_ids(session)
     links = {"positions": "/api/v1/portfolio/positions"}
     meta = _history_meta(
@@ -592,13 +530,10 @@ def build_securities_result(
 ) -> SecuritiesV1Result:
     """The full security master — a single-user book is small enough to
     return whole (PRD §7.5 allows complete current-state reads)."""
-    accounts_meta = build_accounts_result(session, today=today).meta
-    meta = build_meta(
-        as_of=accounts_meta.as_of,
-        source_providers=accounts_meta.source_providers,
-        coverage=accounts_meta.account_coverage,
-        last_successful_sync_at=accounts_meta.last_successful_sync_at,
-        warnings=[],
+    accounts = build_accounts_result(session, today=today)
+    meta = accounts_envelope(
+        accounts,
+        as_of=accounts.meta.as_of,
         links={"positions": "/api/v1/portfolio/positions"},
         methodology="securities.master",
         methodology_version="1",

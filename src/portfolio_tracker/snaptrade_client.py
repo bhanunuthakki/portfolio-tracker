@@ -38,6 +38,7 @@ from portfolio_tracker.plaid_client import (
     PlaidHolding,
     PlaidInvestmentTransaction,
     PlaidSecurity,
+    _opt_str,  # pyright: ignore[reportPrivateUsage]
     normalize_provider_decimal,
     optional_provider_decimal,
 )
@@ -796,13 +797,6 @@ def _snaptrade_available_cash(raw_balances: object, account_currency: str) -> De
         if values
         else None
     )
-
-
-def _opt_str(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value)
-    return text if text else None
 
 
 def _opt_date(value: object) -> date | None:

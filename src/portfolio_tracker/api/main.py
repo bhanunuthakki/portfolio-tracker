@@ -34,17 +34,8 @@ DEPRECATED_PATHS: dict[str, str] = {
     "/api/portfolio/holdings": "/api/v1/portfolio-snapshot",
     "/api/portfolio/transactions": "/api/v1/transactions",
     "/api/portfolio/positioning": "/api/v1/analytics/positioning",
-    "/api/portfolio/performance": "/api/v1/analytics/performance",
-    "/api/portfolio/position-alpha": "/api/v1/analytics/position-performance",
-    "/api/portfolio/beta": "/api/v1/analytics/risk",
-    "/api/portfolio/drawdown": "/api/v1/analytics/risk",
-    "/api/portfolio/exit-quality": "/api/v1/analytics/exit-quality",
     "/api/portfolio/data-quality": "/api/v1/data-quality",
-    "/api/portfolio/cashflow-audit": "/api/v1/cash-flows",
     "/api/plaid/items": "/api/v1/accounts",
-    "/api/portfolio/holdings/by-account": "/api/v1/portfolio/positions",
-    "/api/portfolio/after-tax": "/api/v1/analytics/after-tax",
-    "/api/portfolio/brinson": "/api/v1/analytics/attribution",
 }
 
 

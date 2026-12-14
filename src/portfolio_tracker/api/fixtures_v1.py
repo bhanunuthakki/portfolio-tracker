@@ -359,13 +359,7 @@ def _after_tax_result(session: Session, compute: Callable[..., Any]) -> Any:
 
 
 def build_fixture_payloads() -> dict[str, dict[str, Any]]:
-    from portfolio_tracker.api.routes.portfolio import (
-        _consolidate_holdings,  # pyright: ignore[reportPrivateUsage]
-        _latest_holding_rows,  # pyright: ignore[reportPrivateUsage]
-        _load_cost_basis_overrides,  # pyright: ignore[reportPrivateUsage]
-    )
-    from portfolio_tracker.api.routes.v1 import DataQualityV1Result, HealthV1, ProviderHealthV1
-    from portfolio_tracker.services import data_quality as data_quality_service
+    from portfolio_tracker.api.routes.v1 import HealthV1, ProviderHealthV1, build_data_quality_v1
     from portfolio_tracker.services.after_tax import compute_after_tax
     from portfolio_tracker.services.beta import compute_beta
     from portfolio_tracker.services.drawdown import compute_drawdown
@@ -373,7 +367,6 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
     from portfolio_tracker.services.performance import compute_performance_series
     from portfolio_tracker.services.policy_write import read_policy
     from portfolio_tracker.services.position_alpha import compute_position_alpha
-    from portfolio_tracker.services.positions_v1 import build_positions_result, tax_treatment
     from portfolio_tracker.services.v1_accounts import build_accounts_result
     from portfolio_tracker.services.v1_analytics import (
         AfterTaxV1Result,
@@ -391,7 +384,7 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
         position_performance_meta,
         risk_meta,
     )
-    from portfolio_tracker.services.v1_common import V1_SCHEMA_VERSION, build_meta
+    from portfolio_tracker.services.v1_common import V1_SCHEMA_VERSION
     from portfolio_tracker.services.v1_history import (
         build_cash_flows_page,
         build_position_snapshots_page,
@@ -401,6 +394,7 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
     from portfolio_tracker.services.v1_snapshot import (
         build_portfolio_snapshot,
         build_positioning_v1,
+        build_positions,
     )
 
     def current(session: Session) -> dict[str, Any]:
@@ -455,42 +449,13 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
         window_start = FIXTURE_TODAY - timedelta(days=365)
         analytics_end = _FRESH
 
-        rows = _latest_holding_rows(session)
-        if rows:
-            snapshot_date = rows[0][0].snapshot_date
-            overrides = _load_cost_basis_overrides(session)
-            consolidated = _consolidate_holdings(snapshot_date, rows, overrides)
-            account_tax = {
-                a.account_id: tax_treatment(a.type, a.subtype, a.name) for _, a, _ in rows
-            }
-            positions = build_positions_result(snapshot_date, consolidated, account_tax)
-        else:
-            positions = build_positions_result(None, [], {})
-
-        dq_meta_src = build_accounts_result(
-            session, today=FIXTURE_TODAY, generated_at=FIXTURE_GENERATED_AT
-        ).meta
+        positions = build_positions(session)
         # `today=` pins the staleness threshold and the backfill-anomaly window.
         # Without it the finders read the real clock while everything else here
         # is seeded from fixed dates, so the committed fixture drifted on its
         # own once the calendar crossed a threshold.
-        report = data_quality_service.build_report(session, today=FIXTURE_TODAY).model_copy(
-            update={"generated_at": FIXTURE_GENERATED_AT}
-        )
-        data_quality = DataQualityV1Result(
-            meta=build_meta(
-                as_of=dq_meta_src.as_of,
-                source_providers=dq_meta_src.source_providers,
-                coverage=dq_meta_src.account_coverage,
-                last_successful_sync_at=dq_meta_src.last_successful_sync_at,
-                warnings=[],
-                links={"health": "/api/v1/health", "accounts": "/api/v1/accounts"},
-                methodology="data_quality.findings",
-                methodology_version="1",
-                today=FIXTURE_TODAY,
-                generated_at=FIXTURE_GENERATED_AT,
-            ),
-            report=report,
+        data_quality = build_data_quality_v1(
+            session, today=FIXTURE_TODAY, generated_at=FIXTURE_GENERATED_AT
         )
 
         performance_series = compute_performance_series(

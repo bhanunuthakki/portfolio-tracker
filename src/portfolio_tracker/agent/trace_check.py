@@ -154,16 +154,9 @@ class _PageParser(HTMLParser):
 
 
 def _json_scalar_text(value: Any) -> Iterator[str]:
-    if isinstance(value, dict):
-        for item in cast(dict[str, Any], value).values():
-            yield from _json_scalar_text(item)
-    elif isinstance(value, list):
-        for item in cast(list[Any], value):
-            yield from _json_scalar_text(item)
-    elif isinstance(value, bool) or value is None:
-        return
-    else:
-        yield str(value)
+    for node in _walk(value):
+        if not isinstance(node, dict | list | bool) and node is not None:
+            yield str(node)
 
 
 def _walk(value: Any) -> Iterator[Any]:
