@@ -17,7 +17,18 @@ import {
 
 export function Accounts(): JSX.Element {
   const queryClient = useQueryClient();
-  const items = useQuery({ queryKey: ["items"], queryFn: () => api.listItems() });
+  const items = useQuery({
+    queryKey: ["items"],
+    queryFn: ({ signal }) => api.listItems({ signal }),
+  });
+
+  const invalidatePortfolioCaches = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["items"] });
+    queryClient.invalidateQueries({ queryKey: ["holdings"] });
+    queryClient.invalidateQueries({ queryKey: ["transactions"] });
+    queryClient.invalidateQueries({ queryKey: ["data-quality"] });
+    queryClient.invalidateQueries({ queryKey: ["positioning"] });
+  }, [queryClient]);
 
   const [linkToken, setLinkToken] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -44,7 +55,7 @@ export function Accounts(): JSX.Element {
         institution_name: input.institutionName,
       }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["items"] });
+      invalidatePortfolioCaches();
       setLinkToken(null);
     },
     onError: (err) =>
@@ -53,19 +64,19 @@ export function Accounts(): JSX.Element {
 
   const unlink = useMutation({
     mutationFn: (id: number) => api.unlinkItem(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["items"] }),
+    onSuccess: () => {
+      setError(null);
+      invalidatePortfolioCaches();
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Unlink failed"),
   });
 
   const setDataActive = useMutation({
     mutationFn: ({ itemId, isActive }: { itemId: number; isActive: boolean }) =>
       api.setItemDataActive(itemId, isActive),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["items"] });
-      // Aggregations elsewhere in the app depend on this; bust their caches.
-      queryClient.invalidateQueries({ queryKey: ["holdings"] });
-      queryClient.invalidateQueries({ queryKey: ["transactions"] });
-      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
-      queryClient.invalidateQueries({ queryKey: ["positioning"] });
+      invalidatePortfolioCaches();
     },
   });
 
@@ -106,9 +117,7 @@ export function Accounts(): JSX.Element {
             </SecondaryButton>
             <SourceLabel className="ml-1">via SnapTrade:</SourceLabel>
             <SnapTradeButtons
-              onSyncComplete={() =>
-                queryClient.invalidateQueries({ queryKey: ["items"] })
-              }
+              onSyncComplete={invalidatePortfolioCaches}
             />
           </div>
         }

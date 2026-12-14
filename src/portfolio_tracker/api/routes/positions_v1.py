@@ -19,17 +19,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.api.routes.portfolio import (
-    _consolidate_holdings,  # pyright: ignore[reportPrivateUsage]
-    _latest_holding_rows,  # pyright: ignore[reportPrivateUsage]
-    _load_cost_basis_overrides,  # pyright: ignore[reportPrivateUsage]
-)
 from portfolio_tracker.db import get_session
-from portfolio_tracker.services.positions_v1 import (
-    PositionsV1Result,
-    build_positions_result,
-    tax_treatment,
-)
+from portfolio_tracker.services.positions_v1 import PositionsV1Result
+from portfolio_tracker.services.v1_snapshot import build_positions
 
 router = APIRouter(prefix="/api/v1/portfolio", tags=["positions-v1"])
 
@@ -45,12 +37,4 @@ def positions(
     five-way ``tax_treatment`` per account lot computed server-side. Returns an
     empty-but-valid payload when there are no active holdings.
     """
-    rows = _latest_holding_rows(session)
-    if not rows:
-        return build_positions_result(None, [], {})
-    snapshot_date = rows[0][0].snapshot_date
-    overrides = _load_cost_basis_overrides(session)
-    consolidated = _consolidate_holdings(snapshot_date, rows, overrides)
-    # account_id → five-way tax treatment, from the Account type/subtype on each row.
-    account_tax = {a.account_id: tax_treatment(a.type, a.subtype, a.name) for _, a, _ in rows}
-    return build_positions_result(snapshot_date, consolidated, account_tax)
+    return build_positions(session)

@@ -33,7 +33,6 @@ W_PARTIAL_COVERAGE: Final[str] = "PARTIAL_COVERAGE"
 W_UNKNOWN_TAX_TREATMENT: Final[str] = "UNKNOWN_TAX_TREATMENT"
 W_NO_CANONICAL_LINK: Final[str] = "NO_CANONICAL_LINK"
 W_CALCULATION_UNAVAILABLE: Final[str] = "CALCULATION_UNAVAILABLE"
-W_MIGRATION_STATE_UNKNOWN: Final[str] = "MIGRATION_STATE_UNKNOWN"
 
 
 class V1Warning(BaseModel):
@@ -91,6 +90,15 @@ def is_stale(as_of: date | None, *, today: date | None = None) -> bool:
         return False
     reference = today if today is not None else datetime.now(UTC).date()
     return (reference - as_of) > timedelta(days=STALE_AFTER_DAYS)
+
+
+def trailing_window(
+    start_date: date | None, end_date: date | None, default_days: int = 365
+) -> tuple[date, date]:
+    """Fill a missing end with today and a missing start with ``default_days``
+    before the end."""
+    end = end_date or date.today()
+    return start_date or (end - timedelta(days=default_days)), end
 
 
 def build_meta(

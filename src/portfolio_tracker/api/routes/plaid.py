@@ -8,17 +8,26 @@ Three responsibilities:
 
 from __future__ import annotations
 
+import logging
 from enum import StrEnum
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from portfolio_tracker import plaid_client
-from portfolio_tracker.crypto import encrypt_token
+from portfolio_tracker.crypto import decrypt_token, encrypt_token
 from portfolio_tracker.db import get_session
-from portfolio_tracker.models import INVESTMENT_ACCOUNT_TYPES, Account, Item
+from portfolio_tracker.jobs._helpers import is_investment_account, upsert_account
+from portfolio_tracker.models import (
+    Account,
+    CashFlowSourceAttestation,
+    Item,
+    ItemSource,
+    ProviderTransactionCorrectionReceipt,
+)
 from portfolio_tracker.schemas import (
     AccountOut,
     ExchangePublicTokenIn,
@@ -28,6 +37,7 @@ from portfolio_tracker.schemas import (
     LinkTokenOut,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/plaid", tags=["plaid"])
 
 
@@ -55,8 +65,22 @@ _CLIENT_USER_IDS: dict[LinkProfile, str] = {
 
 @router.post("/link-token", response_model=LinkTokenOut)
 def create_link_token(
+    session: Annotated[Session, Depends(get_session)],
     profile: Annotated[LinkProfile, Query()] = LinkProfile.PRIMARY,
+    item_id: Annotated[int | None, Query()] = None,
 ) -> LinkTokenOut:
+    if item_id is not None:
+        item = session.get(Item, item_id)
+        if item is None or item.source != ItemSource.PLAID.value:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Plaid item not found")
+        if item.plaid_access_token_encrypted is None:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Plaid item has no stored access token"
+            )
+        token = decrypt_token(item.plaid_access_token_encrypted)
+        return LinkTokenOut(
+            link_token=plaid_client.create_link_token(_CLIENT_USER_IDS[profile], access_token=token)
+        )
     return LinkTokenOut(link_token=plaid_client.create_link_token(_CLIENT_USER_IDS[profile]))
 
 
@@ -83,24 +107,26 @@ def exchange_public_token(
         institution_name=body.institution_name,
     )
     session.add(item)
-    session.flush()
+    # Persist the newly exchanged access token BEFORE fetching holdings so a
+    # transient PRODUCT_NOT_READY or network failure never orphans the Plaid Item.
+    session.commit()
+    session.refresh(item)
 
-    holdings = plaid_client.get_holdings(access_token)
+    try:
+        holdings = plaid_client.get_holdings(access_token)
+    except Exception:
+        logger.warning(
+            "Initial Plaid holdings fetch failed after committing item_id=%s; "
+            "accounts will populate on the next snapshot run.",
+            item.item_id,
+        )
+        return ExchangePublicTokenOut(item_id=item.item_id, accounts_linked=0)
+
     accounts_linked = 0
     for plaid_account in holdings.accounts:
-        if plaid_account.type not in INVESTMENT_ACCOUNT_TYPES:
+        if not is_investment_account(plaid_account):
             continue
-        account = Account(
-            item_id=item.item_id,
-            plaid_account_id=plaid_account.plaid_account_id,
-            name=plaid_account.name,
-            official_name=plaid_account.official_name,
-            type=plaid_account.type,
-            subtype=plaid_account.subtype,
-            mask=plaid_account.mask,
-            currency=plaid_account.currency,
-        )
-        session.add(account)
+        upsert_account(session, item.item_id, plaid_account)
         accounts_linked += 1
 
     session.commit()
@@ -153,11 +179,50 @@ def _derive_institution_name(accounts: list[Account]) -> str | None:
 
 @router.delete("/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def unlink_item(item_id: int, session: Annotated[Session, Depends(get_session)]) -> None:
-    item = session.get(Item, item_id)
+    item = session.execute(
+        select(Item).options(selectinload(Item.accounts)).where(Item.item_id == item_id)
+    ).scalar_one_or_none()
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    session.delete(item)
-    session.commit()
+    account_ids = [account.account_id for account in item.accounts]
+    if account_ids:
+        has_attestations = (
+            session.execute(
+                select(CashFlowSourceAttestation.attestation_id)
+                .where(CashFlowSourceAttestation.account_id.in_(account_ids))
+                .limit(1)
+            ).first()
+            is not None
+        )
+        has_corrections = (
+            session.execute(
+                select(ProviderTransactionCorrectionReceipt.run_id)
+                .where(ProviderTransactionCorrectionReceipt.account_id.in_(account_ids))
+                .limit(1)
+            ).first()
+            is not None
+        )
+        if has_attestations or has_corrections:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Item has immutable provenance attestations or correction receipts; "
+                    "archive it via PATCH /api/plaid/items/{item_id}/data-active instead "
+                    "of deleting ledger evidence."
+                ),
+            )
+    try:
+        session.delete(item)
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Item is referenced by immutable provenance records; archive it via "
+                "PATCH /api/plaid/items/{item_id}/data-active instead of deleting."
+            ),
+        ) from exc
 
 
 @router.patch("/items/{item_id}/data-active", response_model=ItemOut)

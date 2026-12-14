@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import io
 import json
 import os
@@ -32,6 +31,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from portfolio_tracker.jobs.reconcile_cashflow_manifest import (  # noqa: E402
     ManifestSource,
+    _is_nonzero_numeric_quantity,  # pyright: ignore[reportPrivateUsage]
     build_reconciliation_plan,
     transaction_identity_sha256,
     transaction_payload_sha256,
@@ -50,8 +50,14 @@ from portfolio_tracker.services.cashflow_source_coverage import (  # noqa: E402
     canonical_decision_payload_sha256,
     decision_date_basis_matches_source,
 )
+from portfolio_tracker.services.evidence import (  # noqa: E402
+    canonical_sha256,
+    decimal_text,
+    sha256_hex,
+    write_private_file,
+)
 
-EXPECTED_ALEMBIC_REVISION = "0031"
+EXPECTED_ALEMBIC_REVISION = "0033"
 PARSER_VERSION = "robinhood_activity_csv.v4"
 SOURCE_TIMEZONE = "America/New_York"
 _DATE_SHIFT_DAYS = 14
@@ -274,15 +280,6 @@ class ProviderLineageMatch:
     resolved_effective_timezone: str | None = None
 
 
-def _sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _digest(payload: object) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return _sha256(encoded)
-
-
 def _account_mapping_evidence_sha256(
     *,
     account_identity_sha256: str,
@@ -291,7 +288,7 @@ def _account_mapping_evidence_sha256(
     source_document_sha256: str,
 ) -> str:
     """Commit to the complete account-mapping assertion in reproducible form."""
-    return _digest(
+    return canonical_sha256(
         {
             "identity_version": "cashflow_account_mapping.v1",
             "account_identity_sha256": account_identity_sha256,
@@ -300,12 +297,6 @@ def _account_mapping_evidence_sha256(
             "source_document_sha256": source_document_sha256,
         }
     )
-
-
-def _decimal_text(value: Decimal) -> str:
-    if value == 0:
-        return "0"
-    return format(value.normalize(), "f")
 
 
 def _readonly_engine(database: Path) -> Engine:
@@ -354,15 +345,6 @@ def _parse_amount(value: str) -> Decimal:
     return -result if negative else result
 
 
-def _is_nonzero_numeric_quantity(value: str) -> bool:
-    normalized = value.strip().replace(",", "")
-    try:
-        quantity = Decimal(normalized)
-    except InvalidOperation:
-        return False
-    return quantity.is_finite() and quantity != 0
-
-
 def _parse_optional_date(value: str) -> date | None:
     normalized = value.strip()
     if not normalized:
@@ -374,7 +356,9 @@ def _parse_optional_date(value: str) -> date | None:
 
 
 def _source_row_sha256(record: Sequence[str]) -> str:
-    return _digest({header: value.strip() for header, value in zip(_HEADERS, record, strict=True)})
+    return canonical_sha256(
+        {header: value.strip() for header, value in zip(_HEADERS, record, strict=True)}
+    )
 
 
 def _parse_csv(path: Path) -> tuple[str, tuple[SourceRow, ...]]:
@@ -432,7 +416,7 @@ def _parse_csv(path: Path) -> tuple[str, tuple[SourceRow, ...]]:
                 is_in_kind_transfer=is_in_kind_transfer,
             )
         )
-    return _sha256(raw), tuple(rows)
+    return sha256_hex(raw), tuple(rows)
 
 
 def _load_inventory(path: Path) -> EvidenceInventory:
@@ -731,7 +715,7 @@ def _verify_account(session: Session, inventory: EvidenceInventory) -> str:
     account = session.get(Account, inventory.account_id)
     if account is None:
         raise BuildError("account_not_found")
-    actual_fingerprint = _sha256(account.plaid_account_id.encode())
+    actual_fingerprint = sha256_hex(account.plaid_account_id.encode())
     if actual_fingerprint != inventory.account_identity_sha256:
         raise BuildError("account_identity_mismatch")
     expected_mapping_evidence = _account_mapping_evidence_sha256(
@@ -784,7 +768,7 @@ def _build_document(
     for event, source_row in matched:
         if source_row.signed_amount is None:
             raise BuildError("csv_amount_invalid")
-        source_event_id = _digest(
+        source_event_id = canonical_sha256(
             {
                 "identity_version": "cashflow_source_row.v2",
                 "source_document_sha256": inventory.source_document_sha256,
@@ -838,11 +822,11 @@ def _build_document(
                     if source_row.settlement_date is not None
                     else None
                 ),
-                "source_amount": _decimal_text(source_row.signed_amount),
+                "source_amount": decimal_text(source_row.signed_amount),
                 "source_amount_sign_basis": "statement_printed",
                 "date": source_row.activity_date.isoformat(),
                 "signed_external_amount": (
-                    _decimal_text(signed_external_amount)
+                    decimal_text(signed_external_amount)
                     if signed_external_amount is not None
                     else None
                 ),
@@ -926,7 +910,7 @@ def _build_document(
         "source_timezone": SOURCE_TIMEZONE,
         "source_row_count": len(rows),
         "cashflow_candidate_count": len(candidate_hashes),
-        "source_event_set_sha256": _digest(candidate_hashes),
+        "source_event_set_sha256": canonical_sha256(candidate_hashes),
         "gaps": gaps,
         "events": events,
     }
@@ -942,15 +926,6 @@ def _build_document(
             key=lambda resolution: cast(int, resolution["evidence_source_row_ordinal"]),
         )
     return document, counts
-
-
-def _write_staged(path: Path, payload: dict[str, object]) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, sort_keys=True, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
 
 
 def _cleanup_stage(path: Path) -> None:
@@ -1007,7 +982,7 @@ def build_execution_manifests(
                     requested_return_end,
                 )
                 total_counts.update(counts)
-                file_token = _digest(
+                file_token = canonical_sha256(
                     {
                         "account": document["account_identity_sha256"],
                         "source": inventory.source_document_sha256,
@@ -1027,7 +1002,11 @@ def build_execution_manifests(
                 sources: list[ManifestSource] = []
                 for filename, document, csv_path in documents:
                     destination = stage / filename
-                    _write_staged(destination, document)
+                    write_private_file(
+                        destination,
+                        (json.dumps(document, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+                        replace=False,
+                    )
                     sources.append(ManifestSource(destination, csv_path))
                 writer_plan = build_reconciliation_plan(session, sources)
                 if writer_plan.conflict_count:
@@ -1040,7 +1019,7 @@ def build_execution_manifests(
         engine.dispose()
 
     manifest_digests = [
-        _sha256(path.read_bytes()) for path in sorted(output_directory.glob("*.json"))
+        sha256_hex(path.read_bytes()) for path in sorted(output_directory.glob("*.json"))
     ]
     status_counts = {status: total_counts[status] for status in _STATUS_ORDER}
     return BuildResult(
@@ -1048,7 +1027,7 @@ def build_execution_manifests(
         event_count=sum(status_counts.values()),
         status_counts=status_counts,
         conflict_count=0,
-        output_digest=f"sha256:{_digest(manifest_digests)}",
+        output_digest=f"sha256:{canonical_sha256(manifest_digests)}",
     )
 
 
@@ -1081,7 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps(
                 {
                     "error_count": 1,
-                    "error_digest": f"sha256:{_sha256(exc.code.encode())}",
+                    "error_digest": f"sha256:{sha256_hex(exc.code.encode())}",
                 },
                 sort_keys=True,
             )
@@ -1092,7 +1071,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps(
                 {
                     "error_count": 1,
-                    "error_digest": f"sha256:{_sha256(b'internal_error')}",
+                    "error_digest": f"sha256:{sha256_hex(b'internal_error')}",
                 },
                 sort_keys=True,
             )

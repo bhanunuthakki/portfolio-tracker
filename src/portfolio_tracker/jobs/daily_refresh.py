@@ -11,6 +11,9 @@ This is the script you point Task Scheduler / cron / launchd at. It:
   4. Re-runs the daily-values cache update so today's row reflects whatever
      SnapTrade pulled (snapshot.run already did this for the Plaid leg, but
      SnapTrade lands afterwards so we redo it).
+  5. Runs the data-quality detectors and compares their warning/error
+     findings with the previous run, so only new findings get attention.
+     Stores value-free, holding-free keys in `<db file>.dq_state.json`.
 
 Prints a one-line summary per step and continues even if one source is
 unavailable — a Plaid 500 shouldn't kill the SnapTrade leg, and vice versa.
@@ -26,11 +29,15 @@ Schedule daily (Windows, see `scripts/run_daily_refresh.bat`):
 from __future__ import annotations
 
 import traceback
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
+from sqlalchemy.engine import make_url
 
+from portfolio_tracker.config import get_settings
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.jobs import (
     backfill,
@@ -38,6 +45,7 @@ from portfolio_tracker.jobs import (
     reconcile_option_direction,
     snapshot,
 )
+from portfolio_tracker.services import data_quality
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderTransactionConflictError,
 )
@@ -64,7 +72,36 @@ def _benchmark_refresh_end_date(now_utc: datetime | None = None) -> date:
     return eastern.date()
 
 
-def run() -> int:
+def _data_quality_state_path() -> Path | None:
+    """Return the local state file beside a file-backed SQLite DB, else None."""
+    url = make_url(get_settings().resolved_database_url)
+    if not url.drivername.startswith("sqlite"):
+        return None
+    db_path = url.database
+    if not db_path or db_path == ":memory:":
+        return None
+    resolved = Path(db_path).expanduser().resolve()
+    return resolved.with_name(f"{resolved.name}.dq_state.json")
+
+
+def _format_category_counts(counts: dict[str, int]) -> str:
+    if not counts:
+        return "none"
+    return ", ".join(f"{cat}={n}" for cat, n in sorted(counts.items()))
+
+
+def _step(name: str, action: Callable[[], str]) -> int:
+    """Run one independent step; print its summary line and return its failure count."""
+    try:
+        print(f"[daily_refresh]   {name}: {action()}")
+    except Exception:
+        print(f"[daily_refresh]   {name}: FAILED")
+        traceback.print_exc()
+        return 1
+    return 0
+
+
+def run(*, dq_state_path: Path | None = None) -> int:
     """Run the full daily refresh. Returns 0 on success, nonzero if any
     step failed. Continues through individual failures so a broken
     aggregator doesn't block the others."""
@@ -74,13 +111,7 @@ def run() -> int:
 
     # 1. Plaid snapshot — handles its own session and also refreshes
     #    today's row in `portfolio_values_daily` after committing.
-    try:
-        written = snapshot.run()
-        print(f"[daily_refresh]   plaid snapshot: {written} holdings rows written")
-    except Exception:
-        failures += 1
-        print("[daily_refresh]   plaid snapshot: FAILED")
-        traceback.print_exc()
+    failures += _step("plaid snapshot", lambda: f"{snapshot.run()} holdings rows written")
 
     # 1b. Plaid investment activity. The snapshot above stores balances only.
     #     Without this capture, flow evidence for every Plaid account stops at
@@ -108,13 +139,10 @@ def run() -> int:
 
     # 1c. Option direction. Plaid omits long/short for SoFi options, so the
     #     sign comes from broker fills; re-check now that today's are captured.
-    try:
-        corrected = reconcile_option_direction.run(today)
-        print(f"[daily_refresh]   option direction: {corrected} row(s) corrected")
-    except Exception:
-        failures += 1
-        print("[daily_refresh]   option direction: FAILED")
-        traceback.print_exc()
+    failures += _step(
+        "option direction",
+        lambda: f"{reconcile_option_direction.run(today)} row(s) corrected",
+    )
 
     # 2. SnapTrade sync — once per configured profile. Imported lazily so
     #    a missing snaptrade SDK doesn't take down the Plaid leg.
@@ -159,13 +187,11 @@ def run() -> int:
 
     # 3. Final daily-values cache refresh — idempotent, makes sure today's
     #    row reflects whatever the syncs pulled.
-    try:
+    def refresh_daily_values() -> str:
         daily_values.run(start_date=today, end_date=today)
-        print("[daily_refresh]   daily_values cache: refreshed")
-    except Exception:
-        failures += 1
-        print("[daily_refresh]   daily_values cache: FAILED")
-        traceback.print_exc()
+        return "refreshed"
+
+    failures += _step("daily_values cache", refresh_daily_values)
 
     # 4. Benchmarks — pull SPY/QQQ + every policy ticker. Without this,
     #    a newly added policy ticker (e.g., VTI/VWO after the user edits
@@ -173,28 +199,23 @@ def run() -> int:
     #    synthetic line on the chart renormalizes around the gap. We run
     #    benchmarks AFTER snapshots/syncs so any newly-resolved symbols
     #    from today's transactions also flow into the pull list.
-    try:
-        from datetime import timedelta as _td
-
+    def refresh_benchmarks() -> str:
         from portfolio_tracker.jobs import benchmarks
 
         # A 30-day rolling pull keeps current revisions fresh. When a policy
         # revision is still required, run_with_coverage automatically expands
         # the one-time fetch/validation to the canonical two-year return horizon.
         bench_end = _benchmark_refresh_end_date()
-        result = benchmarks.run_with_coverage(bench_end - _td(days=30), bench_end)
+        result = benchmarks.run_with_coverage(bench_end - timedelta(days=30), bench_end)
         if result.status == "partial":
-            print(
-                "[daily_refresh]   benchmarks: PARTIAL "
+            return (
+                "PARTIAL "
                 f"({result.rows_written} rows upserted; "
                 f"{len(result.endpoint_coverage.missing_marks)} endpoint mark(s) unavailable)"
             )
-        else:
-            print(f"[daily_refresh]   benchmarks: {result.rows_written} rows upserted")
-    except Exception:
-        failures += 1
-        print("[daily_refresh]   benchmarks: FAILED")
-        traceback.print_exc()
+        return f"{result.rows_written} rows upserted"
+
+    failures += _step("benchmarks", refresh_benchmarks)
 
     # 5. Per-security prices — yfinance/Stooq close history for every held
     #    security. daily_refresh historically skipped this, so the `prices`
@@ -205,42 +226,78 @@ def run() -> int:
     #    history every day. Runs AFTER snapshots/syncs so securities added by
     #    today's activity get priced. Imported lazily to keep yfinance off the
     #    critical-path startup, matching the benchmarks leg.
-    try:
+    def refresh_prices() -> str:
         from portfolio_tracker.jobs import prices
 
         price_rows, by_source = prices.run(
             today - timedelta(days=30), today, prices.DAILY_TIME_BUDGET_SECONDS
         )
         deferred = by_source.get("deferred", 0)
-        print(
-            f"[daily_refresh]   prices: {'PARTIAL ' if deferred else ''}"
+        return (
+            f"{'PARTIAL ' if deferred else ''}"
             f"{price_rows} rows written "
             f"(yfinance={by_source.get('yfinance', 0)} "
             f"stooq={by_source.get('stooq', 0)} "
             f"none={by_source.get('none', 0)} deferred={deferred})"
         )
-    except Exception:
-        failures += 1
-        print("[daily_refresh]   prices: FAILED")
-        traceback.print_exc()
+
+    failures += _step("prices", refresh_prices)
 
     # 6. Security classification — sector/region enrichment for the positioning
     #    view. `only_missing=True` so the daily path only hits yfinance for
     #    securities never classified before (a no-op on a steady book); a full
     #    refetch is a manual `python -m portfolio_tracker.jobs.classify_securities`.
     #    Imported lazily to keep yfinance off the critical path, like the legs above.
-    try:
+    def classify() -> str:
         from portfolio_tracker.jobs import classify_securities
 
         counts = classify_securities.run(only_missing=True)
-        print(
-            f"[daily_refresh]   classify_securities: "
-            f"classified={counts['classified']} no_data={counts['no_data']}"
+        return f"classified={counts['classified']} no_data={counts['no_data']}"
+
+    failures += _step("classify_securities", classify)
+
+    # 7. Post-refresh data-quality state-transition diff — runs the
+    #    deterministic integrity detectors in `services/data_quality.py` and
+    #    surfaces only *new* actionable (`warning`/`error`) findings compared
+    #    with the previous run. Stores only value-free, holding-free keys
+    #    beside the database; exceptions remain governed by `owner_rulings.py`.
+    try:
+        resolved_dq_path = (
+            dq_state_path if dq_state_path is not None else _data_quality_state_path()
         )
     except Exception:
+        resolved_dq_path = None
         failures += 1
-        print("[daily_refresh]   classify_securities: FAILED")
+        print("[daily_refresh]   data_quality: FAILED")
         traceback.print_exc()
+    if resolved_dq_path is not None:
+        state_path = resolved_dq_path
+
+        def diff_data_quality() -> str:
+            with SessionLocal() as session:
+                report = data_quality.build_report(session, today=today)
+            transition = data_quality.diff_and_persist_findings(report, state_path, as_of=today)
+            if transition.baseline_initialized:
+                return (
+                    "baseline recorded "
+                    f"(active={len(transition.active_keys)}; "
+                    f"{_format_category_counts(transition.active_by_category)})"
+                )
+            if transition.new_keys:
+                return (
+                    "ATTENTION — "
+                    f"{len(transition.new_keys)} NEW warning/error finding(s) "
+                    f"({_format_category_counts(transition.new_by_category)}); "
+                    f"resolved={len(transition.resolved_keys)} "
+                    f"active={len(transition.active_keys)}"
+                )
+            return (
+                "OK "
+                f"(0 new; resolved={len(transition.resolved_keys)} "
+                f"active={len(transition.active_keys)})"
+            )
+
+        failures += _step("data_quality", diff_data_quality)
 
     status = "OK" if failures == 0 else f"{failures} step(s) FAILED"
     print(f"[daily_refresh] {today} done: {status}")

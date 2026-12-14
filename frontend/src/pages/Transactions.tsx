@@ -73,7 +73,7 @@ export function Transactions(): JSX.Element {
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ["transactions", { startDate, limit: 5000 }],
-    queryFn: () => api.transactions({ startDate, limit: 5000 }),
+    queryFn: ({ signal }) => api.transactions({ startDate, limit: 5000 }, { signal }),
   });
 
   const baseFiltered = useMemo(() => {
@@ -303,17 +303,22 @@ function BulkActionBar({
   async function applyToAll(classification: TxClassification | "clear") {
     setIsPending(true);
     try {
-      await Promise.all(
-        Array.from(selectedIds).map((id) =>
-          classification === "clear"
-            ? api.deleteTransactionOverride(id).catch(() => null) // 404 is fine
-            : api.setTransactionOverride({
-                plaid_investment_transaction_id: id,
-                classification,
-              }),
-        ),
-      );
+      const ids = Array.from(selectedIds);
+      if (classification === "clear") {
+        await Promise.all(
+          ids.map((id) => api.deleteTransactionOverride(id).catch(() => null)),
+        );
+      } else {
+        for (let i = 0; i < ids.length; i += 500) {
+          const chunk = ids.slice(i, i + 500).map((id) => ({
+            plaid_investment_transaction_id: id,
+            classification,
+          }));
+          await api.setTransactionOverridesBulk(chunk);
+        }
+      }
       queryClient.invalidateQueries({ queryKey: ["transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
       onClear();
     } finally {
       setIsPending(false);
@@ -444,6 +449,7 @@ function ClassificationCell({
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
       onCloseEdit();
     },
   });
@@ -452,6 +458,7 @@ function ClassificationCell({
       api.deleteTransactionOverride(tx.plaid_investment_transaction_id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
       onCloseEdit();
     },
   });

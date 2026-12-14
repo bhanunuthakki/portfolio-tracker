@@ -38,6 +38,7 @@ from portfolio_tracker.plaid_client import (
     PlaidHolding,
     PlaidInvestmentTransaction,
     PlaidSecurity,
+    _opt_str,  # pyright: ignore[reportPrivateUsage]
     normalize_provider_decimal,
     optional_provider_decimal,
 )
@@ -122,6 +123,30 @@ def _ensure_snaptrade() -> type[SnapTrade]:
     return SnapTrade
 
 
+_DEFAULT_HTTP_TIMEOUT: tuple[float, float] = (10.0, 60.0)
+
+
+def _safe_status_hint(exc: BaseException) -> str:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return f" (status={status})"
+    return ""
+
+
+def _configure_client_timeout(client: SnapTrade) -> None:
+    """Apply a bounded connect/read timeout to the underlying urllib3 pool."""
+    api_client = getattr(client, "api_client", None)
+    rest_client = getattr(api_client, "rest_client", None)
+    pool_manager = getattr(rest_client, "pool_manager", None)
+    if pool_manager is not None and hasattr(pool_manager, "connection_pool_kw"):
+        import urllib3
+
+        pool_manager.connection_pool_kw["timeout"] = urllib3.Timeout(
+            connect=_DEFAULT_HTTP_TIMEOUT[0],
+            read=_DEFAULT_HTTP_TIMEOUT[1],
+        )
+
+
 def get_client() -> SnapTrade:
     global _client
     if _client is not None:
@@ -133,10 +158,12 @@ def get_client() -> SnapTrade:
         raise SnapTradeNotConfiguredError(
             "Set SNAPTRADE_CLIENT_ID and SNAPTRADE_CONSUMER_KEY in .env to enable SnapTrade."
         )
-    _client = _ensure_snaptrade()(
+    client = _ensure_snaptrade()(
         client_id=settings.snaptrade_client_id,
         consumer_key=settings.snaptrade_consumer_key,
     )
+    _configure_client_timeout(client)
+    _client = client
     return _client
 
 
@@ -145,14 +172,29 @@ def is_configured() -> bool:
     return settings.snaptrade_client_id is not None and settings.snaptrade_consumer_key is not None
 
 
+class SnapTradeUserAlreadyExistsError(ProviderDeliveryError):
+    """SnapTrade rejected registration because the remote user_id already exists."""
+
+
 def register_user(user_id: str) -> SnapTradeUserCredentials:
     """Register `user_id` with SnapTrade. Returns the secret to store securely.
 
     NOT idempotent: SnapTrade rejects re-registration of an existing user_id.
-    Use `recover_user` if you've lost the secret for a user that already
-    exists on SnapTrade's side.
+    Wraps SDK exceptions with `from None` so credential-bearing request URLs
+    never appear in tracebacks or logs.
     """
-    response = get_client().authentication.register_snap_trade_user(user_id=user_id)
+    try:
+        response = get_client().authentication.register_snap_trade_user(user_id=user_id)
+    except SnapTradeNotConfiguredError:
+        raise
+    except Exception as exc:
+        if is_user_already_exists_error(exc):
+            raise SnapTradeUserAlreadyExistsError(
+                f"SnapTrade user already exists remotely{_safe_status_hint(exc)}"
+            ) from None
+        raise ProviderDeliveryError(
+            f"SnapTrade user registration failed{_safe_status_hint(exc)}"
+        ) from None
     body = _body(response)
     return SnapTradeUserCredentials(user_id=user_id, user_secret=str(body["userSecret"]))
 
@@ -160,10 +202,16 @@ def register_user(user_id: str) -> SnapTradeUserCredentials:
 def delete_user(user_id: str) -> None:
     """Hard-delete a SnapTrade user — wipes all their brokerage connections.
 
-    Use only when we've lost the user_secret and need to re-register. The
-    user will have to re-link every brokerage via the Connection Portal.
+    Use only when the owner explicitly confirms recovery after a lost secret.
     """
-    get_client().authentication.delete_snap_trade_user(user_id=user_id)
+    try:
+        get_client().authentication.delete_snap_trade_user(user_id=user_id)
+    except SnapTradeNotConfiguredError:
+        raise
+    except Exception as exc:
+        raise ProviderDeliveryError(
+            f"SnapTrade user deletion failed{_safe_status_hint(exc)}"
+        ) from None
 
 
 def recover_user(user_id: str) -> SnapTradeUserCredentials:
@@ -172,11 +220,6 @@ def recover_user(user_id: str) -> SnapTradeUserCredentials:
     Destructive: every brokerage connection under this user is wiped on
     SnapTrade's side. Returns a fresh user_secret that the caller MUST
     persist before doing anything else.
-
-    Includes retry-with-backoff because SnapTrade's user-count enforcement
-    runs slightly after the delete completes — re-registering immediately
-    after delete sometimes returns code 1012 ("Personal keys can only
-    register one user") even though the previous user is already gone.
     """
     delete_user(user_id)
     last_exc: BaseException | None = None
@@ -184,16 +227,22 @@ def recover_user(user_id: str) -> SnapTradeUserCredentials:
         if attempt_delay > 0:
             time.sleep(attempt_delay)
         try:
-            return register_user(user_id)
+            response = get_client().authentication.register_snap_trade_user(user_id=user_id)
+            body = _body(response)
+            return SnapTradeUserCredentials(user_id=user_id, user_secret=str(body["userSecret"]))
+        except SnapTradeNotConfiguredError:
+            raise
         except Exception as exc:  # SDK raises bare ApiException
             text = str(exc).lower()
             if "1012" in text or "can only register one user" in text:
                 last_exc = exc
                 continue
-            raise
-    if last_exc is not None:
-        raise last_exc
-    raise RuntimeError("recover_user: register_user returned no result and no error")
+            raise ProviderDeliveryError(
+                f"SnapTrade user recovery failed{_safe_status_hint(exc)}"
+            ) from None
+    raise ProviderDeliveryError(
+        f"SnapTrade user recovery failed after retries{_safe_status_hint(last_exc) if last_exc is not None else ''}"
+    ) from None
 
 
 def is_user_already_exists_error(exc: BaseException) -> bool:
@@ -275,15 +324,10 @@ def list_brokerage_authorizations(
     return out
 
 
-def list_user_accounts(
+def list_all_user_accounts(
     creds: SnapTradeUserCredentials,
-    authorization_id: str | None = None,
-) -> list[tuple[str, PlaidAccount]]:
-    """Return [(snaptrade_account_id, normalized_account), ...].
-
-    If `authorization_id` is provided, only accounts under that connection
-    are returned.
-    """
+) -> dict[str, list[tuple[str, PlaidAccount]]]:
+    """Fetch all accounts for ``creds`` in one API call, grouped by authorization_id."""
     try:
         response = get_client().account_information.list_user_accounts(
             user_id=creds.user_id, user_secret=creds.user_secret
@@ -294,26 +338,37 @@ def list_user_accounts(
         raise ProviderDeliveryError("SnapTrade account list request failed") from None
     body = _body(response)
     rows = _snaptrade_list_payload(body, label="account")
-    out: list[tuple[str, PlaidAccount]] = []
+    grouped: dict[str, list[tuple[str, PlaidAccount]]] = {}
     for index, raw in enumerate(rows):
         if not isinstance(raw, Mapping):
             raise ProviderPayloadError(
                 f"SnapTrade account payload failed validation at offset {index}"
             )
         raw = dict(cast("Mapping[str, Any]", raw))
-        if (
-            authorization_id is not None
-            and str(raw.get("brokerage_authorization", "")) != authorization_id
-        ):
-            continue
+        auth_id = str(raw.get("brokerage_authorization", ""))
         try:
             account_id = str(raw["id"])
-            out.append((account_id, _account_from_snaptrade(raw)))
+            grouped.setdefault(auth_id, []).append((account_id, _account_from_snaptrade(raw)))
         except Exception:
             raise ProviderPayloadError(
                 f"SnapTrade account payload failed validation at offset {index}"
             ) from None
-    return out
+    return grouped
+
+
+def list_user_accounts(
+    creds: SnapTradeUserCredentials,
+    authorization_id: str | None = None,
+) -> list[tuple[str, PlaidAccount]]:
+    """Return [(snaptrade_account_id, normalized_account), ...].
+
+    If `authorization_id` is provided, only accounts under that connection
+    are returned.
+    """
+    grouped = list_all_user_accounts(creds)
+    if authorization_id is not None:
+        return grouped.get(authorization_id, [])
+    return [pair for pairs in grouped.values() for pair in pairs]
 
 
 def get_holdings(
@@ -796,13 +851,6 @@ def _snaptrade_available_cash(raw_balances: object, account_currency: str) -> De
         if values
         else None
     )
-
-
-def _opt_str(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value)
-    return text if text else None
 
 
 def _opt_date(value: object) -> date | None:

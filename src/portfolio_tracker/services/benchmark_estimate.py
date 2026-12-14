@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Benchmark, InvestmentTransaction
@@ -199,34 +199,59 @@ def _close_on_or_before(closes: dict[date, Decimal], target: date) -> Decimal | 
 def _matched_share_transfers(
     session: Session, entries: Sequence[ExternalFlowEntry], account_ids: frozenset[int]
 ) -> dict[str, MatchedShareTransfer]:
-    """Derived share-transfer rows whose opposite leg sits in another valued account.
+    """Derived share-transfer rows whose opposite leg sits in another valued account."""
+    candidates = [
+        entry
+        for entry in entries
+        if entry.subtype == "unmatched_share_transfer"
+        and entry.valuation_price
+        and entry.security_ids
+        and (account_ids - frozenset(entry.account_ids))
+    ]
+    if not candidates:
+        return {}
+    candidate_dates = {entry.date for entry in candidates}
+    candidate_sids = {sid for entry in candidates for sid in entry.security_ids}
+    opp_rows = session.execute(
+        select(
+            InvestmentTransaction.date,
+            InvestmentTransaction.account_id,
+            InvestmentTransaction.security_id,
+            InvestmentTransaction.subtype,
+            InvestmentTransaction.quantity,
+        )
+        .where(InvestmentTransaction.date.in_(candidate_dates))
+        .where(InvestmentTransaction.account_id.in_(account_ids))
+        .where(InvestmentTransaction.security_id.in_(candidate_sids))
+        .where(
+            InvestmentTransaction.subtype.in_(
+                ("external_asset_transfer_in", "external_asset_transfer_out")
+            )
+        )
+    ).all()
+    by_date_subtype: dict[tuple[date, str], list[tuple[int, int, Decimal]]] = {}
+    for tx_date, acct_id, sec_id, sub, qty in opp_rows:
+        if sec_id is not None and sub is not None and qty is not None:
+            by_date_subtype.setdefault((tx_date, sub), []).append((acct_id, sec_id, Decimal(qty)))
 
-    The canonical ledger prices a share transfer as external when its opposite
-    leg is withheld (for example an unresolved provenance decision). When both
-    legs are present in the account universe with equal quantity, the shares
-    stayed inside the portfolio, so the estimate treats the move as internal.
-    """
     matched: dict[str, MatchedShareTransfer] = {}
-    for entry in entries:
-        if entry.subtype != "unmatched_share_transfer" or not entry.valuation_price:
-            continue
+    for entry in candidates:
+        assert entry.valuation_price is not None
         net_quantity = entry.signed_external_amount / entry.valuation_price
         opposite_subtype = (
             "external_asset_transfer_in" if net_quantity < 0 else "external_asset_transfer_out"
         )
         opposite_accounts = account_ids - frozenset(entry.account_ids)
-        if not opposite_accounts or not entry.security_ids:
-            continue
-        opposite_quantity = session.scalar(
-            select(func.coalesce(func.sum(InvestmentTransaction.quantity), 0))
-            .where(InvestmentTransaction.date == entry.date)
-            .where(InvestmentTransaction.account_id.in_(opposite_accounts))
-            .where(InvestmentTransaction.security_id.in_(entry.security_ids))
-            .where(InvestmentTransaction.subtype == opposite_subtype)
+        sec_set = frozenset(entry.security_ids)
+        opposite_quantity = sum(
+            (
+                qty
+                for acct_id, sec_id, qty in by_date_subtype.get((entry.date, opposite_subtype), ())
+                if acct_id in opposite_accounts and sec_id in sec_set
+            ),
+            Decimal(0),
         )
-        if opposite_quantity is None:
-            continue
-        if abs(abs(Decimal(opposite_quantity)) - abs(net_quantity)) <= _QUANTITY_TOLERANCE * max(
+        if abs(abs(opposite_quantity) - abs(net_quantity)) <= _QUANTITY_TOLERANCE * max(
             Decimal(1), abs(net_quantity)
         ):
             matched[entry.flow_id] = MatchedShareTransfer(
@@ -263,30 +288,25 @@ def _quantize(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.000001"))
 
 
-def _compare_window(
-    session: Session,
+def _boundary_values(points: Sequence[DailyValuePoint]) -> list[BoundaryValue]:
+    return [BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in points]
+
+
+def _unavailable_window(
     lookback_days: int,
-    end_point: list[DailyValuePoint],
-    points: Sequence[DailyValuePoint],
-    holding_accounts: frozenset[int],
-    account_ids: frozenset[int],
-    tickers: Sequence[str],
-    model_error_per_180_days: Decimal,
-    earliest_observed: date | None,
+    reason: str,
+    *,
+    start_date: date | None = None,
+    end_point: Sequence[DailyValuePoint] = (),
 ) -> LookbackComparison:
-    end = end_point[0].as_of
-    target_start = end - timedelta(days=lookback_days)
-    opening_points = _boundary(
-        points, target_start, holding_accounts, _OBSERVED_BASES
-    ) or _boundary(points, target_start, holding_accounts, ("legacy_cached_model",))
-    empty = LookbackComparison(
+    return LookbackComparison(
         lookback_days=lookback_days,
         tier="unavailable",
-        unavailable_reason="no_retained_value_near_opening_date",
-        start_date=None,
-        end_date=end,
+        unavailable_reason=reason,
+        start_date=start_date,
+        end_date=end_point[0].as_of if end_point else None,
         opening=[],
-        ending=[BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in end_point],
+        ending=_boundary_values(end_point),
         opening_is_modeled=False,
         opening_error_fraction=Decimal(0),
         net_external_cashflow_in=None,
@@ -298,8 +318,30 @@ def _compare_window(
         canonical=None,
         assumptions=[],
     )
+
+
+def _compare_window(
+    session: Session,
+    lookback_days: int,
+    end_point: list[DailyValuePoint],
+    points: Sequence[DailyValuePoint],
+    holding_accounts: frozenset[int],
+    account_ids: frozenset[int],
+    tickers: Sequence[str],
+    model_error_per_180_days: Decimal,
+    earliest_observed: date | None,
+    *,
+    preloaded_closes: dict[str, dict[ReturnBasis, dict[date, Decimal]]] | None = None,
+) -> LookbackComparison:
+    end = end_point[0].as_of
+    target_start = end - timedelta(days=lookback_days)
+    opening_points = _boundary(
+        points, target_start, holding_accounts, _OBSERVED_BASES
+    ) or _boundary(points, target_start, holding_accounts, ("legacy_cached_model",))
     if not opening_points:
-        return empty
+        return _unavailable_window(
+            lookback_days, "no_retained_value_near_opening_date", end_point=end_point
+        )
     start = opening_points[0].as_of
     opening_is_modeled = all(p.basis == "legacy_cached_model" for p in opening_points)
     error = Decimal(0)
@@ -323,23 +365,25 @@ def _compare_window(
         for sign in ((Decimal(-1), Decimal(0), Decimal(1)) if error else (Decimal(0),))
     ]
     central_scenario = _Scenario(opening=opening_points[0].value, ending=end_point[0].value)
-    results = [
-        _modified_dietz(s.opening, s.ending, start, end, flows)
-        for s in [central_scenario, *scenarios]
-    ]
+    all_scenarios = [central_scenario, *scenarios]
+    results = [_modified_dietz(s.opening, s.ending, start, end, flows) for s in all_scenarios]
     if any(scenario_denominator <= 0 for _, _, scenario_denominator in results):
-        return empty.model_copy(
-            update={
-                "unavailable_reason": "non_positive_modified_dietz_denominator",
-                "start_date": start,
-            }
+        return _unavailable_window(
+            lookback_days,
+            "non_positive_modified_dietz_denominator",
+            start_date=start,
+            end_point=end_point,
         )
     central_return, net, denominator = results[0]
     portfolio_band = _band(
         [_quantize(r * 100) for r, _, _ in results], _quantize(central_return * 100)
     )
 
-    closes = _benchmark_closes(session, tickers, start, end)
+    closes = (
+        preloaded_closes
+        if preloaded_closes is not None
+        else _benchmark_closes(session, tickers, start, end)
+    )
     comparisons: list[BenchmarkComparison] = []
     for ticker in tickers:
         needed = [start, end, *(flow_date for flow_date, _ in flows)]
@@ -362,14 +406,13 @@ def _compare_window(
         bench_returns: list[Decimal] = []
         gaps: list[Decimal] = []
         dollars: list[Decimal] = []
-        for scenario in [central_scenario, *scenarios]:
+        for scenario, (port_return, scenario_net, scenario_denominator) in zip(
+            all_scenarios, results, strict=True
+        ):
             shares = scenario.opening / resolved[start] + sum(
                 (amount / resolved[flow_date] for flow_date, amount in flows), Decimal(0)
             )
             bench_end = shares * resolved[end]
-            port_return, scenario_net, scenario_denominator = _modified_dietz(
-                scenario.opening, scenario.ending, start, end, flows
-            )
             bench_return = (bench_end - scenario.opening - scenario_net) / scenario_denominator
             bench_returns.append(_quantize(bench_return * 100))
             gaps.append(_quantize((port_return - bench_return) * 100))
@@ -418,10 +461,8 @@ def _compare_window(
         unavailable_reason=None,
         start_date=start,
         end_date=end,
-        opening=[
-            BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in opening_points
-        ],
-        ending=[BoundaryValue(as_of=p.as_of, basis=p.basis, value=p.value) for p in end_point],
+        opening=_boundary_values(opening_points),
+        ending=_boundary_values(end_point),
         opening_is_modeled=opening_is_modeled,
         opening_error_fraction=_quantize(error),
         net_external_cashflow_in=net,
@@ -461,36 +502,20 @@ def build_benchmark_estimate(
     end_point: list[DailyValuePoint] = []
     if observed:
         latest = max(p.as_of for p in observed)
+        # Every returned point is dated `latest`: an observed full-book point
+        # exists on that date, and `_boundary` keeps only its latest date.
         end_point = _boundary(points, latest, holding_accounts, _OBSERVED_BASES)
-        end_point = [p for p in end_point if p.as_of == latest]
     earliest_observed = min(
         (p.as_of for p in points if p.basis in _OBSERVED_BASES and _full_book(p, holding_accounts)),
         default=None,
     )
+    preloaded_closes = (
+        _benchmark_closes(session, tickers, history_start, resolved_end) if end_point else None
+    )
     windows: list[LookbackComparison] = []
     for days in lookback_days:
         if not end_point:
-            windows.append(
-                LookbackComparison(
-                    lookback_days=days,
-                    tier="unavailable",
-                    unavailable_reason="no_observed_ending_value",
-                    start_date=None,
-                    end_date=None,
-                    opening=[],
-                    ending=[],
-                    opening_is_modeled=False,
-                    opening_error_fraction=Decimal(0),
-                    net_external_cashflow_in=None,
-                    modified_dietz_denominator=None,
-                    portfolio_return_pct=None,
-                    benchmarks=[],
-                    matched_internal_share_transfers=[],
-                    unresolved_flow_issue_count=0,
-                    canonical=None,
-                    assumptions=[],
-                )
-            )
+            windows.append(_unavailable_window(days, "no_observed_ending_value"))
             continue
         windows.append(
             _compare_window(
@@ -503,6 +528,7 @@ def build_benchmark_estimate(
                 tickers,
                 model_error_per_180_days,
                 earliest_observed,
+                preloaded_closes=preloaded_closes,
             )
         )
     return BenchmarkEstimateResult(

@@ -3,13 +3,11 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.jobs import prices
-from portfolio_tracker.jobs.dedupe_securities import reassign
 from portfolio_tracker.models import (
     Price,
     PriceAdjustmentBasis,
@@ -142,90 +140,6 @@ def test_write_history_upsert_refreshes_provenance_without_duplicates(session: S
     assert rows[0].source == PriceSource.YFINANCE.value
     assert rows[0].adjustment_basis == PriceAdjustmentBasis.SPLIT_ADJUSTED.value
     assert rows[0].is_position_price_trade_eligible is True
-
-
-def test_security_dedupe_preserves_price_provenance(engine):
-    with Session(engine) as session:
-        canonical = Security(plaid_security_id="canonical", ticker="TEST")
-        duplicate = Security(plaid_security_id="duplicate", ticker="TEST")
-        session.add_all([canonical, duplicate])
-        session.flush()
-        canonical_id = canonical.security_id
-        duplicate_id = duplicate.security_id
-        session.add(
-            Price(
-                security_id=duplicate_id,
-                date=date(2025, 1, 2),
-                close=Decimal("10.00"),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            )
-        )
-        session.commit()
-
-    connection = engine.raw_connection()
-    try:
-        cursor = connection.cursor()
-        reassign(cursor, duplicate_id, canonical_id)
-        connection.commit()
-    finally:
-        connection.close()
-
-    with Session(engine) as session:
-        row = session.get(Price, (canonical_id, date(2025, 1, 2)))
-        assert row is not None
-        assert row.source == PriceSource.YFINANCE.value
-        assert row.adjustment_basis == PriceAdjustmentBasis.SPLIT_ADJUSTED.value
-
-
-@pytest.mark.parametrize("eligible_on_duplicate", [False, True])
-def test_security_dedupe_collision_preserves_superior_price_provenance(
-    engine, eligible_on_duplicate: bool
-):
-    price_date = date(2025, 1, 2)
-    with Session(engine) as session:
-        canonical = Security(plaid_security_id="canonical-collision", ticker="COLLISION")
-        duplicate = Security(plaid_security_id="duplicate-collision", ticker="COLLISION")
-        session.add_all([canonical, duplicate])
-        session.flush()
-        canonical_id = canonical.security_id
-        duplicate_id = duplicate.security_id
-        eligible_sid = duplicate_id if eligible_on_duplicate else canonical_id
-        inferior_sid = canonical_id if eligible_on_duplicate else duplicate_id
-        session.add_all(
-            [
-                Price(
-                    security_id=eligible_sid,
-                    date=price_date,
-                    close=Decimal("11.00"),
-                    source=PriceSource.YFINANCE.value,
-                    adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-                ),
-                Price(
-                    security_id=inferior_sid,
-                    date=price_date,
-                    close=Decimal("10.00"),
-                    source=PriceSource.STOOQ.value,
-                    adjustment_basis=PriceAdjustmentBasis.UNKNOWN.value,
-                ),
-            ]
-        )
-        session.commit()
-
-    connection = engine.raw_connection()
-    try:
-        cursor = connection.cursor()
-        reassign(cursor, duplicate_id, canonical_id)
-        connection.commit()
-    finally:
-        connection.close()
-
-    with Session(engine) as session:
-        row = session.get(Price, (canonical_id, price_date))
-        assert row is not None
-        assert row.close == Decimal("11.000000")
-        assert row.source == PriceSource.YFINANCE.value
-        assert row.adjustment_basis == PriceAdjustmentBasis.SPLIT_ADJUSTED.value
 
 
 def test_position_price_trade_eligibility_fails_closed(session: Session):

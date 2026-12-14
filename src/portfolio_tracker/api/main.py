@@ -24,6 +24,7 @@ from portfolio_tracker.api.routes import (
     v1,
 )
 from portfolio_tracker.config import get_settings
+from portfolio_tracker.provider_delivery import ProviderDeliveryError
 from portfolio_tracker.services.v1_history import InvalidCursorError
 
 # Legacy consumer endpoints superseded by /api/v1 (provider PRD Phase 2:
@@ -34,17 +35,8 @@ DEPRECATED_PATHS: dict[str, str] = {
     "/api/portfolio/holdings": "/api/v1/portfolio-snapshot",
     "/api/portfolio/transactions": "/api/v1/transactions",
     "/api/portfolio/positioning": "/api/v1/analytics/positioning",
-    "/api/portfolio/performance": "/api/v1/analytics/performance",
-    "/api/portfolio/position-alpha": "/api/v1/analytics/position-performance",
-    "/api/portfolio/beta": "/api/v1/analytics/risk",
-    "/api/portfolio/drawdown": "/api/v1/analytics/risk",
-    "/api/portfolio/exit-quality": "/api/v1/analytics/exit-quality",
     "/api/portfolio/data-quality": "/api/v1/data-quality",
-    "/api/portfolio/cashflow-audit": "/api/v1/cash-flows",
     "/api/plaid/items": "/api/v1/accounts",
-    "/api/portfolio/holdings/by-account": "/api/v1/portfolio/positions",
-    "/api/portfolio/after-tax": "/api/v1/analytics/after-tax",
-    "/api/portfolio/brinson": "/api/v1/analytics/attribution",
 }
 
 
@@ -90,6 +82,12 @@ def create_app() -> FastAPI:
                 }
             },
         )
+
+    @app.exception_handler(ProviderDeliveryError)
+    def provider_delivery_error_handler(  # pyright: ignore[reportUnusedFunction]
+        _request: Request, exc: ProviderDeliveryError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.middleware("http")
     async def deprecation_headers(  # pyright: ignore[reportUnusedFunction]

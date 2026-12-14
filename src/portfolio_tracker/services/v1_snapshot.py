@@ -26,20 +26,25 @@ from portfolio_tracker.api.routes.portfolio import (
     _latest_holding_rows,  # pyright: ignore[reportPrivateUsage]
     _load_cost_basis_overrides,  # pyright: ignore[reportPrivateUsage]
 )
+from portfolio_tracker.models import Account, HoldingSnapshot, Security
 from portfolio_tracker.schemas import PositioningOut
 from portfolio_tracker.services import positioning as positioning_service
 from portfolio_tracker.services.positioning import AssetType, classify_asset_type
 from portfolio_tracker.services.positions_v1 import (
+    PositionsV1Result,
     PositionV1,
     build_positions_result,
     tax_treatment,
 )
-from portfolio_tracker.services.v1_accounts import AccountV1, build_accounts_result
+from portfolio_tracker.services.v1_accounts import (
+    AccountV1,
+    accounts_envelope,
+    build_accounts_result,
+)
 from portfolio_tracker.services.v1_common import (
     W_CALCULATION_UNAVAILABLE,
     V1Meta,
     V1Warning,
-    build_meta,
 )
 
 EQUITY_FRACTION_METHODOLOGY = "equity_fraction.cash_equivalent"
@@ -53,6 +58,8 @@ _CASH_POLICY = (
 )
 
 _FRACTION_QUANT = Decimal("0.000001")
+
+_HoldingRows = list[tuple[HoldingSnapshot, Account, Security]]
 
 
 class EquityFractionV1(BaseModel):
@@ -89,6 +96,23 @@ class PortfolioSnapshotV1(BaseModel):
     equity_fraction: EquityFractionV1
 
 
+def build_positions(session: Session, rows: _HoldingRows | None = None) -> PositionsV1Result:
+    """Consolidated positions over the latest holdings snapshot.
+
+    ``rows`` lets a caller that already loaded the latest holding rows reuse
+    them. Returns an empty-but-valid payload when there are no active holdings.
+    """
+    if rows is None:
+        rows = _latest_holding_rows(session)
+    if not rows:
+        return build_positions_result(None, [], {})
+    snapshot_date = rows[0][0].snapshot_date
+    consolidated = _consolidate_holdings(snapshot_date, rows, _load_cost_basis_overrides(session))
+    # account_id → five-way tax treatment, from the Account type/subtype on each row.
+    account_tax = {a.account_id: tax_treatment(a.type, a.subtype, a.name) for _, a, _ in rows}
+    return build_positions_result(snapshot_date, consolidated, account_tax)
+
+
 def build_equity_fraction(
     session: Session,
     *,
@@ -96,9 +120,15 @@ def build_equity_fraction(
     coverage_excluded: list[int],
     is_partial: bool,
     is_stale: bool,
+    rows: _HoldingRows | None = None,
 ) -> EquityFractionV1:
-    """Compute the deterministic equity fraction over the latest snapshot."""
-    rows = _latest_holding_rows(session)
+    """Compute the deterministic equity fraction over the latest snapshot.
+
+    ``rows`` lets a caller that already loaded the latest holding rows reuse
+    them.
+    """
+    if rows is None:
+        rows = _latest_holding_rows(session)
     snapshot_date = rows[0][0].snapshot_date if rows else None
     equity = Decimal(0)
     total = Decimal(0)
@@ -149,25 +179,11 @@ def build_portfolio_snapshot(
     coverage = accounts_result.meta.account_coverage
 
     rows = _latest_holding_rows(session)
-    overrides = _load_cost_basis_overrides(session)
-    snapshot_date: date | None
-    if rows:
-        snapshot_date = rows[0][0].snapshot_date
-        consolidated = _consolidate_holdings(snapshot_date, rows, overrides)
-    else:
-        snapshot_date = None
-        consolidated = []
-    account_tax = {
-        (account.account_id): tax_treatment(account.type, account.subtype, account.name)
-        for _h, account, _s in rows
-    }
-    positions_result = build_positions_result(snapshot_date, consolidated, account_tax)
+    positions_result = build_positions(session, rows)
 
-    meta = build_meta(
-        as_of=snapshot_date,
-        source_providers=accounts_result.meta.source_providers,
-        coverage=coverage,
-        last_successful_sync_at=accounts_result.meta.last_successful_sync_at,
+    meta = accounts_envelope(
+        accounts_result,
+        as_of=positions_result.snapshot_date,
         warnings=[w for w in accounts_result.meta.warnings if w.code not in ("NO_DATA",)],
         links={
             "accounts": "/api/v1/accounts",
@@ -186,6 +202,7 @@ def build_portfolio_snapshot(
         coverage_excluded=coverage.excluded_account_ids,
         is_partial=meta.is_partial,
         is_stale=meta.is_stale,
+        rows=rows,
     )
     return PortfolioSnapshotV1(
         meta=meta,
@@ -225,12 +242,9 @@ def build_positioning_v1(
         is_partial=accounts_result.meta.is_partial,
         is_stale=accounts_result.meta.is_stale,
     )
-    meta = build_meta(
+    meta = accounts_envelope(
+        accounts_result,
         as_of=accounts_result.meta.as_of,
-        source_providers=accounts_result.meta.source_providers,
-        coverage=coverage,
-        last_successful_sync_at=accounts_result.meta.last_successful_sync_at,
-        warnings=[],
         links={
             "accounts": "/api/v1/accounts",
             "portfolio_snapshot": "/api/v1/portfolio-snapshot",

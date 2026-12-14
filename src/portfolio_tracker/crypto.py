@@ -11,13 +11,20 @@ The key lives in `.env` (gitignored). Losing it means re-linking every Item.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from cryptography.fernet import Fernet
 
 from portfolio_tracker.config import get_settings
 
 
+@lru_cache(maxsize=4)
+def _cipher_for_key(fernet_key: str) -> Fernet:
+    return Fernet(fernet_key.encode("utf-8"))
+
+
 def _cipher() -> Fernet:
-    return Fernet(get_settings().fernet_key.encode("utf-8"))
+    return _cipher_for_key(get_settings().fernet_key)
 
 
 def encrypt_token(plaintext: str) -> str:

@@ -43,8 +43,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import cache, lru_cache
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -71,6 +72,8 @@ from portfolio_tracker.schemas import (
     PerformanceSeries,
 )
 from portfolio_tracker.services import external_flow_ledger
+from portfolio_tracker.services._price_series import SortedPriceSeries
+from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.account_valuations import (
     stored_account_valuation_observation_payload,
 )
@@ -167,14 +170,25 @@ def _complete_portfolio_observation_dates(session: Session) -> set[date]:
     retains that temporal limitation separately.
     """
     all_accounts = performance_account_ids(session, date.min, date.max)
-    account_valuations = _complete_account_valuations_by_date(
-        session, date.min, date.max, account_ids=all_accounts
+    snapshot_dates, valuation_dates = _complete_observation_dates(
+        session, date.min, date.max, all_accounts
     )
-    snapshot_candidates = _snapshot_dates(session, date.min, date.max, account_ids=all_accounts)
+    return set(snapshot_dates | valuation_dates)
+
+
+def _complete_observation_dates(
+    session: Session, start_date: date, end_date: date, account_ids: frozenset[int]
+) -> tuple[frozenset[date], frozenset[date]]:
+    """Complete holdings-snapshot dates and complete whole-account valuation dates."""
     snapshot_dates = _complete_snapshot_dates(
-        session, snapshot_candidates, account_ids=all_accounts
+        session,
+        _snapshot_dates(session, start_date, end_date, account_ids=account_ids),
+        account_ids=account_ids,
     )
-    return set(snapshot_dates) | set(account_valuations)
+    account_valuations = _complete_account_valuations_by_date(
+        session, start_date, end_date, account_ids=account_ids
+    )
+    return snapshot_dates, frozenset(account_valuations)
 
 
 def _latest_flow_covered_observation_date(session: Session) -> date | None:
@@ -221,15 +235,9 @@ def resolve_performance_window(
     """
     resolved_end = end_date or _latest_flow_covered_observation_date(session) or date.today()
     account_ids = performance_account_ids(session, date.min, resolved_end)
-    snapshot_candidates = _snapshot_dates(session, date.min, resolved_end, account_ids=account_ids)
-    complete_snapshots = _complete_snapshot_dates(
-        session, snapshot_candidates, account_ids=account_ids
+    snapshot_dates, valuation_dates = _complete_observation_dates(
+        session, date.min, resolved_end, account_ids
     )
-    account_valuations = _complete_account_valuations_by_date(
-        session, date.min, resolved_end, account_ids=account_ids
-    )
-    snapshot_dates = set(complete_snapshots)
-    valuation_dates = set(account_valuations)
 
     if start_date is not None:
         if end_date is not None:
@@ -273,50 +281,6 @@ def resolve_performance_window(
 
     return resolved_end - timedelta(days=365), resolved_end
 
-
-# `transfer` is Plaid's catch-all for asset movements. EXTERNAL transfers
-# (ACATS in/out, ACH deposits, wires) are TWR cashflow. INTERNAL transfers
-# (option assignments, account-to-account moves within the same login) are
-# NOT — they're position rearrangements that don't change the user's basis.
-# Plaid signals the difference via `subtype`.
-_INTERNAL_TRANSFER_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "assignment",  # option exercise / assignment
-        "exercise",
-        "merger",
-        "spin off",
-        "split",
-        "stock distribution",
-    }
-)
-
-# `cash` subtypes that represent EXTERNAL flows INTO the portfolio.
-# Direction is determined by the subtype NAME, not Plaid's `amount` sign —
-# different brokers report contribution/deposit signs inconsistently
-# (some from the cash account's perspective, some from the investor's).
-_INFLOW_CASH_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "deposit",
-        "contribution",
-        "rollover",
-        "wire",
-        "ach",
-    }
-)
-
-# `cash` subtypes that represent EXTERNAL flows OUT of the portfolio.
-_OUTFLOW_CASH_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "withdrawal",
-    }
-)
-
-# `cash` subtype that's ambiguous in direction — fall back to Plaid's sign.
-_AMBIGUOUS_CASH_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "transfer",
-    }
-)
 
 # `cash`-typed subtypes that **change share quantities** without a real cash
 # flow. SnapTrade emits these instead of TRANSFER for ACATS in/out, option
@@ -367,6 +331,8 @@ def compute_performance_series(
     end_date: date,
     reserve_amount: Decimal = Decimal(0),
     exclude_index_etfs: bool = False,
+    *,
+    include_benchmarks: bool = True,
 ) -> PerformanceSeries:
     """Build a money-flow-matched return series for [start_date, end_date].
 
@@ -459,41 +425,33 @@ def compute_performance_series(
     ):
         boundary_reason_codes.add(_POLICY_BENCHMARK_PRICE_UNAVAILABLE)
 
-    has_valuation_boundary_failure = (
-        start_date >= end_date
-        or not daily_value
-        or start_date not in daily_value
-        or end_date not in daily_value
-        or not _is_observed_value(ending_provenance)
-        or bool(value_assessment.calculation_reason_codes)
-    )
-    if has_valuation_boundary_failure:
+    def series(
+        *,
+        calculation_status: Literal["available", "unavailable"],
+        reconstruction_certification: Literal[
+            "observed_certified", "source_provisional", "modeled_provisional", "unavailable"
+        ],
+        calculation_reason_codes: list[str],
+        base_value: Decimal,
+        points: list[PerformancePoint],
+        net_external_cashflow_in: Decimal | None,
+        backfill_start_unreliable: bool,
+        equation_receipt: PerformanceEquationReceipt | None,
+    ) -> PerformanceSeries:
         return PerformanceSeries(
             methodology="performance.modified_dietz",
             methodology_version="2",
-            calculation_status="unavailable",
-            reconstruction_certification="unavailable",
-            calculation_reason_codes=sorted(boundary_reason_codes),
+            calculation_status=calculation_status,
+            reconstruction_certification=reconstruction_certification,
+            calculation_reason_codes=calculation_reason_codes,
             start_date=start_date,
             end_date=end_date,
-            base_value=daily_value.get(start_date, Decimal(0)),
-            points=[
-                PerformancePoint(
-                    date=current_date,
-                    portfolio_value=daily_value[current_date],
-                    portfolio_return_pct=None,
-                    spy_return_pct=None,
-                    qqq_return_pct=None,
-                    policy_return_pct=None,
-                    spy_equivalent_value=None,
-                    qqq_equivalent_value=None,
-                    policy_equivalent_value=None,
-                )
-                for current_date in sorted(daily_value)
-            ],
+            base_value=base_value,
+            points=points,
             earliest_observed_date=_earliest_observed_date(session, start_date, end_date),
-            net_external_cashflow_in=None,
-            backfill_start_unreliable=(not _is_observed_value(opening_provenance)),
+            net_external_cashflow_in=net_external_cashflow_in,
+            source_coverage=source_coverage_read,
+            backfill_start_unreliable=backfill_start_unreliable,
             opening_value_provenance=opening_provenance,
             ending_value_provenance=ending_provenance,
             opening_valuation_observation_keys=list(
@@ -503,8 +461,27 @@ def compute_performance_series(
                 value_assessment.observation_keys.get(end_date, ())
             ),
             valuation_account_ids=list(value_assessment.valuation_account_ids),
+            equation_receipt=equation_receipt,
+        )
+
+    has_valuation_boundary_failure = (
+        start_date >= end_date
+        or not daily_value
+        or start_date not in daily_value
+        or end_date not in daily_value
+        or not _is_observed_value(ending_provenance)
+        or bool(value_assessment.calculation_reason_codes)
+    )
+    if has_valuation_boundary_failure:
+        return series(
+            calculation_status="unavailable",
+            reconstruction_certification="unavailable",
+            calculation_reason_codes=sorted(boundary_reason_codes),
+            base_value=daily_value.get(start_date, Decimal(0)),
+            points=_unavailable_points(daily_value, sorted(daily_value)),
+            net_external_cashflow_in=None,
+            backfill_start_unreliable=(not _is_observed_value(opening_provenance)),
             equation_receipt=None,
-            source_coverage=source_coverage_read,
         )
 
     sorted_dates = sorted(daily_value.keys())
@@ -565,107 +542,70 @@ def compute_performance_series(
         calculation_reason_codes.add(_POLICY_BENCHMARK_PRICE_UNAVAILABLE)
     if not source_coverage.is_complete:
         calculation_reason_codes.add(_EXTERNAL_FLOW_SOURCE_COVERAGE_INCOMPLETE)
-    if (
-        not cashflow_assessment.calculation_reason_codes
-        and not modified_dietz_denominators_are_positive(
-            sorted_dates, daily_cashflow, base_value_adj
-        )
-    ):
-        calculation_reason_codes.add(_NONPOSITIVE_DIETZ_DENOMINATOR)
+    dietz_state: dict[date, tuple[Decimal, Decimal]] | None = None
+    if not cashflow_assessment.calculation_reason_codes:
+        dietz_state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value_adj)
+        if base_value_adj <= 0 or any(denom <= 0 for _, denom in dietz_state.values()):
+            calculation_reason_codes.add(_NONPOSITIVE_DIETZ_DENOMINATOR)
 
     spy_equivalent = (
         _money_flow_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series.get("SPY", {})
         )
-        if spy_price_inputs is not None
+        if include_benchmarks and spy_price_inputs is not None
         else {}
     )
     qqq_equivalent = (
         _money_flow_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series.get("QQQ", {})
         )
-        if qqq_price_inputs is not None
+        if include_benchmarks and qqq_price_inputs is not None
         else {}
     )
     policy_equivalent = (
         _policy_matched_value(
             sorted_dates, base_value_adj, daily_cashflow, benchmark_series, policy_weights
         )
-        if policy_weights and not (required_policy_tickers - set(policy_price_inputs))
+        if include_benchmarks
+        and policy_weights
+        and not (required_policy_tickers - set(policy_price_inputs))
         else {}
     )
 
+    backfill_start_unreliable = not _is_observed_value(
+        opening_provenance
+    ) or _is_start_value_unreliable(base_value, end_value)
     if calculation_reason_codes:
-        points = [
-            PerformancePoint(
-                date=current_date,
-                portfolio_value=daily_value_adj[current_date],
-                portfolio_return_pct=None,
-                spy_return_pct=None,
-                qqq_return_pct=None,
-                policy_return_pct=None,
-                spy_equivalent_value=None,
-                qqq_equivalent_value=None,
-                policy_equivalent_value=None,
-            )
-            for current_date in sorted_dates
-        ]
-        return PerformanceSeries(
-            methodology="performance.modified_dietz",
-            methodology_version="2",
+        return series(
             calculation_status="unavailable",
             reconstruction_certification="unavailable",
             calculation_reason_codes=sorted(
                 calculation_reason_codes | set(value_assessment.certification_reason_codes)
             ),
-            start_date=start_date,
-            end_date=end_date,
             base_value=base_value_adj,
-            points=points,
-            earliest_observed_date=_earliest_observed_date(session, start_date, end_date),
+            points=_unavailable_points(daily_value_adj, sorted_dates),
             net_external_cashflow_in=None,
-            source_coverage=source_coverage_read,
-            backfill_start_unreliable=(
-                not _is_observed_value(opening_provenance)
-                or _is_start_value_unreliable(base_value, end_value)
-            ),
-            opening_value_provenance=(
-                opening_provenance
-                if opening_provenance
-                in {_OBSERVED_VALUE, _ACCOUNT_VALUATION_OBSERVED, _MODELED_VALUE}
-                else None
-            ),
-            ending_value_provenance=(
-                ending_provenance
-                if ending_provenance
-                in {_OBSERVED_VALUE, _ACCOUNT_VALUATION_OBSERVED, _MODELED_VALUE}
-                else None
-            ),
-            opening_valuation_observation_keys=list(
-                value_assessment.observation_keys.get(start_date, ())
-            ),
-            ending_valuation_observation_keys=list(
-                value_assessment.observation_keys.get(end_date, ())
-            ),
-            valuation_account_ids=list(value_assessment.valuation_account_ids),
+            backfill_start_unreliable=backfill_start_unreliable,
             equation_receipt=None,
         )
 
-    portfolio_returns = modified_dietz_series(
-        sorted_dates, daily_value_adj, daily_cashflow, base_value_adj
+    if dietz_state is None:
+        dietz_state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value_adj)
+    portfolio_returns = _modified_dietz_from_state(
+        sorted_dates, daily_value_adj, base_value_adj, dietz_state
     )
     spy_returns = (
-        modified_dietz_series(sorted_dates, spy_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, spy_equivalent, base_value_adj, dietz_state)
         if spy_equivalent
         else {}
     )
     qqq_returns = (
-        modified_dietz_series(sorted_dates, qqq_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, qqq_equivalent, base_value_adj, dietz_state)
         if qqq_equivalent
         else {}
     )
     policy_returns = (
-        modified_dietz_series(sorted_dates, policy_equivalent, daily_cashflow, base_value_adj)
+        _modified_dietz_from_state(sorted_dates, policy_equivalent, base_value_adj, dietz_state)
         if policy_equivalent
         else {}
     )
@@ -688,28 +628,32 @@ def compute_performance_series(
 
     assert spy_price_inputs is not None
     assert qqq_price_inputs is not None
-    equation_receipt = _build_equation_receipt(
-        start_date=start_date,
-        end_date=end_date,
-        sorted_dates=sorted_dates,
-        daily_value=daily_value_adj,
-        daily_cashflow=daily_cashflow,
-        base_value=base_value_adj,
-        portfolio_return_pct=portfolio_returns[end_date],
-        spy_equivalent=spy_equivalent,
-        spy_return_pct=spy_returns[end_date],
-        spy_price_inputs=spy_price_inputs,
-        qqq_equivalent=qqq_equivalent,
-        qqq_return_pct=qqq_returns[end_date],
-        qqq_price_inputs=qqq_price_inputs,
-        policy_equivalent=policy_equivalent,
-        policy_return_pct=policy_returns.get(end_date),
-        policy_price_inputs=policy_price_inputs,
-        cashflow_assessment=cashflow_assessment,
-        valuation_observation_keys=value_assessment.observation_keys,
-        benchmark_return_basis=benchmark_return_basis,
-        reserve=reserve,
-        exclude_index_etfs=exclude_index_etfs,
+    equation_receipt = (
+        _build_equation_receipt(
+            start_date=start_date,
+            end_date=end_date,
+            sorted_dates=sorted_dates,
+            daily_value=daily_value_adj,
+            daily_cashflow=daily_cashflow,
+            base_value=base_value_adj,
+            portfolio_return_pct=portfolio_returns[end_date],
+            spy_equivalent=spy_equivalent,
+            spy_return_pct=spy_returns[end_date],
+            spy_price_inputs=spy_price_inputs,
+            qqq_equivalent=qqq_equivalent,
+            qqq_return_pct=qqq_returns[end_date],
+            qqq_price_inputs=qqq_price_inputs,
+            policy_equivalent=policy_equivalent,
+            policy_return_pct=policy_returns.get(end_date),
+            policy_price_inputs=policy_price_inputs,
+            cashflow_assessment=cashflow_assessment,
+            valuation_observation_keys=value_assessment.observation_keys,
+            benchmark_return_basis=benchmark_return_basis,
+            reserve=reserve,
+            exclude_index_etfs=exclude_index_etfs,
+        )
+        if include_benchmarks
+        else None
     )
 
     opening_is_observed = _is_observed_value(opening_provenance)
@@ -718,38 +662,41 @@ def compute_performance_series(
         certification_reason_codes.add(_BROKER_ARCHIVE_COVERAGE_NOT_COMPLETE)
     if cashflow_assessment.rule_resolutions:
         certification_reason_codes.add(_PROVIDER_CLASSIFICATION_RULE_RESOLVED)
-    reconstruction_certification = (
+    reconstruction_certification: Literal[
+        "observed_certified", "source_provisional", "modeled_provisional"
+    ] = (
         "modeled_provisional"
         if not opening_is_observed
         else ("observed_certified" if not certification_reason_codes else "source_provisional")
     )
-    calculation_reason_codes = sorted(certification_reason_codes)
-    return PerformanceSeries(
-        methodology="performance.modified_dietz",
-        methodology_version="2",
+    return series(
         calculation_status="available",
         reconstruction_certification=reconstruction_certification,
-        calculation_reason_codes=calculation_reason_codes,
-        start_date=start_date,
-        end_date=end_date,
+        calculation_reason_codes=sorted(certification_reason_codes),
         base_value=base_value_adj,
         points=points,
-        earliest_observed_date=_earliest_observed_date(session, start_date, end_date),
         net_external_cashflow_in=sum(daily_cashflow.values(), Decimal(0)),
-        source_coverage=source_coverage_read,
-        backfill_start_unreliable=(
-            not _is_observed_value(opening_provenance)
-            or _is_start_value_unreliable(base_value, end_value)
-        ),
-        opening_value_provenance=opening_provenance,
-        ending_value_provenance=ending_provenance,
-        opening_valuation_observation_keys=list(
-            value_assessment.observation_keys.get(start_date, ())
-        ),
-        ending_valuation_observation_keys=list(value_assessment.observation_keys.get(end_date, ())),
-        valuation_account_ids=list(value_assessment.valuation_account_ids),
+        backfill_start_unreliable=backfill_start_unreliable,
         equation_receipt=equation_receipt,
     )
+
+
+def _unavailable_points(values: dict[date, Decimal], dates: list[date]) -> list[PerformancePoint]:
+    """One point per date that carries the value and no return figures."""
+    return [
+        PerformancePoint(
+            date=current_date,
+            portfolio_value=values[current_date],
+            portfolio_return_pct=None,
+            spy_return_pct=None,
+            qqq_return_pct=None,
+            policy_return_pct=None,
+            spy_equivalent_value=None,
+            qqq_equivalent_value=None,
+            policy_equivalent_value=None,
+        )
+        for current_date in dates
+    ]
 
 
 def _stable_input_id(namespace: str, rows: Iterable[tuple[object, ...]]) -> str:
@@ -865,7 +812,7 @@ def _build_equation_receipt(
     net_external_cashflow = sum(daily_cashflow.values(), Decimal(0))
     ending_value = daily_value[end_date]
     portfolio_gain = ending_value - base_value - net_external_cashflow
-    denominator = _modified_dietz_denominator_at(start_date, end_date, daily_cashflow, base_value)
+    denominator = modified_dietz_denominator_at(start_date, end_date, daily_cashflow, base_value)
     portfolio_value_input_id = _stable_input_id(
         "performance-portfolio-valuations",
         (
@@ -1213,16 +1160,22 @@ def _value_subset_with_prices(
         .all()
     )
     sec_meta: dict[int, Security] = {s.security_id: s for s in securities}
+    split_factors = load_split_factors(session, security_ids)
 
     price_rows = session.execute(
         select(Price.security_id, Price.date, Price.close)
         .where(Price.security_id.in_(security_ids))
+        .where(Price.position_price_trade_eligibility_clause())
+        .where(Price.close > 0)
         .where(Price.date >= start_date - timedelta(days=14))
         .where(Price.date <= end_date)
     ).all()
     price_lookup: dict[int, dict[date, Decimal]] = defaultdict(dict)
     for security_id, price_date, close in price_rows:
         price_lookup[security_id][price_date] = Decimal(close)
+    price_cursors = {
+        sid: SortedPriceSeries.from_mapping(series).cursor() for sid, series in price_lookup.items()
+    }
 
     totals: dict[date, Decimal] = {}
     for current_date in sorted(relevant_dates):
@@ -1233,10 +1186,12 @@ def _value_subset_with_prices(
             if sec is not None and sec.is_cash_equivalent:
                 total += quantity * Decimal(1)
                 continue
-            close = _last_known_price(price_lookup.get(security_id, {}), current_date)
-            if close is None:
+            cursor = price_cursors.get(security_id)
+            entry = cursor.advance_to(current_date) if cursor is not None else None
+            if entry is None:
                 continue
-            total += quantity * close
+            adjusted_qty = quantity * split_factors.factor_after(security_id, current_date)
+            total += adjusted_qty * entry[1]
         totals[current_date] = total
     return totals
 
@@ -1313,7 +1268,8 @@ def _policy_matched_value(
     start_date = sorted_dates[0]
 
     # Initial lot at start_date: split base_value across priceable tickers,
-    # renormalized to sum to 1.
+    # renormalized to sum to 1. Preserve lot-level summation order for exact
+    # 28-digit Decimal parity while hoisting today's benchmark price lookup once.
     initial_lot = _build_lot_renormalized(base_value, weights, benchmark_series, start_date)
     if not initial_lot:
         return {}
@@ -1336,11 +1292,14 @@ def _policy_matched_value(
             lots.append(cf_lot)
             cashflow_index += 1
 
-        # Value all lots at today's prices for every component.
+        prices_today = {
+            ticker: _benchmark_price(benchmark_series.get(ticker, {}), current_date)
+            for ticker in weights
+        }
         total = Decimal(0)
         for lot in lots:
             for ticker, qty in lot.items():
-                price_today = _benchmark_price(benchmark_series.get(ticker, {}), current_date)
+                price_today = prices_today.get(ticker)
                 if price_today is None:
                     continue
                 total += qty * price_today
@@ -1397,18 +1356,15 @@ def _money_flow_matched_value(
     if not sorted_dates:
         return {}
     start_date = sorted_dates[0]
-    if any(
-        _benchmark_price(benchmark_closes, current_date) is None for current_date in sorted_dates
-    ):
-        return {}
-    base_price = _benchmark_price(benchmark_closes, start_date)
-    if base_price is None:
-        return {}
+    valuation_prices: dict[date, Decimal] = {}
+    for current_date in sorted_dates:
+        price = _benchmark_price(benchmark_closes, current_date)
+        if price is None:
+            return {}
+        valuation_prices[current_date] = price
+    base_price = valuation_prices[start_date]
 
-    # Each "lot" in the synthetic portfolio: a quantity of benchmark shares
-    # purchased at the lot's date. Today's value = sum(qty * price_today).
-    initial_shares = base_value / base_price
-    lots: list[tuple[date, Decimal]] = [(start_date, initial_shares)]
+    total_shares = base_value / base_price
     cashflow_events = sorted(
         _cashflows_within_valuation_period(sorted_dates, daily_cashflow).items()
     )
@@ -1424,12 +1380,11 @@ def _money_flow_matched_value(
             cf_price = _benchmark_price(benchmark_closes, cashflow_date)
             if cf_price is None:
                 return {}
-            lots.append((cashflow_date, cf / cf_price))
+            total_shares += cf / cf_price
             cashflow_index += 1
         price_today = _benchmark_price(benchmark_closes, current_date)
         if price_today is None:
             continue
-        total_shares = sum((qty for _, qty in lots), Decimal(0))
         out[current_date] = total_shares * price_today
     return out
 
@@ -1455,57 +1410,72 @@ def _cashflows_within_valuation_period(
     }
 
 
-def modified_dietz_series(
+def _modified_dietz_window_state(
     sorted_dates: list[date],
-    daily_value: dict[date, Decimal],
     daily_cashflow: dict[date, Decimal],
     base_value: Decimal,
-) -> dict[date, Decimal]:
-    """Cumulative Modified Dietz return % at each date.
-
-    Standard formula:
-        R = (V_end - V_start - C_total) / (V_start + sum(C_i * w_i))
-    where w_i = (period_end - cashflow_date) / period_length. We compute it
-    cumulatively: at each `current_date`, treat that as the period end.
-
-    Returns Decimal 0 (not %) on the start date. End-of-day percentages
-    expressed as the multiplier × 100.
-    """
+) -> dict[date, tuple[Decimal, Decimal]]:
+    """Precompute exact per-date (cumulative_cf, denominator) once for all legs."""
     if not sorted_dates:
         return {}
-    out: dict[date, Decimal] = {sorted_dates[0]: Decimal(0)}
     start_date = sorted_dates[0]
-
     sorted_cashflows = sorted(
         ((d, c) for d, c in daily_cashflow.items() if c != 0 and d > start_date),
         key=lambda x: x[0],
     )
-
+    state: dict[date, tuple[Decimal, Decimal]] = {}
     for current_date in sorted_dates[1:]:
         period_days = (current_date - start_date).days
         if period_days <= 0:
-            out[current_date] = Decimal(0)
+            state[current_date] = (Decimal(0), Decimal(0))
             continue
-        v_now = daily_value.get(current_date)
-        if v_now is None:
-            continue
-
+        period_dec = Decimal(period_days)
         cumulative_cf = Decimal(0)
         weighted_cf = Decimal(0)
         for cf_date, cf_amount in sorted_cashflows:
             if cf_date > current_date:
                 break
             cumulative_cf += cf_amount
-            weight = Decimal((current_date - cf_date).days) / Decimal(period_days)
-            weighted_cf += cf_amount * weight
+            weighted_cf += cf_amount * (Decimal((current_date - cf_date).days) / period_dec)
+        state[current_date] = (cumulative_cf, base_value + weighted_cf)
+    return state
 
-        denominator = base_value + weighted_cf
+
+def _modified_dietz_from_state(
+    sorted_dates: list[date],
+    daily_value: dict[date, Decimal],
+    base_value: Decimal,
+    state: dict[date, tuple[Decimal, Decimal]],
+) -> dict[date, Decimal]:
+    if not sorted_dates:
+        return {}
+    out: dict[date, Decimal] = {sorted_dates[0]: Decimal(0)}
+    start_date = sorted_dates[0]
+    hundred = Decimal(100)
+    for current_date in sorted_dates[1:]:
+        if (current_date - start_date).days <= 0:
+            out[current_date] = Decimal(0)
+            continue
+        v_now = daily_value.get(current_date)
+        if v_now is None:
+            continue
+        cumulative_cf, denominator = state[current_date]
         if denominator <= 0:
             out[current_date] = Decimal(0)
             continue
-        numerator = v_now - base_value - cumulative_cf
-        out[current_date] = (numerator / denominator) * Decimal(100)
+        out[current_date] = ((v_now - base_value - cumulative_cf) / denominator) * hundred
     return out
+
+
+def modified_dietz_series(
+    sorted_dates: list[date],
+    daily_value: dict[date, Decimal],
+    daily_cashflow: dict[date, Decimal],
+    base_value: Decimal,
+) -> dict[date, Decimal]:
+    """Cumulative Modified Dietz return % at each date."""
+    state = _modified_dietz_window_state(sorted_dates, daily_cashflow, base_value)
+    return _modified_dietz_from_state(sorted_dates, daily_value, base_value, state)
 
 
 def modified_dietz_denominators_are_positive(
@@ -1517,20 +1487,13 @@ def modified_dietz_denominators_are_positive(
     if not sorted_dates or base_value <= 0:
         return False
     start_date = sorted_dates[0]
-    cashflows = sorted(
-        ((d, c) for d, c in daily_cashflow.items() if c != 0 and d > start_date),
-        key=lambda item: item[0],
+    return all(
+        modified_dietz_denominator_at(start_date, current_date, daily_cashflow, base_value) > 0
+        for current_date in sorted_dates[1:]
     )
-    for current_date in sorted_dates[1:]:
-        if (
-            _modified_dietz_denominator_at(start_date, current_date, dict(cashflows), base_value)
-            <= 0
-        ):
-            return False
-    return True
 
 
-def _modified_dietz_denominator_at(
+def modified_dietz_denominator_at(
     start_date: date,
     end_date: date,
     daily_cashflow: dict[date, Decimal],
@@ -1551,11 +1514,6 @@ def _modified_dietz_denominator_at(
     return base_value + weighted_cashflow
 
 
-# Backward-compatible private name for older internal callers and focused unit
-# tests. New cross-service consumers use the public pure-math helper above.
-_modified_dietz_series = modified_dietz_series
-
-
 def _earliest_observed_date(session: Session, start_date: date, end_date: date) -> date | None:
     """First date in the window with complete valued-account snapshots.
 
@@ -1564,15 +1522,10 @@ def _earliest_observed_date(session: Session, start_date: date, end_date: date) 
     full-book snapshot lives in the window.
     """
     account_ids = performance_account_ids(session, start_date, end_date)
-    complete_snapshots = _complete_snapshot_dates(
-        session,
-        _snapshot_dates(session, start_date, end_date, account_ids=account_ids),
-        account_ids=account_ids,
+    snapshot_dates, valuation_dates = _complete_observation_dates(
+        session, start_date, end_date, account_ids
     )
-    complete_account_valuations = _complete_account_valuations_by_date(
-        session, start_date, end_date, account_ids=account_ids
-    )
-    complete = set(complete_snapshots) | set(complete_account_valuations)
+    complete = snapshot_dates | valuation_dates
     return min(complete) if complete else None
 
 
@@ -1644,311 +1597,11 @@ def _daily_external_cashflow_assessment(
     )
 
 
-def _legacy_daily_external_cashflow_assessment(  # pyright: ignore[reportUnusedFunction]
-    session: Session, start_date: date, end_date: date
-) -> _CashflowAssessment:
-    """Sum signed external cashflows per day (positive = INTO portfolio).
-
-    Direction handling:
-      * For unambiguously-named `cash` subtypes (`contribution`, `deposit`,
-        `withdrawal`), the NAME determines direction and we use abs(amount).
-        Brokers report the `amount` sign inconsistently for these — some
-        from the cash account's perspective, some from the investor's.
-      * For ambiguous subtypes (`cash/transfer` and the bare `transfer`
-        type), we trust Plaid's standard sign convention: negative amount
-        = cash going INTO the account = inflow, so cashflow_in = -amount.
-    """
-    accts = valued_account_ids(session)
-    if not accts:
-        return _CashflowAssessment(cashflows={}, calculation_reason_codes=())
-    rows = session.execute(
-        select(
-            InvestmentTransaction.plaid_investment_transaction_id,
-            InvestmentTransaction.date,
-            InvestmentTransaction.amount,
-            InvestmentTransaction.type,
-            InvestmentTransaction.subtype,
-            InvestmentTransaction.name,
-        )
-        .where(InvestmentTransaction.date >= start_date)
-        .where(InvestmentTransaction.date <= end_date)
-        .where(InvestmentTransaction.account_id.in_(accts))
-    ).all()
-
-    overrides = _load_transaction_overrides(session)
-    totals: dict[date, Decimal] = defaultdict(lambda: Decimal(0))
-    for tx_id, tx_date, amount, tx_type, tx_subtype, tx_name in rows:
-        cashflow_in = _signed_cashflow(
-            tx_type,
-            tx_subtype,
-            Decimal(amount),
-            override=overrides.get(tx_id),
-            name=tx_name,
-        )
-        if cashflow_in == 0:
-            continue
-        totals[tx_date] += cashflow_in
-
-    # Plus: net dollar value of share-side ACATS in/out events that have
-    # no matching counter-event in our linked accounts. SnapTrade emits
-    # `cash/external_asset_transfer_in/out` with amount=$0 (the
-    # counterparty doesn't tell us a USD value), so we have to compute
-    # it ourselves at the close price on the transfer date. We then
-    # treat the net as an external cashflow for TWR purposes — same
-    # as a deposit / withdrawal — because from our portfolio's frame of
-    # reference, value entered or left without a market gain/loss.
-    #
-    # Matching logic: an in/out pair with same (date, ticker, abs(qty))
-    # netted to zero means an internal move between two of the user's
-    # linked accounts; we skip those. Anything left over is a true
-    # external flow.
-    transfer_assessment = _assess_share_transfer_external_cashflows(
-        session, start_date, end_date, accts
-    )
-    for d, c in transfer_assessment.cashflows.items():
-        totals[d] = totals.get(d, Decimal(0)) + c
-
-    return _CashflowAssessment(
-        cashflows=dict(totals),
-        calculation_reason_codes=transfer_assessment.calculation_reason_codes,
-    )
-
-
 def _daily_external_cashflows(  # pyright: ignore[reportUnusedFunction]
     session: Session, start_date: date, end_date: date
 ) -> dict[date, Decimal]:
     """Compatibility/raw-fact view of all deterministically known cashflows."""
     return _daily_external_cashflow_assessment(session, start_date, end_date).cashflows
-
-
-def _share_transfer_external_cashflows(  # pyright: ignore[reportUnusedFunction]
-    session: Session,
-    start_date: date,
-    end_date: date,
-    accts: frozenset[int],
-) -> dict[date, Decimal]:
-    """Compatibility view of deterministically valued in-kind cashflows."""
-    return _assess_share_transfer_external_cashflows(session, start_date, end_date, accts).cashflows
-
-
-def _assess_share_transfer_external_cashflows(
-    session: Session,
-    start_date: date,
-    end_date: date,
-    accts: frozenset[int],
-) -> _CashflowAssessment:
-    """Net dollar-valued cashflow from unmatched share-side ACATS events.
-
-    For each (date, normalized ticker), sum split-normalized quantities for
-    zero-dollar plain TRANSFER rows and `cash/external_asset_transfer_*`
-    events. Net != 0 means shares crossed the tracked portfolio boundary.
-
-    We value at close price on the transfer date and contribute the
-    signed dollar to the cashflow series:
-      net_qty > 0 (more in than out) → inflow → cf += +value
-      net_qty < 0 (more out than in) → outflow → cf += -value
-    """
-    transactions = list(
-        session.execute(
-            select(InvestmentTransaction)
-            .where(InvestmentTransaction.date >= start_date)
-            .where(InvestmentTransaction.date <= end_date)
-            .where(InvestmentTransaction.account_id.in_(accts))
-        )
-        .scalars()
-        .all()
-    )
-    overrides = _load_transaction_overrides(session)
-    candidates: list[tuple[InvestmentTransaction, Decimal]] = []
-    reasons: set[str] = set()
-    for tx in transactions:
-        quantity = Decimal(tx.quantity or 0)
-        if quantity == 0:
-            continue
-        subtype = (tx.subtype or "").lower().strip()
-        is_external_cash_transfer = tx.type == InvestmentTransactionType.CASH.value and subtype in {
-            "external_asset_transfer_in",
-            "external_asset_transfer_out",
-        }
-        is_zero_amount_plain_transfer = (
-            tx.type == InvestmentTransactionType.TRANSFER.value
-            and Decimal(tx.amount or 0) == 0
-            and subtype not in _INTERNAL_TRANSFER_SUBTYPES
-        )
-        if not is_external_cash_transfer and not is_zero_amount_plain_transfer:
-            continue
-
-        override = overrides.get(tx.plaid_investment_transaction_id)
-        name_hint = _classify_by_name(tx.name)
-        if override == "internal" or name_hint == "internal":
-            continue
-        if override == "external_in" or name_hint == "external_in":
-            quantity = abs(quantity)
-        elif override == "external_out" or name_hint == "external_out":
-            quantity = -abs(quantity)
-        elif subtype == "external_asset_transfer_in":
-            quantity = abs(quantity)
-        elif subtype == "external_asset_transfer_out":
-            quantity = -abs(quantity)
-        candidates.append((tx, quantity))
-
-    if not candidates:
-        return _CashflowAssessment(cashflows={}, calculation_reason_codes=())
-
-    sids = frozenset(tx.security_id for tx, _ in candidates if tx.security_id is not None)
-    security_by_id = {
-        sid: ticker
-        for sid, ticker in session.execute(
-            select(Security.security_id, Security.ticker).where(Security.security_id.in_(sids))
-        ).all()
-    }
-    split_factors = load_split_factors(session, sids)
-
-    # Net split-normalized quantity per (date, ticker), so provider-specific
-    # security IDs for the same asset can cancel as an internal transfer.
-    net_by: dict[tuple[date, str], Decimal] = defaultdict(lambda: Decimal(0))
-    sids_by_ticker: dict[str, set[int]] = defaultdict(set)
-    for tx, quantity in candidates:
-        sid = tx.security_id
-        if sid is None or sid not in security_by_id:
-            reasons.add(_EXTERNAL_SHARE_MOVEMENT_MISSING_SECURITY)
-            continue
-        ticker = security_by_id[sid]
-        if ticker is None or not ticker.strip():
-            reasons.add(_EXTERNAL_SHARE_MOVEMENT_MISSING_TICKER)
-            continue
-        ticker_norm = ticker.strip().upper()
-        net_by[(tx.date, ticker_norm)] += quantity * split_factors.factor_after(sid, tx.date)
-        sids_by_ticker[ticker_norm].add(sid)
-
-    sids_needed = frozenset(sid for ticker_sids in sids_by_ticker.values() for sid in ticker_sids)
-    if not net_by or not sids_needed:
-        return _CashflowAssessment(cashflows={}, calculation_reason_codes=tuple(sorted(reasons)))
-    # Pull a window of prices around the transfer dates so we can
-    # forward-fill if the exact date is a non-trading day.
-    earliest_d = min(d for (d, _) in net_by) - timedelta(days=14)
-    price_rows = session.execute(
-        select(Price.security_id, Price.date, Price.close)
-        .where(Price.security_id.in_(sids_needed))
-        .where(Price.position_price_trade_eligibility_clause())
-        .where(Price.date >= earliest_d)
-        .where(Price.date <= end_date)
-    ).all()
-    price_lookup: dict[int, dict[date, Decimal]] = defaultdict(dict)
-    for sid, d, c in price_rows:
-        price_lookup[sid][d] = Decimal(c)
-
-    out: dict[date, Decimal] = defaultdict(lambda: Decimal(0))
-    for (tx_date, ticker), net_qty in net_by.items():
-        if net_qty == 0:
-            continue
-        freshest: tuple[date, int, Decimal] | None = None
-        earliest = tx_date - timedelta(days=14)
-        for sid in sorted(sids_by_ticker[ticker]):
-            series = price_lookup.get(sid, {})
-            price_dates = [
-                d for d, price in series.items() if earliest <= d <= tx_date and price > 0
-            ]
-            if not price_dates:
-                continue
-            price_date = max(price_dates)
-            candidate = (price_date, sid, series[price_date])
-            if (
-                freshest is None
-                or price_date > freshest[0]
-                or (price_date == freshest[0] and sid < freshest[1])
-            ):
-                freshest = candidate
-        close = freshest[2] if freshest is not None else None
-        if close is None:
-            reasons.add(_EXTERNAL_SHARE_MOVEMENT_PRICE_UNAVAILABLE)
-            continue
-        out[tx_date] += net_qty * close
-    return _CashflowAssessment(cashflows=dict(out), calculation_reason_codes=tuple(sorted(reasons)))
-
-
-def _classify_by_name(name: str | None) -> str | None:
-    """Direction hint derived from the transaction's `name` field.
-
-    Some aggregators bury the actual direction (or the fact that a row
-    isn't external cashflow at all) in free-text instead of the subtype:
-      * Plaid surfaces SoFi/Robinhood DRIPs as `transfer/transfer` with
-        name "Dividend reinvestment purchase of N shares" — these aren't
-        external cashflow at all, they're internal share moves backed by
-        a dividend that's already accounted for elsewhere.
-      * SoFi via Plaid emits dividends as `cash/withdrawal` with name
-        "cash - DIVIDEND USD" — the subtype is wrong; it's income earned
-        inside the portfolio, not a withdrawal.
-      * SnapTrade marks outgoing/incoming margin-balance moves as the
-        bare `transfer/transfer` subtype but spells out the direction in
-        the name ("Completed outgoing margin balance transfer of $-100").
-
-    Without this, those cases get the wrong sign (or wrong category
-    entirely) under the heuristic.
-
-    Returns one of `external_in` / `external_out` / `internal` / `None`.
-    Returning None means "no name-based opinion; fall through to the
-    subtype heuristic."
-    """
-    return external_flow_ledger.classify_by_name(name)
-
-
-def _signed_cashflow(
-    tx_type: str,
-    tx_subtype: str | None,
-    amount: Decimal,
-    override: str | None = None,
-    name: str | None = None,
-) -> Decimal:
-    """Return the signed cashflow INTO the portfolio for one transaction.
-
-    Returns Decimal(0) for internal events (trades, dividends, fees, etc.).
-    Positive return = money entered the portfolio. Negative = money left.
-
-    Precedence:
-      1. Explicit user override (transaction_overrides table)
-      2. Name-based hint (drip/outgoing/incoming patterns) — only applied
-         for cash/transfer types, never for buy/sell/fee
-      3. (type, subtype) heuristic with aggregator sign convention
-    """
-    return external_flow_ledger.signed_cashflow(
-        tx_type, tx_subtype, amount, override=override, name=name
-    )
-
-
-def _load_transaction_overrides(session: Session) -> dict[str, str]:
-    """Map tx_id -> classification for every row in transaction_overrides."""
-    return external_flow_ledger.load_transaction_overrides(session)
-
-
-def effective_classification(
-    tx_type: str,
-    tx_subtype: str | None,
-    override: str | None,
-    amount: Decimal | None = None,
-    name: str | None = None,
-) -> str | None:
-    """Resolve the cashflow classification used by the pipeline.
-
-    Returns one of:
-      * `external_in`   — counts as a contribution / deposit
-      * `external_out`  — counts as a withdrawal
-      * `internal`      — a transfer or cash event explicitly excluded
-                          from external cashflow (e.g. dividends, fees,
-                          ACATS recognized as internal)
-      * `None`          — a non-cashflow row (buy/sell/fee on a security)
-                          for which classification doesn't apply
-
-    `amount` is required to direction-resolve ambiguous subtypes (the bare
-    `transfer/transfer` and `cash/transfer`, both of which Plaid signs from
-    the cash account's perspective). For unambiguous subtypes (contribution,
-    deposit, withdrawal) the amount sign is ignored.
-
-    `override` short-circuits the heuristic when supplied.
-    """
-    return external_flow_ledger.effective_classification(
-        tx_type, tx_subtype, override, amount=amount, name=name
-    )
 
 
 def _daily_portfolio_value(  # pyright: ignore[reportUnusedFunction]
@@ -2022,6 +1675,13 @@ def _complete_account_valuations_by_date(
         account_ids = performance_account_ids(session, start_date, end_date)
     if not account_ids:
         return {}
+    cache = get_session_cache(session)
+    cache_key = ("performance", "complete_account_valuations", start_date, end_date, account_ids)
+    if cache_key in cache:
+        return cast("dict[date, tuple[AccountValuationObservation, ...]]", cache[cache_key])
+    verified_obs: set[tuple[object, ...]] = cache.setdefault(
+        ("account_valuations", "verified_observations"), set()
+    )
     observations = session.scalars(
         select(AccountValuationObservation)
         .where(AccountValuationObservation.account_id.in_(account_ids))
@@ -2038,15 +1698,23 @@ def _complete_account_valuations_by_date(
     selected_by_date: dict[date, dict[int, AccountValuationObservation]] = defaultdict(dict)
     invalid_by_date: dict[date, set[int]] = defaultdict(set)
     for observation in observations:
-        try:
-            stored_account_valuation_observation_payload(observation)
-        except (TypeError, ValueError):
-            # An immutable receipt whose key no longer commits to its fields is
-            # not valuation evidence. The assessment below emits a stable
-            # integrity reason instead of silently using the tampered value.
-            invalid_by_date[observation.as_of_date].add(observation.account_id)
-            selected_by_date[observation.as_of_date].pop(observation.account_id, None)
-            continue
+        obs_sig = (
+            observation.valuation_observation_id,
+            observation.observation_key,
+            observation.total_value,
+            observation.cash_value,
+            observation.is_complete,
+            observation.is_empty,
+            observation.source_payload_sha256,
+        )
+        if obs_sig not in verified_obs:
+            try:
+                stored_account_valuation_observation_payload(observation)
+            except (TypeError, ValueError):
+                invalid_by_date[observation.as_of_date].add(observation.account_id)
+                selected_by_date[observation.as_of_date].pop(observation.account_id, None)
+                continue
+            verified_obs.add(obs_sig)
         if observation.account_id in invalid_by_date[observation.as_of_date]:
             continue
         selected_by_date[observation.as_of_date].setdefault(observation.account_id, observation)
@@ -2060,6 +1728,7 @@ def _complete_account_valuations_by_date(
             continue
         if required <= set(selected) and all(selected[aid].is_complete for aid in required):
             complete[candidate] = tuple(selected[account_id] for account_id in sorted(required))
+    cache[cache_key] = complete
     return complete
 
 
@@ -2237,10 +1906,12 @@ def _daily_portfolio_value_assessment(
     if use_account_total_basis:
         partial = {}
         unpriceable = set()
-    for unsupported_date in set(partial) | unpriceable:
-        if provenance.get(unsupported_date) == _OBSERVED_VALUE:
-            merged.pop(unsupported_date, None)
-            provenance.pop(unsupported_date, None)
+    # `forward` already omits partial and unpriceable dates: it filters on
+    # `_complete_snapshot_dates` over these same candidates, accounts, and
+    # rulings end, so no observed value needs removing here.
+    reconstruction_anchor = cache(
+        lambda: _reconstruction_anchor_date(session, account_ids=flow_accounts)
+    )
     if start_date in partial and start_date not in complete_account_valuations:
         reasons.add(_PARTIAL_SNAPSHOT_START_DATE)
     if end_date in partial and end_date not in complete_account_valuations:
@@ -2251,7 +1922,7 @@ def _daily_portfolio_value_assessment(
         snapshot_candidates
         and start_date < min(snapshot_candidates)
         and start_date not in complete_account_valuations
-        and _reconstruction_anchor_date(session, account_ids=flow_accounts) is None
+        and reconstruction_anchor() is None
     ):
         reasons.add(_MODELED_OPENING_ACCOUNT_COVERAGE_INCOMPLETE)
 
@@ -2262,7 +1933,7 @@ def _daily_portfolio_value_assessment(
         backfill_end = (
             earliest_known - timedelta(days=1) if earliest_known is not None else end_date
         )
-        anchor_date = _reconstruction_anchor_date(session, account_ids=flow_accounts)
+        anchor_date = reconstruction_anchor()
         if _has_option_reconstruction_evidence(
             session, start_date, anchor_date or end_date, value_accounts
         ):
@@ -2272,28 +1943,14 @@ def _daily_portfolio_value_assessment(
             backfill = _backfill_values_from_transactions(
                 session, start_date, backfill_end, account_ids=value_accounts
             )
-        if (
-            start_date
-            < (_reconstruction_anchor_date(session, account_ids=flow_accounts) or start_date)
-            and start_date not in backfill
-        ):
+        if start_date < (anchor_date or start_date) and start_date not in backfill:
             reasons.add(_MODELED_OPENING_VALUATION_COVERAGE_INCOMPLETE)
         # Don't overwrite observed snapshot rows we already have.
         for d, v in backfill.items():
             merged.setdefault(d, v)
             provenance.setdefault(d, _MODELED_VALUE)
 
-    # A partial broker observation is evidence that the date is incomplete;
-    # never replace it with a modeled/cache value after gap filling.
-    for unsupported_date in set(partial) | unpriceable:
-        if provenance.get(unsupported_date) == _OBSERVED_VALUE:
-            merged.pop(unsupported_date, None)
-            provenance.pop(unsupported_date, None)
-
-    if (
-        provenance.get(start_date) == _MODELED_VALUE
-        and _reconstruction_anchor_date(session, account_ids=flow_accounts) is None
-    ):
+    if provenance.get(start_date) == _MODELED_VALUE and reconstruction_anchor() is None:
         reasons.add(_MODELED_OPENING_ACCOUNT_COVERAGE_INCOMPLETE)
         merged.pop(start_date, None)
         provenance.pop(start_date, None)
@@ -2459,9 +2116,15 @@ def _reconstruction_anchor_date(
 ) -> date | None:
     """Earliest snapshot date covering the complete valued-account universe."""
     accts = account_ids if account_ids is not None else valued_account_ids(session)
+    cache = get_session_cache(session)
+    cache_key = ("performance", "reconstruction_anchor_date", accts)
+    if cache_key in cache:
+        return cast("date | None", cache[cache_key])
     candidates = _snapshot_dates(session, date.min, date.max, account_ids=accts)
     complete = _complete_snapshot_dates(session, candidates, account_ids=accts)
-    return min(complete) if complete else None
+    result = min(complete) if complete else None
+    cache[cache_key] = result
+    return result
 
 
 def _forward_values_from_snapshots(
@@ -2736,11 +2399,6 @@ def _reverse_transaction_quantity(tx: InvestmentTransaction) -> Decimal | None:
     return -delta if delta is not None else None
 
 
-def _is_transfer_shaped_fee(name: str | None) -> bool:
-    """Whether a fee row is actually a broker-mislabeled share transfer."""
-    return external_flow_ledger.is_transfer_shaped_fee(name)
-
-
 def _reverse_transaction_cash_delta(
     tx: InvestmentTransaction,
     cash_equivalent_security_ids: frozenset[int],
@@ -2774,7 +2432,8 @@ def _reverse_transaction_cash_delta(
     | TRANSFER (internal)       | varies; default 0            |
 
     **External flows** (deposit/withdrawal/external TRANSFER) go through
-    `_signed_cashflow`, which already normalizes signs across sources.
+    `external_flow_ledger.classify_transaction_cashflow`, which already
+    normalizes signs across sources.
 
     **Cash-equivalent FEE transactions are skipped** (some brokers emit
     paired `fee/interest` ↔ `fee/miscellaneous fee` entries on the USD
@@ -2790,7 +2449,10 @@ def _reverse_transaction_cash_delta(
     ):
         return Decimal(0)
 
-    if tx.type == InvestmentTransactionType.FEE.value and _is_transfer_shaped_fee(tx.name):
+    if (
+        tx.type == InvestmentTransactionType.FEE.value
+        and external_flow_ledger.is_transfer_shaped_fee(tx.name)
+    ):
         return Decimal(0)
 
     flow_decision = external_flow_ledger.classify_transaction_cashflow(
@@ -2877,6 +2539,9 @@ def _value_quantities_with_prices(
     price_lookup: dict[int, dict[date, Decimal]] = defaultdict(dict)
     for security_id, price_date, close in price_rows:
         price_lookup[security_id][price_date] = Decimal(close)
+    price_cursors = {
+        sid: SortedPriceSeries.from_mapping(series).cursor() for sid, series in price_lookup.items()
+    }
 
     totals: dict[date, Decimal] = {}
     for current_date in sorted(relevant_dates):
@@ -2891,11 +2556,12 @@ def _value_quantities_with_prices(
                 # Cash equivalents (USD, money market funds): face value.
                 total += quantity * Decimal(1)
                 continue
-            close = _last_known_price(price_lookup.get(security_id, {}), current_date)
-            if close is None:
+            cursor = price_cursors.get(security_id)
+            entry = cursor.advance_to(current_date) if cursor is not None else None
+            if entry is None:
                 valuation_complete = False
                 break
-            total += quantity * close
+            total += quantity * entry[1]
         # Add the cash delta induced by trades + external flows after the
         # anchor date. Anchor cash itself is already counted via cash-equiv
         # securities in `positions`; this term is the "and how much MORE
@@ -2906,7 +2572,9 @@ def _value_quantities_with_prices(
     return totals
 
 
-def _last_known_price(series: dict[date, Decimal], target_date: date) -> Decimal | None:
+def _last_known_price(  # pyright: ignore[reportUnusedFunction]
+    series: dict[date, Decimal], target_date: date
+) -> Decimal | None:
     """Forward-fill: most recent price on or before `target_date`."""
     candidates = [d for d in series if d <= target_date]
     if not candidates:
@@ -2969,7 +2637,8 @@ _SPECIAL_US_MARKET_CLOSURES = frozenset(
 )
 
 
-def _us_market_holidays(year: int) -> set[date]:
+@lru_cache(maxsize=64)
+def _us_market_holidays(year: int) -> frozenset[date]:
     holidays = {
         _observed_fixed_holiday(date(year, 1, 1)),
         _nth_weekday(year, 1, 0, 3),  # Martin Luther King Jr. Day
@@ -2986,7 +2655,7 @@ def _us_market_holidays(year: int) -> set[date]:
     }
     if year >= 2022:
         holidays.add(_observed_fixed_holiday(date(year, 6, 19)))
-    return holidays
+    return frozenset(holidays)
 
 
 def _is_us_market_session(on_date: date) -> bool:
@@ -2998,16 +2667,16 @@ def _is_us_market_session(on_date: date) -> bool:
     )
 
 
-def _expected_benchmark_source_date(target_date: date) -> date:
+@lru_cache(maxsize=4096)
+def benchmark_source_date(target_date: date) -> date:
+    """Return the exact market-close date required to value ``target_date``."""
     source_date = target_date
     while not _is_us_market_session(source_date):
         source_date -= timedelta(days=1)
     return source_date
 
 
-def benchmark_source_date(target_date: date) -> date:
-    """Return the exact market-close date required to value ``target_date``."""
-    return _expected_benchmark_source_date(target_date)
+_expected_benchmark_source_date = benchmark_source_date
 
 
 def _benchmark_price_point(
@@ -3019,7 +2688,7 @@ def _benchmark_price_point(
         if exact_price is None or exact_price <= 0:
             return None
         return target_date, exact_price
-    source_date = _expected_benchmark_source_date(target_date)
+    source_date = benchmark_source_date(target_date)
     price = series.get(source_date)
     if price is None or price <= 0:
         return None

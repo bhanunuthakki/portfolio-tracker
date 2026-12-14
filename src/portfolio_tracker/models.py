@@ -140,6 +140,7 @@ class Account(Base):
     """One row per account inside an Item (e.g., Roth IRA, Taxable, 401k)."""
 
     __tablename__ = "accounts"
+    __table_args__ = (Index("ix_accounts_item_id", "item_id"),)
 
     account_id: Mapped[int] = mapped_column(primary_key=True)
     item_id: Mapped[int] = mapped_column(
@@ -306,6 +307,8 @@ class InvestmentTransaction(Base):
     __table_args__ = (
         Index("ix_inv_tx_account_date", "account_id", "date"),
         Index("ix_inv_tx_date", "date"),
+        Index("ix_inv_tx_security_date", "security_id", "date"),
+        Index("ix_inv_tx_date_id", "date", "plaid_investment_transaction_id"),
     )
 
     plaid_investment_transaction_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -445,6 +448,7 @@ class Benchmark(Base):
     """
 
     __tablename__ = "benchmarks"
+    __table_args__ = (Index("ix_benchmarks_date_symbol", "date", "symbol"),)
 
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
     date: Mapped[date] = mapped_column(Date, primary_key=True)
@@ -986,6 +990,7 @@ class CashFlowSourceEvent(Base):
         ),
         Index("ix_cashflow_source_events_attestation", "attestation_id"),
         Index("ix_cashflow_source_events_activity_date", "activity_date"),
+        Index("ix_cashflow_source_events_record_id", "source_record_id"),
     )
 
     source_event_id: Mapped[str] = mapped_column(String(64), primary_key=True)

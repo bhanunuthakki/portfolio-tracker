@@ -35,16 +35,13 @@ from portfolio_tracker.models import (
 )
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.position_alpha import (
+    _CASH_EQUIV_TICKERS,  # pyright: ignore[reportPrivateUsage]
     _benchmark_closes_with_lookback,  # pyright: ignore[reportPrivateUsage]
     _last_known_price,  # pyright: ignore[reportPrivateUsage]
     _price_per_ticker_at_date,  # pyright: ignore[reportPrivateUsage]
     _qty_per_ticker_at_date,  # pyright: ignore[reportPrivateUsage]
 )
 from portfolio_tracker.services.splits import load_split_factors
-
-_CASH_EQUIV_TICKERS: frozenset[str] = frozenset(
-    {"SGOV", "FDRXX", "SHV", "SPAXX", "CUR:USD", "VMFXX"}
-)
 
 
 class ExitQualityRow(BaseModel):

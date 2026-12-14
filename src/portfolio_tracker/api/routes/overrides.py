@@ -31,6 +31,7 @@ from portfolio_tracker.models import (
     TransactionOverride,
 )
 from portfolio_tracker.schemas import (
+    BulkTransactionOverrideIn,
     CostBasisOverrideIn,
     CostBasisOverrideOut,
     SecurityClassificationIn,
@@ -292,6 +293,91 @@ def upsert_transaction_override(
     account = session.get(Account, tx.account_id) if tx else None
     security = session.get(Security, tx.security_id) if tx and tx.security_id else None
     return _serialize_tx_override(existing, tx, account, security)
+
+
+@router.put("/transactions/bulk", response_model=list[TransactionOverrideOut])
+def upsert_transaction_overrides_bulk(
+    payload: BulkTransactionOverrideIn,
+    session: Annotated[Session, Depends(get_session)],
+) -> list[TransactionOverrideOut]:
+    for item in payload.items:
+        if item.classification not in _VALID_TX_CLASSIFICATIONS:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"classification must be one of "
+                    f"{sorted(_VALID_TX_CLASSIFICATIONS)}; got '{item.classification}'"
+                ),
+            )
+
+    tx_ids = list(dict.fromkeys(item.plaid_investment_transaction_id for item in payload.items))
+    txs_by_id = {
+        tx.plaid_investment_transaction_id: tx
+        for tx in session.scalars(
+            select(InvestmentTransaction).where(
+                InvestmentTransaction.plaid_investment_transaction_id.in_(tx_ids)
+            )
+        )
+    }
+    missing = [tx_id for tx_id in tx_ids if tx_id not in txs_by_id]
+    if missing:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail=f"No transaction with id={missing[0]}",
+        )
+
+    existing_by_id = {
+        ov.plaid_investment_transaction_id: ov
+        for ov in session.scalars(
+            select(TransactionOverride).where(
+                TransactionOverride.plaid_investment_transaction_id.in_(tx_ids)
+            )
+        )
+    }
+    account_ids = {tx.account_id for tx in txs_by_id.values()}
+    security_ids = {tx.security_id for tx in txs_by_id.values() if tx.security_id is not None}
+    accounts_by_id = {
+        acct.account_id: acct
+        for acct in session.scalars(select(Account).where(Account.account_id.in_(account_ids)))
+    }
+    securities_by_id = (
+        {
+            sec.security_id: sec
+            for sec in session.scalars(
+                select(Security).where(Security.security_id.in_(security_ids))
+            )
+        }
+        if security_ids
+        else {}
+    )
+
+    ordered_overrides: list[TransactionOverride] = []
+    for item in payload.items:
+        tx_id = item.plaid_investment_transaction_id
+        existing = existing_by_id.get(tx_id)
+        if existing is None:
+            existing = TransactionOverride(
+                plaid_investment_transaction_id=tx_id,
+                classification=item.classification,
+                notes=item.notes,
+            )
+            session.add(existing)
+            existing_by_id[tx_id] = existing
+        else:
+            existing.classification = item.classification
+            existing.notes = item.notes
+        ordered_overrides.append(existing)
+
+    session.commit()
+    for ov in existing_by_id.values():
+        session.refresh(ov)
+
+    out: list[TransactionOverrideOut] = []
+    for ov in ordered_overrides:
+        tx = txs_by_id[ov.plaid_investment_transaction_id]
+        sec = securities_by_id.get(tx.security_id) if tx.security_id is not None else None
+        out.append(_serialize_tx_override(ov, tx, accounts_by_id.get(tx.account_id), sec))
+    return out
 
 
 @router.delete(

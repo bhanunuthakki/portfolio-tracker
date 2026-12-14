@@ -10,6 +10,8 @@ contradiction.
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 
@@ -23,6 +25,7 @@ from portfolio_tracker.models import (
     InvestmentTransaction,
     Item,
 )
+from portfolio_tracker.services._session_cache import get_session_cache
 
 
 @dataclass(frozen=True)
@@ -133,15 +136,97 @@ ACCOUNT_INCEPTION_RULINGS: tuple[AccountInceptionRuling, ...] = (
 )
 
 
-def _check_account_identity(session: Session, account_id: int, institution_name: str) -> str | None:
-    identity = session.execute(
-        select(Item.institution_name)
-        .join(Account, Account.item_id == Item.item_id)
-        .where(Account.account_id == account_id)
-    ).scalar_one_or_none()
+@dataclass(frozen=True)
+class _RulingEvidence:
+    institutions: dict[int, str | None]
+    holding_dates: dict[int, tuple[date, ...]]
+    valuation_dates: dict[int, tuple[date, ...]]
+    min_tx_date: dict[int, date]
+
+
+def _load_ruling_evidence(session: Session, account_ids: frozenset[int]) -> _RulingEvidence:
+    """Load identity and date-extent evidence for ruling accounts in 4 bulk queries."""
+    if not account_ids:
+        return _RulingEvidence({}, {}, {}, {})
+    cache = get_session_cache(session)
+    # Include all static ruling IDs together with requested custom IDs so one
+    # 4-query load serves both flow-through and inception rulings for the session.
+    default_ids = frozenset(r.account_id for r in ZERO_VALUE_FLOW_THROUGH) | frozenset(
+        r.account_id for r in ACCOUNT_INCEPTION_RULINGS
+    )
+    target_ids = account_ids | default_ids
+    cache_key = ("owner_rulings", "evidence", target_ids)
+    cached: _RulingEvidence | None = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    institutions: dict[int, str | None] = {
+        account_id: institution_name
+        for account_id, institution_name in session.execute(
+            select(Account.account_id, Item.institution_name)
+            .join(Item, Item.item_id == Account.item_id)
+            .where(Account.account_id.in_(target_ids))
+        ).all()
+    }
+
+    holding_dates_map: dict[int, set[date]] = defaultdict(set)
+    for account_id, snap_date in session.execute(
+        select(HoldingSnapshot.account_id, HoldingSnapshot.snapshot_date)
+        .distinct()
+        .where(HoldingSnapshot.account_id.in_(target_ids))
+        .where(
+            or_(
+                func.coalesce(HoldingSnapshot.institution_value, 0) != 0,
+                HoldingSnapshot.quantity != 0,
+            )
+        )
+    ).all():
+        holding_dates_map[account_id].add(snap_date)
+
+    valuation_dates_map: dict[int, set[date]] = defaultdict(set)
+    for account_id, as_of in session.execute(
+        select(AccountValuationObservation.account_id, AccountValuationObservation.as_of_date)
+        .distinct()
+        .where(AccountValuationObservation.account_id.in_(target_ids))
+        .where(AccountValuationObservation.total_value != 0)
+    ).all():
+        valuation_dates_map[account_id].add(as_of)
+
+    min_tx_date: dict[int, date] = {}
+    for account_id, earliest in session.execute(
+        select(InvestmentTransaction.account_id, func.min(InvestmentTransaction.date))
+        .where(InvestmentTransaction.account_id.in_(target_ids))
+        .group_by(InvestmentTransaction.account_id)
+    ).all():
+        if earliest is not None:
+            min_tx_date[account_id] = earliest
+
+    evidence = _RulingEvidence(
+        institutions=institutions,
+        holding_dates={aid: tuple(sorted(dates)) for aid, dates in holding_dates_map.items()},
+        valuation_dates={aid: tuple(sorted(dates)) for aid, dates in valuation_dates_map.items()},
+        min_tx_date=min_tx_date,
+    )
+    cache[cache_key] = evidence
+    return evidence
+
+
+def _has_date_in_range(sorted_dates: tuple[date, ...], start: date, end: date) -> bool:
+    if not sorted_dates:
+        return False
+    idx = bisect_left(sorted_dates, start)
+    return idx < len(sorted_dates) and sorted_dates[idx] <= end
+
+
+def _check_account_identity_from_evidence(
+    evidence: _RulingEvidence, account_id: int, institution_name: str
+) -> str | None:
+    if account_id not in evidence.institutions:
+        return "account_missing"
+    identity = evidence.institutions[account_id]
     if identity is None:
         return "account_missing"
-    if (identity or "").strip().lower() != institution_name.strip().lower():
+    if identity.strip().lower() != institution_name.strip().lower():
         return "institution_mismatch"
     return None
 
@@ -153,44 +238,35 @@ def zero_value_ruling_contradictions(
     rulings: tuple[ZeroValueFlowThroughRuling, ...] | None = None,
 ) -> dict[int, str]:
     """Return ``{account_id: reason}`` for each flow-through ruling the evidence contradicts."""
-    contradictions: dict[int, str] = {}
-    for ruling in ZERO_VALUE_FLOW_THROUGH if rulings is None else rulings:
-        check_start = (
-            start_date if ruling.effective_from is None else max(start_date, ruling.effective_from)
+    active = ZERO_VALUE_FLOW_THROUGH if rulings is None else rulings
+    applicable = [
+        (
+            ruling,
+            start_date if ruling.effective_from is None else max(start_date, ruling.effective_from),
         )
-        if end_date < check_start:
-            continue
-        identity_error = _check_account_identity(
-            session, ruling.account_id, ruling.institution_name
+        for ruling in active
+        if end_date
+        >= (start_date if ruling.effective_from is None else max(start_date, ruling.effective_from))
+    ]
+    if not applicable:
+        return {}
+    evidence = _load_ruling_evidence(session, frozenset(r.account_id for r, _ in applicable))
+    contradictions: dict[int, str] = {}
+    for ruling, check_start in applicable:
+        identity_error = _check_account_identity_from_evidence(
+            evidence, ruling.account_id, ruling.institution_name
         )
         if identity_error is not None:
             contradictions[ruling.account_id] = identity_error
             continue
-        holding_rows = session.scalar(
-            select(func.count())
-            .select_from(HoldingSnapshot)
-            .where(HoldingSnapshot.account_id == ruling.account_id)
-            .where(HoldingSnapshot.snapshot_date >= check_start)
-            .where(HoldingSnapshot.snapshot_date <= end_date)
-            .where(
-                or_(
-                    func.coalesce(HoldingSnapshot.institution_value, 0) != 0,
-                    HoldingSnapshot.quantity != 0,
-                )
-            )
-        )
-        if holding_rows:
+        if _has_date_in_range(
+            evidence.holding_dates.get(ruling.account_id, ()), check_start, end_date
+        ):
             contradictions[ruling.account_id] = "holdings_reported"
             continue
-        valued_rows = session.scalar(
-            select(func.count())
-            .select_from(AccountValuationObservation)
-            .where(AccountValuationObservation.account_id == ruling.account_id)
-            .where(AccountValuationObservation.as_of_date >= check_start)
-            .where(AccountValuationObservation.as_of_date <= end_date)
-            .where(AccountValuationObservation.total_value != 0)
-        )
-        if valued_rows:
+        if _has_date_in_range(
+            evidence.valuation_dates.get(ruling.account_id, ()), check_start, end_date
+        ):
             contradictions[ruling.account_id] = "nonzero_valuation_reported"
     return contradictions
 
@@ -200,46 +276,28 @@ def inception_ruling_contradictions(
     rulings: tuple[AccountInceptionRuling, ...] | None = None,
 ) -> dict[int, str]:
     """Return ``{account_id: reason}`` for each inception ruling contradicted by prior evidence."""
+    active = ACCOUNT_INCEPTION_RULINGS if rulings is None else rulings
+    if not active:
+        return {}
+    evidence = _load_ruling_evidence(session, frozenset(r.account_id for r in active))
     contradictions: dict[int, str] = {}
-    for ruling in ACCOUNT_INCEPTION_RULINGS if rulings is None else rulings:
-        identity_error = _check_account_identity(
-            session, ruling.account_id, ruling.institution_name
+    for ruling in active:
+        identity_error = _check_account_identity_from_evidence(
+            evidence, ruling.account_id, ruling.institution_name
         )
         if identity_error is not None:
             contradictions[ruling.account_id] = identity_error
             continue
-        holding_rows = session.scalar(
-            select(func.count())
-            .select_from(HoldingSnapshot)
-            .where(HoldingSnapshot.account_id == ruling.account_id)
-            .where(HoldingSnapshot.snapshot_date < ruling.opened_on)
-            .where(
-                or_(
-                    func.coalesce(HoldingSnapshot.institution_value, 0) != 0,
-                    HoldingSnapshot.quantity != 0,
-                )
-            )
-        )
-        if holding_rows:
+        h_dates = evidence.holding_dates.get(ruling.account_id, ())
+        if h_dates and h_dates[0] < ruling.opened_on:
             contradictions[ruling.account_id] = "holdings_before_inception"
             continue
-        valued_rows = session.scalar(
-            select(func.count())
-            .select_from(AccountValuationObservation)
-            .where(AccountValuationObservation.account_id == ruling.account_id)
-            .where(AccountValuationObservation.as_of_date < ruling.opened_on)
-            .where(AccountValuationObservation.total_value != 0)
-        )
-        if valued_rows:
+        v_dates = evidence.valuation_dates.get(ruling.account_id, ())
+        if v_dates and v_dates[0] < ruling.opened_on:
             contradictions[ruling.account_id] = "valuation_before_inception"
             continue
-        tx_rows = session.scalar(
-            select(func.count())
-            .select_from(InvestmentTransaction)
-            .where(InvestmentTransaction.account_id == ruling.account_id)
-            .where(InvestmentTransaction.date < ruling.opened_on)
-        )
-        if tx_rows:
+        earliest_tx = evidence.min_tx_date.get(ruling.account_id)
+        if earliest_tx is not None and earliest_tx < ruling.opened_on:
             contradictions[ruling.account_id] = "transaction_before_inception"
     return contradictions
 

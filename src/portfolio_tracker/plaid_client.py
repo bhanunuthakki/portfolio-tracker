@@ -183,7 +183,17 @@ def _build_client() -> plaid_api.PlaidApi:
             "secret": settings.plaid_secret,
         },
     )
-    return plaid_api.PlaidApi(ApiClient(config))
+    api_client = ApiClient(config)
+    rest_client = getattr(api_client, "rest_client", None)
+    pool_manager = getattr(rest_client, "pool_manager", None)
+    if pool_manager is not None and hasattr(pool_manager, "connection_pool_kw"):
+        import urllib3
+
+        pool_manager.connection_pool_kw["timeout"] = urllib3.Timeout(
+            connect=_PLAID_REQUEST_TIMEOUT[0],
+            read=_PLAID_REQUEST_TIMEOUT[1],
+        )
+    return plaid_api.PlaidApi(api_client)
 
 
 _client: plaid_api.PlaidApi | None = None
@@ -196,25 +206,30 @@ def get_client() -> plaid_api.PlaidApi:
     return _client
 
 
-def create_link_token(client_user_id: str) -> str:
+_PLAID_REQUEST_TIMEOUT: tuple[float, float] = (10.0, 60.0)
+
+
+def create_link_token(client_user_id: str, *, access_token: str | None = None) -> str:
     from plaid.model.country_code import CountryCode
     from plaid.model.link_token_create_request import LinkTokenCreateRequest
     from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
     from plaid.model.products import Products
 
     settings = get_settings()
-    products: list[Any] = [Products(p) for p in settings.plaid_products_list]
     countries: list[Any] = [CountryCode(c) for c in settings.plaid_country_codes_list]
-    request = cast(
-        Any,
-        LinkTokenCreateRequest(
-            user=LinkTokenCreateRequestUser(client_user_id=client_user_id),
-            client_name="Portfolio Tracker",
-            products=products,
-            country_codes=countries,
-            language="en",
-        ),
-    )
+    request_kwargs: dict[str, Any] = {
+        "user": LinkTokenCreateRequestUser(client_user_id=client_user_id),
+        "client_name": "Portfolio Tracker",
+        "country_codes": countries,
+        "language": "en",
+    }
+    if access_token is not None:
+        # Plaid Link Update Mode re-authenticates an existing Item in place
+        # without minting duplicate Item/Account IDs; `products` must be omitted.
+        request_kwargs["access_token"] = access_token
+    else:
+        request_kwargs["products"] = [Products(p) for p in settings.plaid_products_list]
+    request = cast(Any, LinkTokenCreateRequest(**request_kwargs))
     try:
         response = cast(Any, get_client().link_token_create(request))
     except Exception:

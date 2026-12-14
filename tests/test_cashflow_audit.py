@@ -1,4 +1,7 @@
-"""Parity tests for the deprecated canonical cash-flow audit adapter."""
+"""Canonical cash-flow ledger behavior through `GET /api/v1/cash-flows`.
+
+These scenarios came from the retired `/api/portfolio/cashflow-audit` adapter.
+"""
 
 from __future__ import annotations
 
@@ -90,7 +93,7 @@ def _attest_complete_window(session, account: Account) -> None:
     )
 
 
-def test_cashflow_audit_uses_canonical_override_and_matches_v1(client, session):
+def test_cash_flows_apply_canonical_override(client, session):
     account = _seed_account(session)
     # This is the retained statement-supplement row after a provider row has
     # superseded it. The owner override prevents the retained evidence row from
@@ -120,24 +123,20 @@ def test_cashflow_audit_uses_canonical_override_and_matches_v1(client, session):
     session.commit()
 
     params = {"start_date": _START.isoformat(), "end_date": _FLOW_DATE.isoformat()}
-    legacy_response = client.get("/api/portfolio/cashflow-audit", params=params)
     v1_response = client.get(
         "/api/v1/cash-flows",
         params={**params, "include_internal": True},
     )
 
-    assert legacy_response.status_code == 200
     assert v1_response.status_code == 200
-    legacy = legacy_response.json()
     v1 = v1_response.json()
-    assert Decimal(legacy["net_external_cashflow_in"]) == Decimal("100")
-    assert Decimal(legacy["net_external_cashflow_in"]) == Decimal(v1["net_external_cashflow_in"])
-    groups = {(row["type"], row["subtype"]): row for row in legacy["groups"]}
-    assert groups[("cash", "transfer")]["classified_as_external_cashflow"] is False
-    assert groups[("cash", "deposit")]["classified_as_external_cashflow"] is True
+    assert Decimal(v1["net_external_cashflow_in"]) == Decimal("100")
+    rows = {(row["type"], row["subtype"]): row for row in v1["cash_flows"]}
+    assert rows[("cash", "transfer")]["classification"] == "internal"
+    assert rows[("cash", "deposit")]["classification"] != "internal"
 
 
-def test_cashflow_audit_fails_closed_when_source_coverage_is_missing(client, session):
+def test_cash_flows_fail_closed_when_source_coverage_is_missing(client, session):
     account = _seed_account(session)
     _add_transaction(
         session,
@@ -149,9 +148,10 @@ def test_cashflow_audit_fails_closed_when_source_coverage_is_missing(client, ses
     session.commit()
 
     response = client.get(
-        "/api/portfolio/cashflow-audit",
+        "/api/v1/cash-flows",
         params={"start_date": _START.isoformat(), "end_date": _FLOW_DATE.isoformat()},
     )
 
-    assert response.status_code == 409
-    assert "net_external_cashflow_in" not in response.json()
+    assert response.status_code == 200
+    assert response.json()["is_complete"] is False
+    assert response.json()["net_external_cashflow_in"] is None

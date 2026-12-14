@@ -21,7 +21,7 @@ export function DataQualityReport(): JSX.Element {
   const [open, setOpen] = useState(false);
   const { data, isLoading, isError } = useQuery({
     queryKey: ["data-quality"],
-    queryFn: () => api.dataQuality(),
+    queryFn: ({ signal }) => api.dataQuality({ signal }),
   });
 
   if (isLoading) {
@@ -144,6 +144,7 @@ function OverrideDisagreementResolver({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["data-quality"] });
       queryClient.invalidateQueries({ queryKey: ["holdings"] });
+      queryClient.invalidateQueries({ queryKey: ["positioning"] });
     },
   });
 
@@ -206,6 +207,7 @@ function CostBasisOverrideForm({
       setNotes("");
       queryClient.invalidateQueries({ queryKey: ["data-quality"] });
       queryClient.invalidateQueries({ queryKey: ["holdings"] });
+      queryClient.invalidateQueries({ queryKey: ["positioning"] });
     },
     onError: (err) => setError(err instanceof Error ? err.message : "Save failed"),
   });
@@ -319,6 +321,9 @@ function TickerOverrideForm({
       setTicker("");
       setNotes("");
       queryClient.invalidateQueries({ queryKey: ["data-quality"] });
+      queryClient.invalidateQueries({ queryKey: ["holdings"] });
+      queryClient.invalidateQueries({ queryKey: ["positioning"] });
+      queryClient.invalidateQueries({ queryKey: ["transactions"] });
     },
     onError: (err) => setError(err instanceof Error ? err.message : "Save failed"),
   });

@@ -31,7 +31,7 @@ is deferred until the run-log schema migration ships — see v1-overview.md.)
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal, cast
 
@@ -63,7 +63,11 @@ from portfolio_tracker.services.drawdown import compute_drawdown
 from portfolio_tracker.services.exit_quality import compute_exit_quality
 from portfolio_tracker.services.policy_write import read_policy
 from portfolio_tracker.services.position_alpha import compute_position_alpha
-from portfolio_tracker.services.v1_accounts import AccountsV1Result, build_accounts_result
+from portfolio_tracker.services.v1_accounts import (
+    AccountsV1Result,
+    accounts_envelope,
+    build_accounts_result,
+)
 from portfolio_tracker.services.v1_analytics import (
     AfterTaxV1Result,
     AttributionV1Result,
@@ -87,8 +91,8 @@ from portfolio_tracker.services.v1_analytics import (
 from portfolio_tracker.services.v1_common import (
     V1_SCHEMA_VERSION,
     V1Meta,
-    build_meta,
     is_stale,
+    trailing_window,
 )
 from portfolio_tracker.services.v1_history import (
     DEFAULT_PAGE_SIZE,
@@ -224,10 +228,7 @@ def analytics_positioning(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
 ) -> PositioningV1Result:
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
+    start_date, end_date = trailing_window(start_date, end_date)
     return build_positioning_v1(session, start_date, end_date)
 
 
@@ -305,21 +306,28 @@ class DataQualityV1Result(BaseModel):
     report: DataQualityReportOut
 
 
-@router.get("/data-quality", response_model=DataQualityV1Result)
-def data_quality_v1(session: Annotated[Session, Depends(get_session)]) -> DataQualityV1Result:
-    accounts_meta = build_accounts_result(session).meta
-    report = data_quality_service.build_report(session)
-    meta = build_meta(
-        as_of=accounts_meta.as_of,
-        source_providers=accounts_meta.source_providers,
-        coverage=accounts_meta.account_coverage,
-        last_successful_sync_at=accounts_meta.last_successful_sync_at,
-        warnings=[],
+def build_data_quality_v1(
+    session: Session, *, today: date | None = None, generated_at: datetime | None = None
+) -> DataQualityV1Result:
+    """``today`` / ``generated_at`` pin the clock for fixture generation."""
+    accounts = build_accounts_result(session, today=today, generated_at=generated_at)
+    report = data_quality_service.build_report(session, today=today)
+    if generated_at is not None:
+        report = report.model_copy(update={"generated_at": generated_at})
+    meta = accounts_envelope(
+        accounts,
+        as_of=accounts.meta.as_of,
         links={"health": "/api/v1/health", "accounts": "/api/v1/accounts"},
         methodology="data_quality.findings",
-        methodology_version="1",
+        today=today,
+        generated_at=generated_at,
     )
     return DataQualityV1Result(meta=meta, report=report)
+
+
+@router.get("/data-quality", response_model=DataQualityV1Result)
+def data_quality_v1(session: Annotated[Session, Depends(get_session)]) -> DataQualityV1Result:
+    return build_data_quality_v1(session)
 
 
 @router.get(
@@ -393,13 +401,20 @@ def analytics_benchmark_estimate(
     """Lookback returns vs any stored benchmark: the Canonical portfolio return
     status plus a separately labeled Benchmark comparison estimate with a band."""
     days = lookback_days or list(DEFAULT_LOOKBACK_DAYS)
+    if len(days) > 12:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "at most 12 lookback_days windows allowed"
+        )
     if any(day <= 0 or day > 3660 for day in days):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "lookback_days must be 1..3660")
+    requested_benchmarks = benchmarks or list(DEFAULT_BENCHMARKS)
+    if len(requested_benchmarks) > 20:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "at most 20 benchmarks allowed")
     result = build_benchmark_estimate(
         session,
         end_date=end_date,
         lookback_days=days,
-        benchmarks=benchmarks or list(DEFAULT_BENCHMARKS),
+        benchmarks=requested_benchmarks,
         model_error_per_180_days=Decimal(str(model_error_per_180_days)),
     )
     return BenchmarkEstimateV1Result(
@@ -429,14 +444,15 @@ def analytics_attribution(
     """Brinson-Fachler sector attribution vs SPY (allocation, selection,
     interaction). Approximations are listed in `attribution.notes`. Defaults to a
     trailing 365-day window."""
-    resolved_end = end_date or date.today()
-    resolved_start = start_date or resolved_end - timedelta(days=365)
+    resolved_start, resolved_end = trailing_window(start_date, end_date)
     if resolved_start >= resolved_end:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "start_date must be before end_date"
         )
     result = compute_brinson(session, resolved_start, resolved_end)
-    return AttributionV1Result(meta=attribution_meta(session), attribution=result)
+    return AttributionV1Result(
+        meta=attribution_meta(session, attribution=result), attribution=result
+    )
 
 
 @router.get("/settings/benchmark-policy", response_model=BenchmarkPolicyV1Result)
@@ -480,14 +496,13 @@ def analytics_position_performance(
     exclude_broad_index: bool = Query(default=False),
 ) -> PositionPerformanceV1Result:
     """Split-normalized price/trade alpha; unavailable on unresolved share movement."""
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
+    start_date, end_date = trailing_window(start_date, end_date)
     result = compute_position_alpha(
         session, start_date, end_date, exclude_broad_index=exclude_broad_index
     )
-    return PositionPerformanceV1Result(meta=position_performance_meta(session), result=result)
+    return PositionPerformanceV1Result(
+        meta=position_performance_meta(session, result=result), result=result
+    )
 
 
 @router.get("/analytics/risk", response_model=RiskV1Result)
@@ -520,7 +535,9 @@ def analytics_risk(
     drawdown = compute_drawdown(
         session, start_date, end_date, Decimal(str(reserve_amount)), exclude_index_etfs
     )
-    return RiskV1Result(meta=risk_meta(session), beta=beta, drawdown=drawdown)
+    return RiskV1Result(
+        meta=risk_meta(session, beta=beta, drawdown=drawdown), beta=beta, drawdown=drawdown
+    )
 
 
 @router.get("/analytics/beta", response_model=BetaV1Result)
@@ -555,7 +572,7 @@ def analytics_beta(
         exclude_index_etfs,
         Decimal(str(reserve_amount)),
     )
-    return BetaV1Result(meta=risk_meta(session), beta=beta)
+    return BetaV1Result(meta=risk_meta(session, beta=beta), beta=beta)
 
 
 @router.get("/analytics/drawdown", response_model=DrawdownV1Result)
@@ -581,7 +598,7 @@ def analytics_drawdown(
     drawdown = compute_drawdown(
         session, start_date, end_date, Decimal(str(reserve_amount)), exclude_index_etfs
     )
-    return DrawdownV1Result(meta=risk_meta(session), drawdown=drawdown)
+    return DrawdownV1Result(meta=risk_meta(session, drawdown=drawdown), drawdown=drawdown)
 
 
 @router.get("/analytics/exit-quality", response_model=ExitQualityV1Result)
@@ -591,9 +608,6 @@ def analytics_exit_quality(
     end_date: date | None = Query(default=None),
 ) -> ExitQualityV1Result:
     """Sell-side quality facts: regret vs holding and exit alpha vs SPY."""
-    if end_date is None:
-        end_date = date.today()
-    if start_date is None:
-        start_date = end_date - timedelta(days=365)
+    start_date, end_date = trailing_window(start_date, end_date)
     result = compute_exit_quality(session, start_date, end_date)
     return ExitQualityV1Result(meta=exit_quality_meta(session), result=result)

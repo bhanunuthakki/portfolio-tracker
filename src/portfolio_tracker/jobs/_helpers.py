@@ -5,7 +5,12 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.models import INVESTMENT_ACCOUNT_TYPES, Account, Security
+from portfolio_tracker.models import (
+    INVESTMENT_ACCOUNT_TYPES,
+    Account,
+    Security,
+    is_non_investment_subtype,
+)
 from portfolio_tracker.plaid_client import PlaidAccount, PlaidSecurity
 
 # Money-market funds whose NAV is essentially fixed at $1/share. We mark
@@ -68,7 +73,9 @@ def _is_cash_equivalent(plaid_security: PlaidSecurity) -> bool:
 
 def is_investment_account(plaid_account: PlaidAccount) -> bool:
     """Whether to persist this account. Non-investment accounts are dropped."""
-    return plaid_account.type in INVESTMENT_ACCOUNT_TYPES
+    return plaid_account.type in INVESTMENT_ACCOUNT_TYPES and not is_non_investment_subtype(
+        plaid_account.subtype
+    )
 
 
 def upsert_account(session: Session, item_id: int, plaid_account: PlaidAccount) -> Account:
@@ -76,6 +83,7 @@ def upsert_account(session: Session, item_id: int, plaid_account: PlaidAccount) 
         select(Account).where(Account.plaid_account_id == plaid_account.plaid_account_id)
     ).scalar_one_or_none()
     if existing is not None:
+        existing.item_id = item_id
         existing.name = plaid_account.name
         existing.official_name = plaid_account.official_name
         existing.type = plaid_account.type
@@ -121,15 +129,20 @@ def upsert_security(session: Session, plaid_security: PlaidSecurity) -> Security
     ).scalar_one_or_none()
     if existing is None and plaid_security.ticker:
         existing = session.execute(
-            select(Security).where(Security.ticker == plaid_security.ticker)
+            select(Security)
+            .where(Security.ticker == plaid_security.ticker)
+            .order_by(Security.security_id.asc())
+            .limit(1)
         ).scalar_one_or_none()
     if existing is not None:
-        # Last-writer-wins on metadata is fine — both aggregators report
-        # essentially the same info. Repoint plaid_security_id only if
-        # the row was found by ticker (different aggregator's view); the
-        # column is unique, so we keep one canonical ID per row and
-        # silently swap to whichever ID we're currently ingesting under.
-        if existing.plaid_security_id != plaid_security.plaid_security_id:
+        # Keep plaid_security_id stable instead of ping-ponging between Plaid
+        # and snaptrade:* on every sync. Only upgrade from a snaptrade:* ID to a
+        # native Plaid security_id when no other row already owns that ID.
+        if (
+            existing.plaid_security_id != plaid_security.plaid_security_id
+            and existing.plaid_security_id.startswith("snaptrade:")
+            and not plaid_security.plaid_security_id.startswith("snaptrade:")
+        ):
             existing.plaid_security_id = plaid_security.plaid_security_id
         existing.ticker = plaid_security.ticker
         existing.cusip = plaid_security.cusip

@@ -81,20 +81,6 @@ class ItemDataActiveIn(BaseModel):
     is_data_active: bool
 
 
-class HoldingOut(BaseModel):
-    snapshot_date: date
-    account_id: int
-    account_name: str
-    security_id: int
-    ticker: str | None
-    name: str | None
-    quantity: Decimal
-    institution_price: Decimal | None
-    institution_value: Decimal | None
-    cost_basis: Decimal | None
-    currency: str
-
-
 class HoldingByAccountOut(BaseModel):
     """The drill-down portion of a consolidated holding — one row per account."""
 
@@ -500,24 +486,6 @@ class PerformanceSeries(BaseModel):
     equation_receipt: PerformanceEquationReceipt | None
 
 
-class CashflowGroupOut(BaseModel):
-    """A summary row for a (type, subtype) group of investment transactions."""
-
-    type: str
-    subtype: str | None
-    count: int
-    sum_amount: Decimal
-    classified_as_external_cashflow: bool
-
-
-class CashflowAuditOut(BaseModel):
-    start_date: date
-    end_date: date
-    groups: list[CashflowGroupOut]
-    net_external_cashflow_in: Decimal
-    notes: list[str]
-
-
 class DataQualityFindingOut(BaseModel):
     """A single data-quality issue surfaced for the user.
 
@@ -595,6 +563,12 @@ class TransactionOverrideIn(BaseModel):
     plaid_investment_transaction_id: str
     classification: str  # external_in | external_out | internal
     notes: str | None = None
+
+
+class BulkTransactionOverrideIn(BaseModel):
+    """Set / replace cashflow classifications for a batch of transactions."""
+
+    items: list[TransactionOverrideIn] = Field(min_length=1, max_length=500)
 
 
 class TransactionOverrideOut(BaseModel):

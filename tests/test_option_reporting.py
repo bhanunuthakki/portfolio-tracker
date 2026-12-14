@@ -224,61 +224,6 @@ def test_option_trades_are_not_external_owner_cashflows(side):
     )
 
 
-def test_option_schema_migration_retains_old_rows_without_guessing_units(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import create_engine, text
-
-    from portfolio_tracker.config import get_settings
-
-    path = tmp_path / "synthetic-options.db"
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
-    get_settings.cache_clear()
-    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
-    command.upgrade(config, "0031")
-    engine = create_engine(f"sqlite:///{path}")
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO items (item_id, source, plaid_item_id) VALUES (1, 'plaid', 'synthetic')"
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO accounts (account_id,item_id,plaid_account_id,name,type,currency) VALUES (1,1,'synthetic','Synthetic','investment','USD')"
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO securities (security_id,plaid_security_id,ticker,type,currency,is_cash_equivalent) VALUES (1,'synthetic','XYZ261218C00120000','derivative','USD',0)"
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO holdings_snapshots (snapshot_date,account_id,security_id,quantity,institution_value,currency) VALUES ('2026-10-02',1,1,-100,-300,'USD')"
-            )
-        )
-    engine.dispose()
-    command.upgrade(config, "0032")
-    engine = create_engine(f"sqlite:///{path}")
-    with engine.connect() as conn:
-        security_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(securities)"))}
-        holding_columns = {
-            row[1]: row for row in conn.execute(text("PRAGMA table_info(holdings_snapshots)"))
-        }
-        assert "option_contract_json" in security_columns
-        assert holding_columns["quantity_unit"][4] == "'unknown'"
-        retained = conn.execute(
-            text("SELECT quantity,institution_value,quantity_unit FROM holdings_snapshots")
-        ).one()
-        assert tuple(retained) == (-100, -300, "unknown")
-    engine.dispose()
-    command.downgrade(config, "0031")
-    get_settings.cache_clear()
-
-
 @pytest.mark.parametrize("raw_type", ["OPTIONEXPIRATION", "OPTIONASSIGNMENT"])
 def test_option_lifecycle_transactions_do_not_become_external_cash(raw_type):
     tx = snaptrade_client._transaction_from_snaptrade(

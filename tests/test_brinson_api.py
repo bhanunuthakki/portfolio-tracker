@@ -1,19 +1,17 @@
-"""HTTP surface for GET /api/portfolio/brinson."""
+"""HTTP surface for GET /api/v1/analytics/attribution (Brinson-Fachler)."""
 
 from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal
 
+from factories import holding, transaction, yfinance_split_adjusted_price
+
 from portfolio_tracker.models import (
     Account,
     Benchmark,
     HoldingSnapshot,
-    InvestmentTransaction,
     Item,
-    Price,
-    PriceAdjustmentBasis,
-    PriceSource,
     Security,
     SecurityClassification,
 )
@@ -58,32 +56,14 @@ def _seed(session) -> None:
     while current < _END:
         session.add_all(
             [
-                Price(
-                    security_id=nvda.security_id,
-                    date=current,
-                    close=Decimal(100),
-                    source=PriceSource.YFINANCE.value,
-                    adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-                ),
-                Price(
-                    security_id=jpm.security_id,
-                    date=current,
-                    close=Decimal(100),
-                    source=PriceSource.YFINANCE.value,
-                    adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-                ),
+                yfinance_split_adjusted_price(nvda, current, 100),
+                yfinance_split_adjusted_price(jpm, current, 100),
             ]
         )
         current += timedelta(days=7)
 
     def snap(sec: Security, d: date, value: str) -> HoldingSnapshot:
-        return HoldingSnapshot(
-            snapshot_date=d,
-            account_id=acct.account_id,
-            security_id=sec.security_id,
-            quantity=Decimal(10),
-            institution_value=Decimal(value),
-        )
+        return holding(acct, sec, d, 10, institution_value=value)
 
     # NVDA 1000 -> 1300 (+30%); JPM 1000 -> 1050 (+5%).
     session.add_all(
@@ -92,34 +72,10 @@ def _seed(session) -> None:
             snap(nvda, _END, "1300"),
             snap(jpm, _START, "1000"),
             snap(jpm, _END, "1050"),
-            Price(
-                security_id=nvda.security_id,
-                date=_START,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-            Price(
-                security_id=nvda.security_id,
-                date=_END,
-                close=Decimal(130),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-            Price(
-                security_id=jpm.security_id,
-                date=_START,
-                close=Decimal(100),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
-            Price(
-                security_id=jpm.security_id,
-                date=_END,
-                close=Decimal(105),
-                source=PriceSource.YFINANCE.value,
-                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
-            ),
+            yfinance_split_adjusted_price(nvda, _START, 100),
+            yfinance_split_adjusted_price(nvda, _END, 130),
+            yfinance_split_adjusted_price(jpm, _START, 100),
+            yfinance_split_adjusted_price(jpm, _END, 105),
         ]
     )
 
@@ -154,9 +110,9 @@ def _seed(session) -> None:
 
 def test_brinson(client, session):
     _seed(session)
-    resp = client.get(f"/api/portfolio/brinson?start_date={_START}&end_date={_END}")
+    resp = client.get(f"/api/v1/analytics/attribution?start_date={_START}&end_date={_END}")
     assert resp.status_code == 200
-    data = resp.json()
+    data = resp.json()["attribution"]
 
     assert data["benchmark"] == "SPY"
     # Sleeve return = total P&L / total beginning value = 350 / 2000 = 17.5%.
@@ -197,9 +153,9 @@ def test_brinson(client, session):
 
 
 def test_brinson_empty_book(client):
-    resp = client.get(f"/api/portfolio/brinson?start_date={_START}&end_date={_END}")
+    resp = client.get(f"/api/v1/analytics/attribution?start_date={_START}&end_date={_END}")
     assert resp.status_code == 200
-    data = resp.json()
+    data = resp.json()["attribution"]
     assert data["portfolio_return_pct"] is None
     assert float(data["classified_value"]) == 0.0
     assert any("No classifiable equity positions" in n for n in data["notes"])
@@ -210,19 +166,21 @@ def test_brinson_propagates_unmatched_share_movement_unavailable(client, session
     account = session.query(Account).one()
     security = session.query(Security).filter(Security.ticker == "NVDA").one()
     session.add(
-        InvestmentTransaction(
-            plaid_investment_transaction_id="tx-unmatched-transfer",
-            account_id=account.account_id,
-            security_id=security.security_id,
-            date=date(2025, 5, 15),
-            type="transfer",
-            quantity=Decimal(1),
-            amount=Decimal(0),
+        transaction(
+            "tx-unmatched-transfer",
+            account,
+            date(2025, 5, 15),
+            "transfer",
+            security=security,
+            quantity=1,
+            amount=0,
         )
     )
     session.commit()
 
-    data = client.get(f"/api/portfolio/brinson?start_date={_START}&end_date={_END}").json()
+    data = client.get(f"/api/v1/analytics/attribution?start_date={_START}&end_date={_END}").json()[
+        "attribution"
+    ]
 
     assert data["calculation_status"] == "unavailable"
     assert "share_movement_unmatched" in data["calculation_reason_codes"]

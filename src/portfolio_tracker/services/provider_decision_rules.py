@@ -277,17 +277,185 @@ def resolve(
     return None
 
 
+def _chunked_ids(values: list[str], size: int = 900) -> Iterable[list[str]]:
+    for idx in range(0, len(values), size):
+        yield values[idx : idx + size]
+
+
 def resolve_events(
     session: Session,
     rows: Iterable[
         tuple[CashFlowSourceEvent, CashFlowSourceAttestation, CashFlowReconciliationDecision]
     ],
     universe: frozenset[int],
+    *,
+    window_start: date | None = None,
+    window_end: date | None = None,
 ) -> dict[str, RuleResolution]:
-    """Resolve each eligible (event, attestation, current decision) triple."""
-    resolved: dict[str, RuleResolution] = {}
+    """Batch-resolve each eligible (event, attestation, current decision) triple.
+
+    Preloads target transactions and ACATS opposite-leg candidates in bulk so
+    overlapping rolling attestations never trigger N+1 SQL queries.
+    """
+    candidates: list[
+        tuple[CashFlowSourceEvent, CashFlowSourceAttestation, CashFlowReconciliationDecision]
+    ] = []
+    seen_event_ids: set[str] = set()
     for event, attestation, decision in rows:
-        resolution = resolve(session, event, attestation, decision, universe)
-        if resolution is not None:
-            resolved[event.source_event_id] = resolution
+        if event.source_event_id in seen_event_ids:
+            continue
+        if decision.resolution_kind != "unresolved" or decision.decision_authority != "provider":
+            continue
+        if decision.superseded_at is not None or not event.source_record_id:
+            continue
+        seen_event_ids.add(event.source_event_id)
+        candidates.append((event, attestation, decision))
+    if not candidates:
+        return {}
+
+    record_ids = sorted(
+        {event.source_record_id for event, _, _ in candidates if event.source_record_id}
+    )
+    tx_by_id: dict[str, InvestmentTransaction] = {}
+    for chunk in _chunked_ids(record_ids):
+        for tx in session.scalars(
+            select(InvestmentTransaction).where(
+                InvestmentTransaction.plaid_investment_transaction_id.in_(chunk)
+            )
+        ).all():
+            tx_by_id[tx.plaid_investment_transaction_id] = tx
+
+    # Identify in-kind candidates needing ACATS opposite-leg lookup and bulk-fetch once.
+    in_kind_sids: set[int] = set()
+    in_kind_dates: list[date] = []
+    for event, attestation, decision in candidates:
+        if decision.assumption_code not in _IN_KIND_ASSUMPTIONS:
+            continue
+        tx = tx_by_id.get(event.source_record_id or "")
+        if tx is None or tx.account_id != attestation.account_id or tx.security_id is None:
+            continue
+        if (
+            Decimal(tx.amount or 0) == 0
+            and Decimal(tx.quantity or 0) != 0
+            and _direction(tx) is not None
+        ):
+            in_kind_sids.add(tx.security_id)
+            in_kind_dates.append(tx.date)
+
+    acats_by_key: dict[tuple[int, str], list[InvestmentTransaction]] = {}
+    if in_kind_sids and universe:
+        min_date = min(in_kind_dates) - _PAIR_WINDOW
+        max_date = max(in_kind_dates) + _PAIR_WINDOW
+        for cand in session.scalars(
+            select(InvestmentTransaction)
+            .where(InvestmentTransaction.account_id.in_(universe))
+            .where(InvestmentTransaction.security_id.in_(in_kind_sids))
+            .where(InvestmentTransaction.subtype.in_((_ACATS_IN, _ACATS_OUT)))
+            .where(InvestmentTransaction.date >= min_date)
+            .where(InvestmentTransaction.date <= max_date)
+        ).all():
+            if cand.security_id is not None and cand.subtype is not None:
+                acats_by_key.setdefault((cand.security_id, cand.subtype), []).append(cand)
+
+    resolved: dict[str, RuleResolution] = {}
+    for event, attestation, decision in candidates:
+        transaction = tx_by_id.get(event.source_record_id or "")
+        if transaction is None or transaction.account_id != attestation.account_id:
+            continue
+        amount = Decimal(transaction.amount or 0)
+        quantity = Decimal(transaction.quantity or 0)
+        source_amount = Decimal(event.source_amount)
+        resolved_date = (
+            event.activity_date or event.process_date or event.settlement_date or transaction.date
+        )
+        ruling_start = resolved_date if window_start is None else min(window_start, resolved_date)
+        ruling_end = resolved_date if window_end is None else max(window_end, resolved_date)
+
+        if amount == 0 and quantity == 0 and source_amount == 0:
+            resolved[event.source_event_id] = RuleResolution(
+                source_event_id=event.source_event_id,
+                rule="zero_economics",
+                classification="internal",
+                record_transaction_id=transaction.plaid_investment_transaction_id,
+                event_date=resolved_date,
+            )
+            continue
+        if (
+            decision.assumption_code in _CONTRIBUTION_ASSUMPTIONS
+            and (transaction.name or "").strip().lower() == "contribution"
+            and amount > 0
+            and source_amount > 0
+        ):
+            resolved[event.source_event_id] = RuleResolution(
+                source_event_id=event.source_event_id,
+                rule="contribution_inflow",
+                classification="external_in",
+                record_transaction_id=transaction.plaid_investment_transaction_id,
+                event_date=resolved_date,
+            )
+            continue
+        if (
+            decision.assumption_code in _IN_KIND_ASSUMPTIONS
+            and amount == 0
+            and quantity != 0
+            and transaction.security_id is not None
+        ):
+            direction = _direction(transaction)
+            if direction is not None:
+                opposite_subtype = _ACATS_IN if direction == "out" else _ACATS_OUT
+                abs_qty = abs(quantity)
+                pool = acats_by_key.get((transaction.security_id, opposite_subtype), ())
+                if any(
+                    cand.account_id != transaction.account_id
+                    and abs((cand.date - transaction.date).days) <= _PAIR_WINDOW.days
+                    and abs(abs(Decimal(cand.quantity or 0)) - abs_qty) <= _QUANTITY_TOLERANCE
+                    for cand in pool
+                ):
+                    resolved[event.source_event_id] = RuleResolution(
+                        source_event_id=event.source_event_id,
+                        rule="paired_in_kind_transfer",
+                        classification="internal",
+                        record_transaction_id=transaction.plaid_investment_transaction_id,
+                        event_date=resolved_date,
+                    )
+                    continue
+        if (
+            decision.assumption_code in _ACTIVITY_TYPE_ASSUMPTIONS
+            and amount == 0
+            and source_amount == 0
+            and quantity > 0
+            and transaction.security_id is not None
+        ):
+            if _is_rsu_lapse_tx(transaction) and transaction.account_id in zero_value_account_ids(
+                session, ruling_start, ruling_end
+            ):
+                resolved[event.source_event_id] = RuleResolution(
+                    source_event_id=event.source_event_id,
+                    rule="rsu_vest_lapse",
+                    classification="internal",
+                    record_transaction_id=transaction.plaid_investment_transaction_id,
+                    event_date=resolved_date,
+                )
+                continue
+            if (
+                (transaction.type or "").strip().lower() == "other"
+                and (transaction.subtype or "").strip().lower() == "other"
+                and _has_sibling_rsu_lapse(
+                    session,
+                    transaction,
+                    universe,
+                    ruling_start=ruling_start,
+                    ruling_end=ruling_end,
+                )
+            ):
+                resolved[event.source_event_id] = RuleResolution(
+                    source_event_id=event.source_event_id,
+                    rule="rsu_net_share_delivery",
+                    classification="external_in",
+                    record_transaction_id=transaction.plaid_investment_transaction_id,
+                    event_date=resolved_date,
+                )
     return resolved
+
+
+resolve_provider_decisions_batch = resolve_events

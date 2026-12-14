@@ -45,7 +45,8 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
-  listItems: (): Promise<ItemOut[]> => request("/api/plaid/items"),
+  listItems: (options?: { signal?: AbortSignal }): Promise<ItemOut[]> =>
+    request("/api/plaid/items", { signal: options?.signal }),
 
   unlinkItem: (itemId: number): Promise<void> =>
     request(`/api/plaid/items/${itemId}`, { method: "DELETE" }),
@@ -56,18 +57,25 @@ export const api = {
       body: JSON.stringify({ is_data_active: isActive }),
     }),
 
-  latestHoldings: (): Promise<ConsolidatedHoldingOut[]> =>
-    request("/api/portfolio/holdings"),
+  latestHoldings: (options?: {
+    signal?: AbortSignal;
+  }): Promise<ConsolidatedHoldingOut[]> =>
+    request("/api/portfolio/holdings", { signal: options?.signal }),
 
-  positioning: (params?: {
-    startDate?: string;
-    endDate?: string;
-  }): Promise<PositioningOut> => {
+  positioning: (
+    params?: {
+      startDate?: string;
+      endDate?: string;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<PositioningOut> => {
     const search = new URLSearchParams();
     if (params?.startDate) search.set("start_date", params.startDate);
     if (params?.endDate) search.set("end_date", params.endDate);
     const qs = search.toString();
-    return request(`/api/portfolio/positioning${qs ? `?${qs}` : ""}`);
+    return request(`/api/portfolio/positioning${qs ? `?${qs}` : ""}`, {
+      signal: options?.signal,
+    });
   },
 
   setSecurityClassification: (input: {
@@ -86,10 +94,11 @@ export const api = {
       method: "DELETE",
     }),
 
-  dataQuality: (): Promise<DataQualityReportOut> =>
-    request("/api/portfolio/data-quality"),
+  dataQuality: (options?: { signal?: AbortSignal }): Promise<DataQualityReportOut> =>
+    request("/api/portfolio/data-quality", { signal: options?.signal }),
 
-  getPolicy: (): Promise<PolicyOut> => request("/api/policy"),
+  getPolicy: (options?: { signal?: AbortSignal }): Promise<PolicyOut> =>
+    request("/api/policy", { signal: options?.signal }),
 
   putPolicy: (input: PolicyReplaceIn): Promise<PolicyOut> =>
     request("/api/policy", {
@@ -136,6 +145,14 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  setTransactionOverridesBulk: (
+    items: TransactionOverrideIn[],
+  ): Promise<TransactionOverrideOut[]> =>
+    request("/api/overrides/transactions/bulk", {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
+
   deleteTransactionOverride: (
     plaidInvestmentTransactionId: string,
   ): Promise<void> =>
@@ -144,22 +161,29 @@ export const api = {
       { method: "DELETE" },
     ),
 
-  transactions: (params?: {
-    startDate?: string;
-    endDate?: string;
-    limit?: number;
-  }): Promise<InvestmentTransactionOut[]> => {
+  transactions: (
+    params?: {
+      startDate?: string;
+      endDate?: string;
+      limit?: number;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<InvestmentTransactionOut[]> => {
     const search = new URLSearchParams();
     if (params?.startDate) search.set("start_date", params.startDate);
     if (params?.endDate) search.set("end_date", params.endDate);
     if (params?.limit) search.set("limit", String(params.limit));
     const qs = search.toString();
-    return request(`/api/portfolio/transactions${qs ? `?${qs}` : ""}`);
+    return request(`/api/portfolio/transactions${qs ? `?${qs}` : ""}`, {
+      signal: options?.signal,
+    });
   },
 
   // SnapTrade
-  snaptradeStatus: (): Promise<{ configured: boolean }> =>
-    request("/api/snaptrade/status"),
+  snaptradeStatus: (options?: {
+    signal?: AbortSignal;
+  }): Promise<{ configured: boolean }> =>
+    request("/api/snaptrade/status", { signal: options?.signal }),
 
   snaptradePortalUrl: (
     profile: "primary" | "spouse" = "primary",

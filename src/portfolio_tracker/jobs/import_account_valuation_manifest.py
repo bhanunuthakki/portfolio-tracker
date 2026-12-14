@@ -43,13 +43,9 @@ with owner-only permissions.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -74,6 +70,14 @@ from portfolio_tracker.services.account_valuations import (
     account_valuation_observation_payload,
     record_account_valuation_observation,
     stored_account_valuation_observation_payload,
+)
+from portfolio_tracker.services.evidence import (
+    canonical_sha256,
+    file_sha256,
+    optional_decimal_text,
+    paths_alias,
+    sha256_hex,
+    write_private_file,
 )
 
 EntryStatus = Literal["existing_exact", "missing_insert", "conflict"]
@@ -150,8 +154,8 @@ class ValuationImportEntry:
             "observation_key": self.observation_key,
             "as_of_date": self.value.as_of_date.isoformat(),
             "as_of_at": _datetime_text(self.value.as_of_at),
-            "total_value": _decimal_text(self.value.total_value),
-            "cash_value": _decimal_text(self.value.cash_value),
+            "total_value": optional_decimal_text(self.value.total_value),
+            "cash_value": optional_decimal_text(self.value.cash_value),
             "currency": self.value.currency,
             "is_complete": self.value.is_complete,
             "is_empty": self.value.is_empty,
@@ -191,27 +195,6 @@ def _require_exact_keys(value: dict[str, object], expected: frozenset[str], labe
         raise ValuationManifestValidationError(
             f"{label} keys must match schema exactly; missing={missing}, extra={extra}"
         )
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _json_sha256(value: object) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _decimal_text(value: Decimal | None) -> str | None:
-    if value is None:
-        return None
-    if value == 0:
-        return "0"
-    return format(value.normalize(), "f")
 
 
 def _datetime_text(value: datetime | None) -> str | None:
@@ -297,7 +280,7 @@ def _account_state_payload(
 
 def canonical_account_identity_sha256(account: Account, item: Item) -> str:
     """Commit to the local account and its stable aggregator identity."""
-    return _json_sha256(
+    return canonical_sha256(
         _account_identity_payload(
             account_id=account.account_id,
             item_id=account.item_id,
@@ -320,14 +303,14 @@ def canonical_manifest_value_sha256(
     is_empty: bool,
 ) -> str:
     """Commit to the exact source location and interpreted broker total."""
-    return _json_sha256(
+    return canonical_sha256(
         {
             "source_document_sha256": source_document_sha256,
             "source_locator": source_locator,
             "as_of_date": as_of_date.isoformat(),
             "as_of_at": _datetime_text(as_of_at),
-            "total_value": _decimal_text(total_value),
-            "cash_value": _decimal_text(cash_value),
+            "total_value": optional_decimal_text(total_value),
+            "cash_value": optional_decimal_text(cash_value),
             "currency": currency,
             "is_complete": is_complete,
             "is_empty": is_empty,
@@ -360,7 +343,7 @@ def _database_state_sha256(session: Session, account: Account, item: Item) -> st
         raise ValuationImportConflictError(
             "stored account valuation failed canonical integrity validation"
         ) from exc
-    return _json_sha256(
+    return canonical_sha256(
         {
             "account": _account_state_payload(
                 account_id=account.account_id,
@@ -389,7 +372,7 @@ def _read_manifest(path: Path) -> tuple[dict[str, object], str]:
         raise ValuationManifestValidationError("manifest must be a JSON object")
     manifest = cast(dict[str, object], parsed)
     _require_exact_keys(manifest, _TOP_KEYS, "manifest")
-    return manifest, hashlib.sha256(raw).hexdigest()
+    return manifest, sha256_hex(raw)
 
 
 def _build_entries(
@@ -576,7 +559,7 @@ def build_account_valuation_import_plan(
     document_sha = _required_string(
         manifest["source_document_sha256"], "source_document_sha256", maximum=64
     )
-    if not _SHA256_RE.fullmatch(document_sha) or _file_sha256(source_path) != document_sha:
+    if not _SHA256_RE.fullmatch(document_sha) or file_sha256(source_path) != document_sha:
         raise ValuationManifestValidationError(
             "source_document_sha256 does not match the exact evidence file"
         )
@@ -632,7 +615,7 @@ def build_account_valuation_import_plan(
         account_identity_sha256=actual_identity,
         database_state_sha256=state_sha,
         entries=entries,
-        plan_digest=_json_sha256(digest_payload),
+        plan_digest=canonical_sha256(digest_payload),
     )
 
 
@@ -657,38 +640,16 @@ def write_account_valuation_import_preview(
     plan: AccountValuationImportPlan, preview_path: Path
 ) -> None:
     """Atomically write the exact private plan with owner-only permissions."""
-    if _paths_alias(preview_path, plan.manifest_path) or _paths_alias(
-        preview_path, plan.source_path
-    ):
+    if paths_alias(preview_path, plan.manifest_path) or paths_alias(preview_path, plan.source_path):
         raise ValuationManifestValidationError(
             "preview path must not alias the manifest or source evidence"
         )
     preview_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temp_name = tempfile.mkstemp(
-        prefix=f".{preview_path.name}.", dir=preview_path.parent
+    write_private_file(
+        preview_path,
+        (json.dumps(_preview_payload(plan), indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        replace=True,
     )
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(_preview_payload(plan), output, indent=2, sort_keys=True)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temp_name, preview_path)
-        os.chmod(preview_path, 0o600)
-    except BaseException:
-        with suppress(FileNotFoundError):
-            os.unlink(temp_name)
-        raise
-
-
-def _paths_alias(first: Path, second: Path) -> bool:
-    if first.resolve(strict=False) == second.resolve(strict=False):
-        return True
-    try:
-        return first.exists() and second.exists() and os.path.samefile(first, second)
-    except OSError:
-        return False
 
 
 def _live_sqlite_path(session: Session) -> Path:
@@ -778,7 +739,7 @@ def _backup_state_sha256(backup_path: Path, account_id: int) -> str:
         ) from exc
     finally:
         connection.close()
-    return _json_sha256(
+    return canonical_sha256(
         {
             "account": _account_state_payload(
                 account_id=cast(int, row[0]),
@@ -825,7 +786,7 @@ def apply_account_valuation_import_plan(
     expected_plan_digest: str,
 ) -> int:
     """Apply only an unchanged, conflict-free plan backed by a restorable DB."""
-    if _paths_alias(preview_path, manifest_path) or _paths_alias(preview_path, source_path):
+    if paths_alias(preview_path, manifest_path) or paths_alias(preview_path, source_path):
         raise ValuationImportConflictError(
             "preview path must not alias the manifest or source evidence"
         )

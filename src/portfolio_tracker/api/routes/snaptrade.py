@@ -20,10 +20,12 @@ the profile so re-runs are idempotent: `local-{profile}-snaptrade`.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import delete, select
@@ -59,9 +61,49 @@ from portfolio_tracker.services.provider_transaction_provenance import (
     persist_provider_account_attestation_with_correction_approvals,
 )
 from portfolio_tracker.snaptrade_client import (
+    SnapTradeBrokerageAuthorization,
+    SnapTradeHoldingsResponse,
     SnapTradeNotConfiguredError,
+    SnapTradeTransactionsResponse,
     SnapTradeUserCredentials,
 )
+
+_DEFAULT_LIST_USER_ACCOUNTS = snaptrade_client.list_user_accounts
+_IN_CLAUSE_CHUNK = 900
+
+
+@dataclass(frozen=True)
+class _PrefetchedAccountSync:
+    snaptrade_account_id: str
+    plaid_shaped_account: PlaidAccount
+    holdings_resp: SnapTradeHoldingsResponse
+    holdings_fetched_at: datetime
+    activities: SnapTradeTransactionsResponse
+    activities_captured_at: datetime
+
+
+@dataclass(frozen=True)
+class _PrefetchedAuthSync:
+    auth: SnapTradeBrokerageAuthorization
+    accounts: tuple[_PrefetchedAccountSync, ...]
+
+
+def _existing_transaction_ids(session: Session, tx_ids: list[str]) -> set[str]:
+    unique_ids = list(dict.fromkeys(tx_ids))
+    if not unique_ids:
+        return set()
+    existing: set[str] = set()
+    for idx in range(0, len(unique_ids), _IN_CLAUSE_CHUNK):
+        chunk = unique_ids[idx : idx + _IN_CLAUSE_CHUNK]
+        existing.update(
+            session.scalars(
+                select(InvestmentTransaction.plaid_investment_transaction_id).where(
+                    InvestmentTransaction.plaid_investment_transaction_id.in_(chunk)
+                )
+            )
+        )
+    return existing
+
 
 router = APIRouter(prefix="/api/snaptrade", tags=["snaptrade"])
 
@@ -174,30 +216,72 @@ def sync_with_transaction_correction_approvals(
         )
 
     authorizations = snaptrade_client.list_brokerage_authorizations(creds)
+    today = date.today()
+    backfill_start = today - timedelta(days=lookback_days)
+
+    # Prefetch all remote SnapTrade payloads before starting DB writes so
+    # SQLite write locks are never held across network I/O and failures stay atomic.
+    accounts_by_auth: dict[str, list[tuple[str, PlaidAccount]]] | None = (
+        snaptrade_client.list_all_user_accounts(creds)
+        if snaptrade_client.list_user_accounts is _DEFAULT_LIST_USER_ACCOUNTS
+        else None
+    )
+    prefetched_auths: list[_PrefetchedAuthSync] = []
+    for auth in authorizations:
+        raw_accounts = (
+            accounts_by_auth.get(auth.authorization_id, [])
+            if accounts_by_auth is not None
+            else snaptrade_client.list_user_accounts(creds, auth.authorization_id)
+        )
+        prefetched_accounts: list[_PrefetchedAccountSync] = []
+        for snaptrade_account_id, plaid_shaped_account in raw_accounts:
+            if plaid_shaped_account.type not in INVESTMENT_ACCOUNT_TYPES:
+                continue
+            holdings_resp = snaptrade_client.get_holdings(creds, snaptrade_account_id)
+            holdings_fetched_at = datetime.now(UTC)
+            activities = snaptrade_client.get_account_activities(
+                creds, snaptrade_account_id, backfill_start, today
+            )
+            activities_captured_at = datetime.now(UTC)
+            if activities.delivery is None:
+                raise ProviderPayloadError("SnapTrade activity delivery receipt is missing")
+            prefetched_accounts.append(
+                _PrefetchedAccountSync(
+                    snaptrade_account_id=snaptrade_account_id,
+                    plaid_shaped_account=plaid_shaped_account,
+                    holdings_resp=holdings_resp,
+                    holdings_fetched_at=holdings_fetched_at,
+                    activities=activities,
+                    activities_captured_at=activities_captured_at,
+                )
+            )
+        prefetched_auths.append(_PrefetchedAuthSync(auth=auth, accounts=tuple(prefetched_accounts)))
+
     items_synced = 0
     accounts_synced = 0
     holdings_written = 0
     transactions_written = 0
     descriptions_preserved = 0
-    today = date.today()
-    backfill_start = today - timedelta(days=lookback_days)
 
-    for auth in authorizations:
+    for auth_sync in prefetched_auths:
+        auth = auth_sync.auth
         item = _upsert_item(session, profile, creds, auth)
         items_synced += 1
 
-        accounts = snaptrade_client.list_user_accounts(creds, auth.authorization_id)
         item_has_investment_accounts = False
         item_holdings_available = True
-        for snaptrade_account_id, plaid_shaped_account in accounts:
-            if plaid_shaped_account.type not in INVESTMENT_ACCOUNT_TYPES:
-                continue
+        for acct_sync in auth_sync.accounts:
+            snaptrade_account_id = acct_sync.snaptrade_account_id
+            plaid_shaped_account = acct_sync.plaid_shaped_account
+            holdings_resp = acct_sync.holdings_resp
+            fetched_at = acct_sync.holdings_fetched_at
+            activities = acct_sync.activities
+            activities_captured_at = acct_sync.activities_captured_at
+
             item_has_investment_accounts = True
             account = upsert_account(session, item.item_id, plaid_shaped_account)
             accounts_synced += 1
 
-            holdings_resp = snaptrade_client.get_holdings(creds, snaptrade_account_id)
-            fetched_at = datetime.now(UTC)
             holdings_available = _holdings_are_available(auth, plaid_shaped_account)
             item_holdings_available = item_holdings_available and holdings_available
             holdings_account = next(
@@ -272,42 +356,31 @@ def sync_with_transaction_correction_approvals(
                         is_empty=is_empty,
                     ),
                 )
+            holdings_security_to_id: dict[str, int] = {}
             for sec in holdings_resp.securities:
-                upsert_security(session, sec)
+                stored_sec = upsert_security(session, sec)
+                holdings_security_to_id[sec.plaid_security_id] = stored_sec.security_id
             session.flush()
 
-            # Clear today's snapshot rows for this account before writing the
-            # fresh set (mirrors jobs/snapshot.py). A merge-only upsert would
-            # leave a phantom row for any position the user fully exited
-            # between two same-day syncs — the new response never names it, so
-            # the stale row would survive and inflate today's value.
+            # Clear today's broker snapshot rows for this account before writing
+            # the fresh set (mirrors jobs/snapshot.py) while preserving manual
+            # gap-fill rows.
             if holdings_available:
                 session.execute(
                     delete(HoldingSnapshot)
                     .where(HoldingSnapshot.snapshot_date == today)
                     .where(HoldingSnapshot.account_id == account.account_id)
+                    .where(HoldingSnapshot.origin == "broker")
                 )
 
             for h in holdings_resp.holdings if holdings_available else ():
-                security = next(
-                    (
-                        s
-                        for s in holdings_resp.securities
-                        if s.plaid_security_id == h.plaid_security_id
-                    ),
-                    None,
-                )
-                if security is None:
+                stored_security_id = holdings_security_to_id.get(h.plaid_security_id)
+                if stored_security_id is None:
                     continue
-                from portfolio_tracker.models import Security
-
-                stored_security = session.execute(
-                    select(Security).where(Security.plaid_security_id == security.plaid_security_id)
-                ).scalar_one()
                 snap = HoldingSnapshot(
                     snapshot_date=today,
                     account_id=account.account_id,
-                    security_id=stored_security.security_id,
+                    security_id=stored_security_id,
                     quantity=h.quantity,
                     quantity_unit=h.quantity_unit,
                     institution_price=h.institution_price,
@@ -318,33 +391,31 @@ def sync_with_transaction_correction_approvals(
                 session.merge(snap)
                 holdings_written += 1
 
-            activities = snaptrade_client.get_account_activities(
-                creds, snaptrade_account_id, backfill_start, today
-            )
-            activities_captured_at = datetime.now(UTC)
-            if activities.delivery is None:
-                raise ProviderPayloadError("SnapTrade activity delivery receipt is missing")
             snaptrade_security_to_id: dict[str, int] = {}
             for sec in activities.securities:
                 stored_security = upsert_security(session, sec)
                 snaptrade_security_to_id[sec.plaid_security_id] = stored_security.security_id
             session.flush()
-            for tx in activities.transactions:
-                from portfolio_tracker.models import Security as Sec
 
-                security_id: int | None = None
-                if tx.plaid_security_id is not None:
-                    stored = session.execute(
-                        select(Sec).where(Sec.plaid_security_id == tx.plaid_security_id)
-                    ).scalar_one_or_none()
-                    if stored is not None:
-                        security_id = stored.security_id
-                existing = session.get(InvestmentTransaction, tx.plaid_investment_transaction_id)
-                if existing is not None:
+            existing_tx_ids = _existing_transaction_ids(
+                session,
+                [tx.plaid_investment_transaction_id for tx in activities.transactions],
+            )
+            new_txs: list[InvestmentTransaction] = []
+            seen_new_ids: set[str] = set()
+            for tx in activities.transactions:
+                tx_id = tx.plaid_investment_transaction_id
+                if tx_id in existing_tx_ids or tx_id in seen_new_ids:
                     continue
-                session.add(
+                seen_new_ids.add(tx_id)
+                security_id: int | None = (
+                    snaptrade_security_to_id.get(tx.plaid_security_id)
+                    if tx.plaid_security_id is not None
+                    else None
+                )
+                new_txs.append(
                     InvestmentTransaction(
-                        plaid_investment_transaction_id=tx.plaid_investment_transaction_id,
+                        plaid_investment_transaction_id=tx_id,
                         account_id=account.account_id,
                         security_id=security_id,
                         date=tx.date,
@@ -358,7 +429,10 @@ def sync_with_transaction_correction_approvals(
                         currency=tx.currency,
                     )
                 )
-                transactions_written += 1
+            if new_txs:
+                session.add_all(new_txs)
+                transactions_written += len(new_txs)
+            assert activities.delivery is not None
             attestation_result = persist_provider_account_attestation_with_correction_approvals(
                 session,
                 ProviderAccountTransactionCapture(
@@ -409,13 +483,8 @@ def _ensure_user_registered(
     session: Session, profile: SnapTradeProfile
 ) -> SnapTradeUserCredentials:
     """Register the SnapTrade user for `profile` if needed and persist the
-    secret IMMEDIATELY. Without persistence, opening the portal generates
-    a secret we never see again and `sync` later 404s.
-
-    If a previous run registered the user but lost the secret (early bug
-    pre-`snaptrade_users` table), `register_user` will fail with "user
-    already exists". We auto-recover by deleting and re-registering — but
-    this WIPES brokerage connections, so the user must re-link via portal.
+    secret IMMEDIATELY. Never auto-deletes an existing remote user on 400/409
+    because deleting a SnapTrade user wipes all remote brokerage connections.
     """
     existing = _load_credentials(session, profile)
     if existing is not None:
@@ -426,11 +495,26 @@ def _ensure_user_registered(
         creds = snaptrade_client.register_user(target_user_id)
     except SnapTradeNotConfiguredError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    except snaptrade_client.SnapTradeUserAlreadyExistsError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            (
+                "SnapTrade user already exists remotely without a local secret. "
+                "Automatic deletion is disabled to protect linked brokerage connections; "
+                "restore the local snaptrade_users record or confirm manual recovery."
+            ),
+        ) from exc
     except Exception as exc:
-        if not snaptrade_client.is_user_already_exists_error(exc):
-            raise
-        # Lost-secret recovery path. Destructive on SnapTrade's side.
-        creds = snaptrade_client.recover_user(target_user_id)
+        if snaptrade_client.is_user_already_exists_error(exc):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                (
+                    "SnapTrade user already exists remotely without a local secret. "
+                    "Automatic deletion is disabled to protect linked brokerage connections; "
+                    "restore the local snaptrade_users record or confirm manual recovery."
+                ),
+            ) from None
+        raise
 
     record = SnapTradeUser(
         user_id=creds.user_id,
@@ -465,7 +549,16 @@ def _upsert_item(
     ).scalar_one_or_none()
     if existing is not None:
         existing.institution_name = auth.brokerage_name
-        existing.snaptrade_user_secret_encrypted = encrypt_token(creds.user_secret)
+        needs_reencrypt = True
+        if existing.snaptrade_user_secret_encrypted is not None:
+            try:
+                needs_reencrypt = (
+                    decrypt_token(existing.snaptrade_user_secret_encrypted) != creds.user_secret
+                )
+            except InvalidToken:
+                needs_reencrypt = True
+        if needs_reencrypt:
+            existing.snaptrade_user_secret_encrypted = encrypt_token(creds.user_secret)
         return existing
     item = Item(
         source=ItemSource.SNAPTRADE.value,

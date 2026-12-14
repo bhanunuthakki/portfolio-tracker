@@ -77,22 +77,31 @@ def _account_snapshot_values(
     session: Session,
 ) -> dict[int, tuple[date, Decimal]]:
     """Each account's own latest snapshot date and total value on that date."""
-    latest_rows = session.execute(
-        select(HoldingSnapshot.account_id, func.max(HoldingSnapshot.snapshot_date)).group_by(
-            HoldingSnapshot.account_id
+    latest_subq = (
+        select(
+            HoldingSnapshot.account_id.label("account_id"),
+            func.max(HoldingSnapshot.snapshot_date).label("latest_date"),
         )
+        .group_by(HoldingSnapshot.account_id)
+        .subquery()
+    )
+    rows = session.execute(
+        select(
+            latest_subq.c.account_id,
+            latest_subq.c.latest_date,
+            func.coalesce(func.sum(HoldingSnapshot.institution_value), 0),
+        )
+        .join(
+            HoldingSnapshot,
+            (HoldingSnapshot.account_id == latest_subq.c.account_id)
+            & (HoldingSnapshot.snapshot_date == latest_subq.c.latest_date),
+        )
+        .group_by(latest_subq.c.account_id, latest_subq.c.latest_date)
     ).all()
-    out: dict[int, tuple[date, Decimal]] = {}
-    for row in latest_rows:
-        account_id: int = row[0]
-        latest: date = row[1]
-        total = session.execute(
-            select(func.coalesce(func.sum(HoldingSnapshot.institution_value), 0))
-            .where(HoldingSnapshot.account_id == account_id)
-            .where(HoldingSnapshot.snapshot_date == latest)
-        ).scalar_one()
-        out[account_id] = (latest, Decimal(str(total if total is not None else 0)))
-    return out
+    return {
+        int(account_id): (latest_date, Decimal(str(total if total is not None else 0)))
+        for account_id, latest_date, total in rows
+    }
 
 
 def build_accounts_result(
@@ -208,3 +217,63 @@ def build_accounts_result(
         generated_at=generated_at,
     )
     return AccountsV1Result(meta=meta, accounts=accounts)
+
+
+def accounts_envelope(
+    accounts: AccountsV1Result,
+    *,
+    as_of: date | None,
+    methodology: str,
+    links: dict[str, str],
+    methodology_version: str = "1",
+    included_account_ids: frozenset[int] | None = None,
+    narrow_sources_to_included: bool = False,
+    warnings: list[V1Warning] | None = None,
+    today: date | None = None,
+    generated_at: datetime | None = None,
+) -> V1Meta:
+    """Envelope for a resource whose sources, coverage, and last sync come
+    from the accounts builder.
+
+    ``included_account_ids`` narrows the coverage: every other account counts
+    as excluded. ``narrow_sources_to_included`` also narrows the source
+    providers and the last successful sync to those accounts.
+    """
+    accounts_meta = accounts.meta
+    coverage = accounts_meta.account_coverage
+    source_providers = accounts_meta.source_providers
+    last_successful_sync_at = accounts_meta.last_successful_sync_at
+    if included_account_ids is not None:
+        previously_included = set(coverage.included_account_ids)
+        coverage = V1AccountCoverage(
+            included_account_ids=sorted(included_account_ids),
+            excluded_account_ids=sorted(
+                set(coverage.excluded_account_ids) | (previously_included - included_account_ids)
+            ),
+            lagging_account_ids=sorted(set(coverage.lagging_account_ids) & included_account_ids),
+        )
+        if narrow_sources_to_included:
+            included_accounts = [
+                account
+                for account in accounts.accounts
+                if account.account_id in included_account_ids
+            ]
+            source_providers = sorted({account.provider for account in included_accounts})
+            sync_times = [
+                account.last_successful_sync_at
+                for account in included_accounts
+                if account.last_successful_sync_at is not None
+            ]
+            last_successful_sync_at = max(sync_times) if sync_times else None
+    return build_meta(
+        as_of=as_of,
+        source_providers=source_providers,
+        coverage=coverage,
+        last_successful_sync_at=last_successful_sync_at,
+        warnings=warnings or [],
+        links=links,
+        methodology=methodology,
+        methodology_version=methodology_version,
+        today=today,
+        generated_at=generated_at,
+    )

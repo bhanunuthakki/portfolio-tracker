@@ -4,16 +4,15 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from factories import holding, price, yfinance_split_adjusted_price
 
 from portfolio_tracker.models import (
     Account,
     CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
     CashFlowSourceEvent,
-    HoldingSnapshot,
     InvestmentTransaction,
     Item,
-    Price,
     PriceAdjustmentBasis,
     PriceSource,
     Security,
@@ -62,15 +61,7 @@ def _security(session, suffix: str, ticker: str) -> Security:
 
 
 def _mark_valued(session, account: Account, security: Security) -> None:
-    session.add(
-        HoldingSnapshot(
-            snapshot_date=date(2026, 9, 3),
-            account_id=account.account_id,
-            security_id=security.security_id,
-            quantity=Decimal(1),
-            institution_value=Decimal(100),
-        )
-    )
+    session.add(holding(account, security, date(2026, 9, 3), 1, institution_value=100))
 
 
 def _transaction(
@@ -620,15 +611,7 @@ def test_share_transfer_rejects_ineligible_price_provenance(session, source, bas
         quantity=Decimal(2),
         security=security,
     )
-    session.add(
-        Price(
-            security_id=security.security_id,
-            date=transfer_date,
-            close=Decimal(100),
-            source=source,
-            adjustment_basis=basis,
-        )
-    )
+    session.add(price(security, transfer_date, 100, source=source, adjustment_basis=basis))
     session.commit()
 
     ledger = build_external_flow_ledger(session, date(2026, 1, 4), transfer_date)
@@ -654,10 +637,10 @@ def test_share_transfer_accepts_eligible_price_provenance(session):
         security=security,
     )
     session.add(
-        Price(
-            security_id=security.security_id,
-            date=transfer_date,
-            close=Decimal(100),
+        price(
+            security,
+            transfer_date,
+            100,
             source=PriceSource.YFINANCE.value,
             adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
         )
@@ -670,46 +653,129 @@ def test_share_transfer_accepts_eligible_price_provenance(session):
     assert ledger.net_external_cashflow_in == Decimal(200)
 
 
-def test_share_transfer_missing_security_is_structured_issue(session):
-    account = _account(session, "missing-security")
-    marker = _security(session, "missing-security-marker", "MARK")
-    _mark_valued(session, account, marker)
-    transfer_date = date(2026, 1, 5)
+def test_share_transfer_uses_freshest_eligible_ticker_price(session):
+    # Moved from the removed performance._share_transfer_external_cashflows.
+    account = _account(session, "freshest")
+    older = _security(session, "freshest-old", "NU")
+    fresher = _security(session, "freshest-new", "NU")
+    _mark_valued(session, account, older)
+    transfer_date = date(2026, 1, 15)
     _transaction(
         session,
-        transaction_id="missing-security-transfer",
+        transaction_id="tx-in-old-id",
         account=account,
         on_date=transfer_date,
         type_="cash",
         subtype="external_asset_transfer_in",
         amount=Decimal(0),
-        quantity=Decimal(2),
+        quantity=Decimal(10),
+        security=older,
+    )
+    _transaction(
+        session,
+        transaction_id="tx-in-new-id",
+        account=account,
+        on_date=transfer_date,
+        type_="cash",
+        subtype="external_asset_transfer_in",
+        amount=Decimal(0),
+        quantity=Decimal(1),
+        security=fresher,
+    )
+    session.add_all(
+        [
+            price(
+                older,
+                transfer_date - timedelta(days=8),
+                90,
+                source=PriceSource.YFINANCE.value,
+                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
+            ),
+            price(
+                fresher,
+                transfer_date,
+                100,
+                source=PriceSource.YFINANCE.value,
+                adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
+            ),
+        ]
     )
     session.commit()
 
-    ledger = build_external_flow_ledger(session, date(2026, 1, 4), transfer_date)
+    ledger = build_external_flow_ledger(session, date(2026, 1, 14), transfer_date)
 
-    assert [issue.code for issue in ledger.issues] == ["share_transfer_missing_security"]
+    assert ledger.issues == ()
+    assert ledger.daily_external_cashflows == {transfer_date: Decimal(1100)}
 
 
-def test_share_transfer_missing_ticker_is_structured_issue(session):
-    account = _account(session, "missing-ticker")
-    security = _security(session, "missing-ticker", "")
+def test_plain_zero_amount_share_transfer_is_valued_as_external_cashflow(session):
+    # Moved from the removed performance._share_transfer_external_cashflows.
+    account = _account(session, "plain-transfer")
+    security = _security(session, "plain-transfer", "AAPL")
+    _mark_valued(session, account, security)
+    transfer_date = date(2026, 1, 15)
+    _transaction(
+        session,
+        transaction_id="tx-plain-transfer-in",
+        account=account,
+        on_date=transfer_date,
+        type_="transfer",
+        subtype="transfer",
+        amount=Decimal(0),
+        quantity=Decimal(10),
+        security=security,
+    )
+    session.add(yfinance_split_adjusted_price(security, transfer_date, 100))
+    session.commit()
+
+    ledger = build_external_flow_ledger(session, date(2026, 1, 14), transfer_date)
+
+    assert ledger.issues == ()
+    assert ledger.daily_external_cashflows == {transfer_date: Decimal(1000)}
+
+
+@pytest.mark.parametrize(
+    ("case", "security_suffix", "ticker", "attach_security", "expected_code"),
+    [
+        # The valued marker security is not linked to the transfer row.
+        pytest.param(
+            "missing-security",
+            "missing-security-marker",
+            "MARK",
+            False,
+            "share_transfer_missing_security",
+            id="missing_security",
+        ),
+        pytest.param(
+            "missing-ticker",
+            "missing-ticker",
+            "",
+            True,
+            "share_transfer_missing_ticker",
+            id="missing_ticker",
+        ),
+    ],
+)
+def test_share_transfer_missing_identity_is_structured_issue(
+    session, case, security_suffix, ticker, attach_security, expected_code
+):
+    account = _account(session, case)
+    security = _security(session, security_suffix, ticker)
     _mark_valued(session, account, security)
     transfer_date = date(2026, 1, 5)
     _transaction(
         session,
-        transaction_id="missing-ticker-transfer",
+        transaction_id=f"{case}-transfer",
         account=account,
         on_date=transfer_date,
         type_="cash",
         subtype="external_asset_transfer_in",
         amount=Decimal(0),
         quantity=Decimal(2),
-        security=security,
+        security=security if attach_security else None,
     )
     session.commit()
 
     ledger = build_external_flow_ledger(session, date(2026, 1, 4), transfer_date)
 
-    assert [issue.code for issue in ledger.issues] == ["share_transfer_missing_ticker"]
+    assert [issue.code for issue in ledger.issues] == [expected_code]
