@@ -28,6 +28,7 @@ from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
 )
 from portfolio_tracker.services.external_flow_ledger import build_external_flow_ledger
+from portfolio_tracker.services.schema_migration import head_revision
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -48,7 +49,9 @@ def _database(path: Path, events: list[dict[str, object]]) -> tuple[int, str]:
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32))")
-        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('0033')")
+        connection.exec_driver_sql(
+            "INSERT INTO alembic_version VALUES (?)", (builder.EXPECTED_ALEMBIC_REVISION,)
+        )
     raw_account_identity = "private-provider-account-id"
     with Session(engine) as session:
         item = Item(
@@ -562,10 +565,11 @@ def test_provider_corroboration_date_must_equal_exact_target_date(tmp_path: Path
 
 
 def test_pinned_alembic_revision_is_the_reviewed_head() -> None:
-    assert builder.EXPECTED_ALEMBIC_REVISION == "0033"
+    # Fails when a migration is added: review what it changes for the builder, then raise the pin.
+    assert head_revision() == builder.EXPECTED_ALEMBIC_REVISION
 
 
-@pytest.mark.parametrize("revision", ["0031", "0032", "0034", "9999"])
+@pytest.mark.parametrize("revision", ["0032", "0033", "9999"])
 def test_any_other_alembic_revision_is_refused_without_output(
     tmp_path: Path, revision: str
 ) -> None:
