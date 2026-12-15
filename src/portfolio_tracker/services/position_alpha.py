@@ -46,9 +46,10 @@ from portfolio_tracker.models import (
 from portfolio_tracker.services import external_flow_ledger
 from portfolio_tracker.services._price_series import SortedPriceSeries
 from portfolio_tracker.services._session_cache import get_session_cache
-from portfolio_tracker.services.active_items import active_account_ids
+from portfolio_tracker.services.active_items import active_account_ids, unrefreshed_account_ids
 from portfolio_tracker.services.option_contracts import option_from_occ
 from portfolio_tracker.services.performance import (
+    _PARTIAL_SNAPSHOT_END_DATE,  # pyright: ignore[reportPrivateUsage]
     modified_dietz_denominator_at,
     superseded_share_transfer_ids,
     transaction_quantity_delta,
@@ -311,6 +312,12 @@ def compute_position_alpha(
     accts = active_account_ids(session)
     if not accts:
         return unavailable([_NO_ACTIVE_ACCOUNTS])
+
+    # A missing connection would read as an exit at zero from every position it
+    # holds, and so as a loss of their full value.
+    end_snapshot = _snapshot_on_or_before(session, end_date, accts)
+    if end_snapshot is not None and unrefreshed_account_ids(session, end_snapshot):
+        return unavailable([_PARTIAL_SNAPSHOT_END_DATE])
 
     # 1. Quantities per ticker at start_date and end_date (walk-back if needed)
     qty_at_start = _qty_per_ticker_at_date(session, start_date, accts)
@@ -1530,6 +1537,16 @@ def _compute_alpha_series(
 # ---------------------------------------------------------------------------
 
 
+def _snapshot_on_or_before(
+    session: Session, target_date: date, accts: frozenset[int]
+) -> date | None:
+    return session.scalar(
+        select(func.max(HoldingSnapshot.snapshot_date))
+        .where(HoldingSnapshot.snapshot_date <= target_date)
+        .where(HoldingSnapshot.account_id.in_(accts))
+    )
+
+
 def _qty_per_ticker_at_date(
     session: Session, target_date: date, accts: frozenset[int]
 ) -> dict[str, Decimal]:
@@ -1540,13 +1557,7 @@ def _qty_per_ticker_at_date(
     `target_date`, reversing each transaction's quantity effect.
     """
     # Try snapshot first
-    snap_date = session.execute(
-        select(HoldingSnapshot.snapshot_date)
-        .where(HoldingSnapshot.snapshot_date <= target_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-        .order_by(HoldingSnapshot.snapshot_date.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    snap_date = _snapshot_on_or_before(session, target_date, accts)
 
     if snap_date is not None:
         # Use snapshot directly; walk-FORWARD if target_date > snap_date with tx

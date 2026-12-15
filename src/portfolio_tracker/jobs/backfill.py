@@ -30,7 +30,10 @@ from portfolio_tracker.crypto import decrypt_token
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.jobs._helpers import (
     INVESTMENT_ACCOUNT_TYPES,
+    ItemFailure,
+    ItemsIncompleteError,
     is_investment_account,
+    run_each_plaid_item,
     upsert_account,
     upsert_security,
 )
@@ -39,7 +42,6 @@ from portfolio_tracker.models import (
     CashFlowSourceAttestation,
     InvestmentTransaction,
     Item,
-    ItemSource,
 )
 from portfolio_tracker.provider_delivery import (
     ProviderDeliveryMetadata,
@@ -149,27 +151,15 @@ class BackfillRunResult:
         return sum(receipt.settlement_dates_moved for receipt in self.item_receipts)
 
 
-@dataclass(frozen=True)
-class BackfillItemFailure:
-    item_id: int
-    error: Exception
-
-
-class BackfillIncompleteError(RuntimeError):
+class BackfillIncompleteError(ItemsIncompleteError):
     """Some Items failed. `result` holds what the other Items committed.
 
-    The message names Items only. A conflict keeps its private correction plan on
-    `failure.error.correction_plan`.
+    A conflict keeps its private correction plan on `failure.error.correction_plan`.
     """
 
-    def __init__(
-        self, result: BackfillRunResult, failures: tuple[BackfillItemFailure, ...]
-    ) -> None:
+    def __init__(self, result: BackfillRunResult, failures: tuple[ItemFailure, ...]) -> None:
         self.result = result
-        self.failures = failures
-        super().__init__(
-            "backfill failed for item(s) " + ", ".join(str(failure.item_id) for failure in failures)
-        )
+        super().__init__("backfill", failures)
 
 
 def run_with_delivery_receipts(
@@ -183,39 +173,27 @@ def run_with_delivery_receipts(
 
     Raises `BackfillIncompleteError` after the last Item when any Item failed.
     """
-    if end_date is None:
-        end_date = date.today()
+    run_end = end_date if end_date is not None else date.today()
 
-    rows_written = 0
-    receipts: list[BackfillItemDeliveryReceipt] = []
-    failures: list[BackfillItemFailure] = []
     with SessionLocal() as session:
-        item_ids = session.scalars(
-            select(Item.item_id).where(Item.source == ItemSource.PLAID.value).order_by(Item.item_id)
-        ).all()
-        for item_id in item_ids:
-            try:
-                item = session.get_one(Item, item_id)
-                receipt = _backfill_item_with_delivery_receipt(
-                    session,
-                    item,
-                    start_date
-                    if start_date is not None
-                    else _adaptive_item_start_date(session, item_id, end_date),
-                    end_date,
-                    transaction_correction_approvals=transaction_correction_approvals,
-                )
-                session.commit()
-            except Exception as exc:
-                session.rollback()
-                failures.append(BackfillItemFailure(item_id, exc))
-                continue
-            if receipt is not None:
-                receipts.append(receipt)
-                rows_written += receipt.rows_written
-    result = BackfillRunResult(rows_written=rows_written, item_receipts=tuple(receipts))
+        delivered, failures = run_each_plaid_item(
+            session,
+            lambda item: _backfill_item_with_delivery_receipt(
+                session,
+                item,
+                start_date
+                if start_date is not None
+                else _adaptive_item_start_date(session, item.item_id, run_end),
+                run_end,
+                transaction_correction_approvals=transaction_correction_approvals,
+            ),
+        )
+    receipts = tuple(receipt for receipt in delivered if receipt is not None)
+    result = BackfillRunResult(
+        rows_written=sum(receipt.rows_written for receipt in receipts), item_receipts=receipts
+    )
     if failures:
-        raise BackfillIncompleteError(result, tuple(failures)) from failures[0].error
+        raise BackfillIncompleteError(result, failures) from failures[0].error
     return result
 
 
