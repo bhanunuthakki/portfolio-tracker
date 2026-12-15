@@ -106,6 +106,10 @@ exists because SnapTrade omits `subtype` for some institutions (Fidelity
 the heuristics the consumers used to hand-roll. A bare "BrokerageLink" is the
 self-directed 401(k) window (owner-confirmed) → `pretax`.
 
+When these fields resolve to `unknown`, an owner-confirmed ruling for that exact
+account (`services/owner_rulings.py`) supplies the value at `high` confidence. A
+ruling never overrides fields that resolve to a different value.
+
 The `roth` check runs first at every tier, so "roth ira" / "BrokerageLink
 Roth" land in `roth`, not `pretax`. Bucketing is done at the **lot** level, so
 a position held in both a Roth IRA and a taxable brokerage contributes to both
