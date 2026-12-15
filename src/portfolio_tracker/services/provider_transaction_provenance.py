@@ -134,6 +134,7 @@ class ProviderAttestationWriteResult:
     unresolved_event_count: int
     provider_history_gap_count: int
     preserved_description_count: int = 0
+    settlement_date_move_count: int = 0
 
     @property
     def provider_response_has_no_known_gaps(self) -> bool:
@@ -371,6 +372,32 @@ def _accounting_transaction(
     ) and _classify_candidate(canonical) == _classify_candidate(delivered):
         return canonical
     return delivered
+
+
+def _match_stored_transactions(
+    capture: ProviderAccountTransactionCapture,
+    stored_by_id: Mapping[str, InvestmentTransaction],
+) -> tuple[list[PlaidInvestmentTransaction], list[str]]:
+    """Accounting rows that match storage, and the record IDs that do not."""
+    matched: list[PlaidInvestmentTransaction] = []
+    conflicting_ids: list[str] = []
+    for transaction in capture.transactions:
+        record_id = transaction.plaid_investment_transaction_id
+        stored = stored_by_id.get(record_id)
+        expected_security_id = _expected_security_id(capture, transaction)
+        accounting = (
+            _accounting_transaction(stored, transaction) if stored is not None else transaction
+        )
+        if stored is None or not _stored_transaction_matches(
+            stored,
+            accounting,
+            account_id=capture.account_id,
+            security_id=expected_security_id,
+        ):
+            conflicting_ids.append(record_id)
+        else:
+            matched.append(accounting)
+    return matched, conflicting_ids
 
 
 _IN_CLAUSE_CHUNK = 900
@@ -831,45 +858,38 @@ def persist_provider_account_attestation(
     stored_tx_by_id = _preload_transactions_by_id(
         session, [tx.plaid_investment_transaction_id for tx in capture.transactions]
     )
-    conflicting_transaction_found = False
-    accounting_transactions: list[PlaidInvestmentTransaction] = []
-    preserved_description_count = 0
-    for transaction in capture.transactions:
-        stored = stored_tx_by_id.get(transaction.plaid_investment_transaction_id)
-        expected_security_id = _expected_security_id(capture, transaction)
-        accounting_transaction = (
-            _accounting_transaction(stored, transaction) if stored is not None else transaction
-        )
-        if stored is None or not _stored_transaction_matches(
-            stored,
-            accounting_transaction,
-            account_id=capture.account_id,
-            security_id=expected_security_id,
-        ):
-            conflicting_transaction_found = True
-            break
-        accounting_transactions.append(accounting_transaction)
-        preserved_description_count += accounting_transaction.name != transaction.name
-    if conflicting_transaction_found:
+    accounting_transactions, conflicting_ids = _match_stored_transactions(capture, stored_tx_by_id)
+    settlement_date_move_count = 0
+    if conflicting_ids:
         from portfolio_tracker.services.provider_transaction_corrections import (
             apply_provider_transaction_corrections,
+            apply_settlement_date_rule,
             preview_provider_transaction_corrections,
         )
 
         correction_plan = preview_provider_transaction_corrections(session, capture)
-        if transaction_correction_approval is None:
-            raise ProviderTransactionConflictError(
-                "stored transaction conflicts with the count-verified provider payload",
-                correction_plan=correction_plan,
+        if transaction_correction_approval is not None:
+            apply_provider_transaction_corrections(
+                session,
+                capture,
+                correction_plan,
+                transaction_correction_approval,
             )
-        apply_provider_transaction_corrections(
-            session,
-            capture,
-            correction_plan,
-            transaction_correction_approval,
-        )
-        accounting_transactions = list(capture.transactions)
-        preserved_description_count = 0
+            accounting_transactions = list(capture.transactions)
+        else:
+            settlement_date_move_count = apply_settlement_date_rule(
+                session, capture, correction_plan, conflicting_ids
+            )
+            if settlement_date_move_count == 0:
+                raise ProviderTransactionConflictError(
+                    "stored transaction conflicts with the count-verified provider payload",
+                    correction_plan=correction_plan,
+                )
+            accounting_transactions, _ = _match_stored_transactions(capture, stored_tx_by_id)
+    preserved_description_count = sum(
+        accounting.name != delivered.name
+        for accounting, delivered in zip(accounting_transactions, capture.transactions, strict=True)
+    )
 
     captured_at = _normalize_captured_at(capture.captured_at)
     normalized_rows = [transaction.model_dump(mode="json") for transaction in capture.transactions]
@@ -978,6 +998,7 @@ def persist_provider_account_attestation(
             len(unresolved_gap_dates),
             len(history_gaps),
             preserved_description_count,
+            settlement_date_move_count,
         )
 
     attestation = CashFlowSourceAttestation(
@@ -1155,6 +1176,7 @@ def persist_provider_account_attestation(
         len(unresolved_gap_dates),
         len(history_gaps),
         preserved_description_count,
+        settlement_date_move_count,
     )
 
 

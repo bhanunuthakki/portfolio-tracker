@@ -1588,8 +1588,9 @@ class TaxFormRetirementDistribution(Base):
 class OperationRun(Base):
     """One governed operation run: preview digest, idempotency key, and receipt.
 
-    Receipts hold counts, revisions, and file names only, never balances or
-    holdings. See `services/operations.py`.
+    Receipts hold counts, revisions, file names, dates, record IDs, and hashes,
+    never balances or holdings. See `services/operations.py`. The settlement-date
+    rule also records its moves here (`apply_settlement_date_rule`).
     """
 
     __tablename__ = "operation_runs"

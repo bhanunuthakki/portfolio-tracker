@@ -133,12 +133,17 @@ class BackfillItemDeliveryReceipt:
     rows_written: int
     delivery: ProviderDeliveryMetadata
     accounts: tuple[BackfillAccountDeliveryReceipt, ...]
+    settlement_dates_moved: int = 0
 
 
 @dataclass(frozen=True)
 class BackfillRunResult:
     rows_written: int
     item_receipts: tuple[BackfillItemDeliveryReceipt, ...]
+
+    @property
+    def settlement_dates_moved(self) -> int:
+        return sum(receipt.settlement_dates_moved for receipt in self.item_receipts)
 
 
 def run_with_delivery_receipts(
@@ -265,9 +270,10 @@ def _backfill_item_with_delivery_receipt(
     # inserting FK-dependent Source events and decisions. This is required in
     # production because SessionLocal has autoflush disabled.
     account_receipts: list[BackfillAccountDeliveryReceipt] = []
+    settlement_dates_moved = 0
     for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
         account_transactions = txs_by_provider_account[provider_account_id]
-        persist_provider_account_attestation_with_correction_approvals(
+        written = persist_provider_account_attestation_with_correction_approvals(
             session,
             ProviderAccountTransactionCapture(
                 account_id=account_id,
@@ -281,6 +287,7 @@ def _backfill_item_with_delivery_receipt(
             ),
             transaction_correction_approvals,
         )
+        settlement_dates_moved += written.settlement_date_move_count
         account_receipts.append(
             BackfillAccountDeliveryReceipt(
                 account_id=account_id,
@@ -295,6 +302,7 @@ def _backfill_item_with_delivery_receipt(
         rows_written=rows_written,
         delivery=response.delivery,
         accounts=tuple(account_receipts),
+        settlement_dates_moved=settlement_dates_moved,
     )
 
 

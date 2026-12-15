@@ -116,6 +116,15 @@ verifying a restorable SQLite backup; it writes an append-only correction
 receipt. There is deliberately no public HTTP endpoint that can silently
 authorize this historical rewrite.
 
+One standing rule needs no per-case approval. Plaid can report a fee row before it
+settles and then move only its date. Ordinary sync accepts that move when the row is
+a Plaid `fee`, no other field changed, the date moved 1 to 5 days later, and the
+stored date is at most 7 days old. It refuses a fee named as a share transfer and any
+row with an owner classification or a reconciliation decision. Each account capture
+that moves dates writes one `provider_settlement_date_rule` row to `operation_runs`
+with both dates and payload hashes. One conflict outside the rule leaves the whole
+account capture unchanged.
+
 A provider description may change without changing accounting. Ordinary sync
 retains the stored description only when every other normalized field and all
 description-derived accounting rules still match, including decision lineage,

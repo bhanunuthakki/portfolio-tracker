@@ -5,6 +5,10 @@ separate authority for the exceptional case where a count-verified provider
 record reuses an existing provider ID but its stored normalized economics are
 stale. A correction cannot mutate until an exact private preview and a verified
 SQLite backup are both hash-bound to explicit owner approval.
+
+One standing owner-approved rule needs no per-case approval: Plaid reports some
+fee rows a day or more before they settle, then moves only the date. See
+`apply_settlement_date_rule`.
 """
 
 from __future__ import annotations
@@ -12,20 +16,25 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
     CashFlowDecisionAuthority,
+    CashFlowReconciliationDecision,
     CashFlowReconciliationRun,
     InvestmentTransaction,
+    InvestmentTransactionType,
     ProviderTransactionCorrectionReceipt,
+    TransactionOverride,
 )
 from portfolio_tracker.services.evidence import (
     canonical_sha256,
@@ -34,6 +43,7 @@ from portfolio_tracker.services.evidence import (
     optional_decimal_text,
     sha256_hex,
 )
+from portfolio_tracker.services.external_flow_ledger import is_transfer_shaped_fee
 
 if TYPE_CHECKING:
     from portfolio_tracker.services.provider_transaction_provenance import (
@@ -42,6 +52,9 @@ if TYPE_CHECKING:
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PREVIEW_SCHEMA_VERSION = "provider-transaction-correction-preview.v1"
+_SETTLEMENT_DATE_RULE = "provider_settlement_date_rule"
+_SETTLEMENT_MAX_SHIFT_DAYS = 5
+_SETTLEMENT_MAX_AGE_DAYS = 7
 _ECONOMIC_FIELDS = (
     "account_id",
     "security_id",
@@ -257,6 +270,105 @@ def preview_provider_transaction_corrections(
         delivery_record_set_sha256=capture.delivery.record_set_sha256,
         corrections=ordered,
     )
+
+
+def _settlement_dates(
+    session: Session,
+    correction: ProviderTransactionCorrection,
+    captured_on: date,
+) -> tuple[date, date] | None:
+    """The reported and settled dates when the rule covers this change, else None."""
+    if (
+        correction.source_provider != "plaid"
+        or [change.field for change in correction.changed_fields] != ["date"]
+        or correction.before_payload["type"] != InvestmentTransactionType.FEE.value
+    ):
+        return None
+    reported = date.fromisoformat(str(correction.before_payload["date"]))
+    settled = date.fromisoformat(str(correction.after_payload["date"]))
+    if not 0 < (settled - reported).days <= _SETTLEMENT_MAX_SHIFT_DAYS:
+        return None
+    if not 0 <= (captured_on - reported).days <= _SETTLEMENT_MAX_AGE_DAYS:
+        return None
+    # A fee row can still carry value on its date: a mislabeled share transfer, an
+    # owner classification, or a reconciliation decision. Those need the owner.
+    name = correction.before_payload["name"]
+    if is_transfer_shaped_fee(str(name) if name is not None else None):
+        return None
+    record_id = correction.provider_record_id
+    if session.get(TransactionOverride, record_id) is not None:
+        return None
+    decision = session.scalar(
+        select(CashFlowReconciliationDecision.decision_key)
+        .where(CashFlowReconciliationDecision.target_transaction_id == record_id)
+        .limit(1)
+    )
+    return None if decision is not None else (reported, settled)
+
+
+def apply_settlement_date_rule(
+    session: Session,
+    capture: ProviderAccountTransactionCapture,
+    plan: ProviderTransactionCorrectionPlan,
+    conflicting_record_ids: Sequence[str],
+) -> int:
+    """Move settled fee dates when the rule covers every conflict in the capture.
+
+    Returns the number of moved rows. One conflict outside the rule returns 0 and
+    changes nothing, so the whole capture keeps the owner-approval workflow. The
+    record of the moves joins the operation run log in the caller's transaction.
+    """
+    captured_at = capture.captured_at
+    captured_on = (
+        captured_at if captured_at.tzinfo is None else captured_at.astimezone(UTC)
+    ).date()
+    corrections = {item.provider_record_id: item for item in plan.corrections}
+    moves: list[tuple[ProviderTransactionCorrection, date, date]] = []
+    for record_id in conflicting_record_ids:
+        correction = corrections.get(record_id)
+        dates = correction and _settlement_dates(session, correction, captured_on)
+        if correction is None or not dates:
+            return 0
+        moves.append((correction, *dates))
+
+    for correction, _reported, settled in moves:
+        stored = session.get(InvestmentTransaction, correction.provider_record_id)
+        if stored is None:
+            raise ProviderTransactionCorrectionError("correction_target_missing")
+        stored.date = settled
+    session.flush()
+    receipt = {
+        "account_id": plan.account_id,
+        "delivery_record_set_sha256": plan.delivery_record_set_sha256,
+        "moves": [
+            {
+                "provider_record_id": correction.provider_record_id,
+                "reported_date": reported.isoformat(),
+                "settled_date": settled.isoformat(),
+                "before_payload_sha256": correction.before_payload_sha256,
+                "after_payload_sha256": correction.after_payload_sha256,
+            }
+            for correction, reported, settled in moves
+        ],
+    }
+    run_id = uuid.uuid4().hex
+    # Text SQL keeps the timestamp format that `services/operations.py` writes and reads.
+    session.execute(
+        text(
+            "INSERT INTO operation_runs (run_id, operation, idempotency_key, plan_digest, "
+            "status, requested_at, finished_at, receipt_json) VALUES (:run_id, :operation, "
+            ":idempotency_key, :plan_digest, 'succeeded', :at, :at, :receipt_json)"
+        ),
+        {
+            "run_id": run_id,
+            "operation": _SETTLEMENT_DATE_RULE,
+            "idempotency_key": f"{_SETTLEMENT_DATE_RULE}:{run_id}",
+            "plan_digest": plan.plan_digest,
+            "at": datetime.now(UTC).isoformat(),
+            "receipt_json": json.dumps(receipt, sort_keys=True),
+        },
+    )
+    return len(moves)
 
 
 def write_provider_transaction_correction_preview(

@@ -122,6 +122,11 @@ def run(*, dq_state_path: Path | None = None) -> int:
         print(
             f"[daily_refresh]   plaid transactions: {capture.rows_written} rows written "
             f"across {len(capture.item_receipts)} item(s)"
+            + (
+                f"; {capture.settlement_dates_moved} fee date(s) moved to settlement"
+                if capture.settlement_dates_moved
+                else ""
+            )
         )
     except ProviderTransactionConflictError as exc:
         # The rollback keeps the prior evidence. The plan is private.
