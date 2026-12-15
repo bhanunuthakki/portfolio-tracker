@@ -14,9 +14,7 @@ import pytest
 
 from portfolio_tracker.services.positioning import (
     AssetType,
-    TaxTreatment,
     classify_asset_type,
-    classify_tax_treatment,
     concentration_metrics,
     correlation_beta,
     country_to_region,
@@ -53,39 +51,6 @@ class TestAssetType:
     @pytest.mark.parametrize("t", ["derivative", "option", "fixed income", "loan", None, "wat"])
     def test_unknown_and_derivatives_are_other(self, t):
         assert classify_asset_type(t, False) is AssetType.OTHER
-
-
-class TestTaxTreatment:
-    @pytest.mark.parametrize(
-        "sub", ["ROTH_IRA", "TRADITIONAL_IRA", "ira", "roth", "401k", "sep_ira"]
-    )
-    def test_retirement_subtypes(self, sub):
-        assert classify_tax_treatment(sub, "investment", "x") is TaxTreatment.TAX_ADVANTAGED
-
-    @pytest.mark.parametrize("sub", ["INDIVIDUAL", "brokerage", "taxable"])
-    def test_taxable_subtypes(self, sub):
-        assert classify_tax_treatment(sub, "investment", "x") is TaxTreatment.TAXABLE
-
-    def test_brokerage_account_type_when_subtype_missing(self):
-        assert (
-            classify_tax_treatment(None, "brokerage", "Schwab Historical") is TaxTreatment.TAXABLE
-        )
-
-    # Fidelity feeds omit subtype; the name is the only signal.
-    @pytest.mark.parametrize(
-        "name",
-        [
-            pytest.param("BrokerageLink Roth", id="brokeragelink_roth"),
-            pytest.param("BrokerageLink", id="brokeragelink"),
-            pytest.param("Health Savings Account", id="hsa"),
-            pytest.param("META PLATFORMS, INC. 401(K) PLAN", id="401k"),
-        ],
-    )
-    def test_name_fallback(self, name):
-        assert classify_tax_treatment(None, "investment", name) is TaxTreatment.TAX_ADVANTAGED
-
-    def test_unknown_when_no_signal(self):
-        assert classify_tax_treatment(None, "investment", "Mystery Account") is TaxTreatment.UNKNOWN
 
 
 class TestRegion:

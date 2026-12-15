@@ -21,7 +21,6 @@ the database; `compute_positioning` is the thin DB-facing assembler.
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
@@ -45,13 +44,18 @@ from portfolio_tracker.schemas import (
     PositioningBucketOut,
     PositioningOut,
 )
+from portfolio_tracker.services.account_tax import account_tax_treatments
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.beta import (
     _benchmark_price_daily_returns_for,  # pyright: ignore[reportPrivateUsage]
     _daily_returns,  # pyright: ignore[reportPrivateUsage]
     _ols,  # pyright: ignore[reportPrivateUsage]
 )
-from portfolio_tracker.services.owner_rulings import applicable_tax_treatment_ruling
+from portfolio_tracker.services.tax_treatment import (
+    TaxTreatmentDetail,
+    is_sheltered,
+    tax_treatment_detail,
+)
 
 
 class AssetType(StrEnum):
@@ -119,114 +123,19 @@ def classify_asset_type(security_type: str | None, is_cash_equivalent: bool) -> 
     return _ASSET_TYPE_BY_CODE.get(security_type.strip().lower(), AssetType.OTHER)
 
 
-# Structured account-subtype tokens (Plaid / SnapTrade `subtype`).
-_RETIREMENT_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "ira",
-        "roth_ira",
-        "roth ira",
-        "traditional_ira",
-        "traditional ira",
-        "roth",
-        "roth_401k",
-        "roth 401k",
-        "401k",
-        "401(k)",
-        "401a",
-        "403b",
-        "403(b)",
-        "457b",
-        "457",
-        "457(b)",
-        "sep_ira",
-        "sep ira",
-        "sep",
-        "simple_ira",
-        "simple ira",
-        "simple",
-        "rollover",
-        "rollover ira",
-        "pension",
-        "keogh",
-        "tsp",
-        "sarsep",
-        "hsa",
-        "529",
-        "coverdell",
-        "esa",
-    }
-)
-_TAXABLE_SUBTYPES: frozenset[str] = frozenset(
-    {"individual", "brokerage", "taxable", "joint", "cash management", "custodial", "ugma", "utma"}
-)
-# Name fallback — used ONLY when the structured subtype/type doesn't resolve.
-# Some feeds (Fidelity via SnapTrade) omit subtype entirely, leaving the
-# account name as the sole signal. This mirrors the sanctioned name-based
-# fallback in `services/external_flow_ledger.py:classify_by_name`. Matched as whole
-# words (so "ira" doesn't fire inside "Miraflores"), plus a couple of compound
-# phrases checked as substrings.
-_RETIREMENT_NAME_WORDS: frozenset[str] = frozenset(
-    {
-        "roth",
-        "ira",
-        "sep",
-        "simple",
-        "pension",
-        "rollover",
-        "hsa",
-        "retirement",
-        "401k",
-        "403b",
-        "457b",
-        "401",
-        "403",
-        "457",
-        "keogh",
-        "tsp",
-    }
-)
-_RETIREMENT_NAME_PHRASES: tuple[str, ...] = ("health savings", "brokeragelink")
-_TAXABLE_NAME_WORDS: frozenset[str] = frozenset({"individual", "taxable", "joint"})
+def tax_location(detail: TaxTreatmentDetail) -> TaxTreatment:
+    """Collapse the five-way treatment into the display split; it has no rules of its own."""
+    sheltered = is_sheltered(detail)
+    if sheltered is None:
+        return TaxTreatment.UNKNOWN
+    return TaxTreatment.TAX_ADVANTAGED if sheltered else TaxTreatment.TAXABLE
 
 
 def classify_tax_treatment(
     subtype: str | None, account_type: str | None, name: str | None
 ) -> TaxTreatment:
-    """Classify an account's tax location.
-
-    Order: structured subtype → account type (`brokerage` ⇒ taxable) → an
-    explicit name-token fallback → `UNKNOWN`. Unknown is the honest default;
-    nothing is force-bucketed on a guess.
-    """
-    if subtype is not None:
-        s = subtype.strip().lower()
-        if s in _RETIREMENT_SUBTYPES:
-            return TaxTreatment.TAX_ADVANTAGED
-        if s in _TAXABLE_SUBTYPES:
-            return TaxTreatment.TAXABLE
-    if account_type is not None and account_type.strip().lower() == "brokerage":
-        return TaxTreatment.TAXABLE
-    if name:
-        lowered = name.lower()
-        words = set(re.findall(r"[a-z0-9]+", lowered))
-        if words & _RETIREMENT_NAME_WORDS or any(p in lowered for p in _RETIREMENT_NAME_PHRASES):
-            return TaxTreatment.TAX_ADVANTAGED
-        if words & _TAXABLE_NAME_WORDS:
-            return TaxTreatment.TAXABLE
-    return TaxTreatment.UNKNOWN
-
-
-def account_tax_location(account: Account) -> TaxTreatment:
-    """`classify_tax_treatment`, with an owner ruling filling an `UNKNOWN` result."""
-    treatment = classify_tax_treatment(account.subtype, account.type, account.name)
-    if treatment is not TaxTreatment.UNKNOWN:
-        return treatment
-    ruling = applicable_tax_treatment_ruling(account)
-    if ruling is None:
-        return TaxTreatment.UNKNOWN
-    if ruling.treatment == "taxable":
-        return TaxTreatment.TAXABLE
-    return TaxTreatment.TAX_ADVANTAGED
+    """The display split for an account's provider fields (see `services.tax_treatment`)."""
+    return tax_location(tax_treatment_detail(account_type, subtype, name))
 
 
 _US_COUNTRY_NAMES: frozenset[str] = frozenset(
@@ -534,6 +443,7 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
     value_by_security: dict[int, Decimal] = defaultdict(lambda: Decimal(0))
     security_by_id: dict[int, Security] = {}
     unknown_accounts: set[str] = set()
+    account_tax = account_tax_treatments(session)
 
     for holding, account, security in rows:
         value = holding.institution_value or Decimal(0)
@@ -541,7 +451,7 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
         classification = classifications.get(security.security_id)
         sector = classification.sector if classification else None
         region = classification.region if classification else None
-        treatment = account_tax_location(account)
+        treatment = tax_location(account_tax[account.account_id])
 
         asset_items.append((asset_type.value, value))
         sector_items.append((_sector_bucket(asset_type, sector), value))

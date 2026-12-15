@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Account, HoldingSnapshot, Item
-from portfolio_tracker.services.owner_rulings import account_tax_treatment
+from portfolio_tracker.services.account_tax import account_tax_treatments
 from portfolio_tracker.services.v1_common import (
     W_NO_CANONICAL_LINK,
     W_UNKNOWN_TAX_TREATMENT,
@@ -114,6 +114,7 @@ def build_accounts_result(
         select(Account, Item).join(Item, Item.item_id == Account.item_id).order_by(Account.name)
     ).all()
     values = _account_snapshot_values(session)
+    account_tax = account_tax_treatments(session)
 
     accounts: list[AccountV1] = []
     included: list[int] = []
@@ -132,7 +133,7 @@ def build_accounts_result(
             as_of = d if as_of is None or d > as_of else as_of
 
     for account, item in rows:
-        detail = account_tax_treatment(account)
+        detail = account_tax[account.account_id]
         holdings_as_of, value = values.get(account.account_id, (None, None))
         acct_warnings: list[V1Warning] = []
         if item.is_data_active:
@@ -164,8 +165,9 @@ def build_accounts_result(
             warning = V1Warning(
                 code=W_UNKNOWN_TAX_TREATMENT,
                 message=(
-                    "Tax treatment could not be inferred from type/subtype; "
-                    "consumers must not silently classify this account."
+                    "Tax treatment could not be inferred from the provider's type, "
+                    "subtype or name; set it on the Accounts page. "
+                    "Consumers must not silently classify this account."
                 ),
                 scope=f"account:{account.account_id}",
             )

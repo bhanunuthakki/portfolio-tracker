@@ -513,6 +513,21 @@ def get_account_activities(
 # ---- normalization helpers ----------------------------------------------
 
 
+def _account_subtype(raw: dict[str, Any]) -> str | None:
+    """The brokerage's account type: ``meta.type``, else ``raw_type``.
+
+    SnapTrade deprecated ``meta``, and some brokerages (Schwab, Fidelity) never
+    fill ``meta.type``. ``raw_type`` is the documented replacement. A bank type
+    from ``raw_type`` alone is ignored, because `is_investment_account` would
+    then drop an account that is tracked today.
+    """
+    declared = _opt_str(_dig(raw, ["meta", "type"]))
+    if declared is not None:
+        return declared
+    raw_type = _opt_str(raw.get("raw_type"))
+    return None if is_non_investment_subtype(raw_type) else raw_type
+
+
 def _account_from_snaptrade(raw: dict[str, Any]) -> PlaidAccount:
     raw_account_id = raw.get("id")
     if not isinstance(raw_account_id, str) or not raw_account_id:
@@ -535,9 +550,7 @@ def _account_from_snaptrade(raw: dict[str, Any]) -> PlaidAccount:
     first_transaction_date = _opt_date(
         _dig(raw, ["sync_status", "transactions", "first_transaction_date"])
     )
-    subtype = _opt_str(
-        raw.get("meta", {}).get("type") if isinstance(raw.get("meta"), dict) else None
-    )
+    subtype = _account_subtype(raw)
     return PlaidAccount(
         plaid_account_id=snaptrade_account_id,
         name=str(raw.get("name") or raw.get("number") or snaptrade_account_id),

@@ -8,7 +8,7 @@
   },
   "notes": [
     "percent_of_portfolio is market_value / total book \u00d7 100 (percent), over the latest snapshot's positions; a position with no market value is omitted from the total and reports null.",
-    "tax_treatment is the detailed five-way value (taxable / pretax / roth / hsa / unknown) inferred from each account's type + subtype; a bare 'individual' / 'joint' subtype with no 'brokerage' token is 'unknown'."
+    "tax_treatment is the detailed five-way value (taxable / pretax / roth / hsa / unknown) from the owner's choice for the account or, without one, from its provider subtype, name and type; see /api/v1/accounts for the evidence."
   ],
   "positions": [
     {

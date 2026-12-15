@@ -26,7 +26,6 @@ from portfolio_tracker.models import (
     Item,
 )
 from portfolio_tracker.services._session_cache import get_session_cache
-from portfolio_tracker.services.positions_v1 import TaxTreatmentDetail, tax_treatment_detail
 
 
 @dataclass(frozen=True)
@@ -55,21 +54,6 @@ class AccountInceptionRuling:
     account_id: int
     institution_name: str
     opened_on: date
-    ruled_on: date
-
-
-@dataclass(frozen=True)
-class AccountTaxTreatmentRuling:
-    """Owner-confirmed tax treatment for an account whose feed does not state one.
-
-    The ruling fills a gap; it never overrides provider evidence. When the
-    account's subtype, name, or type resolves to a different treatment, the
-    ruling is contradicted and does not apply.
-    """
-
-    account_id: int
-    institution_name: str
-    treatment: str
     ruled_on: date
 
 
@@ -148,21 +132,6 @@ ACCOUNT_INCEPTION_RULINGS: tuple[AccountInceptionRuling, ...] = (
         institution_name="Schwab",
         opened_on=date(2025, 11, 18),
         ruled_on=date(2026, 12, 2),
-    ),
-)
-
-TAX_TREATMENT_RULINGS: tuple[AccountTaxTreatmentRuling, ...] = (
-    AccountTaxTreatmentRuling(
-        account_id=22,
-        institution_name="Schwab",
-        treatment="taxable",
-        ruled_on=date(2026, 12, 14),
-    ),
-    AccountTaxTreatmentRuling(
-        account_id=23,
-        institution_name="Schwab",
-        treatment="taxable",
-        ruled_on=date(2026, 12, 14),
     ),
 )
 
@@ -330,62 +299,6 @@ def inception_ruling_contradictions(
         earliest_tx = evidence.min_tx_date.get(ruling.account_id)
         if earliest_tx is not None and earliest_tx < ruling.opened_on:
             contradictions[ruling.account_id] = "transaction_before_inception"
-    return contradictions
-
-
-def _tax_treatment_contradiction(
-    account: Account, inferred: TaxTreatmentDetail, ruling: AccountTaxTreatmentRuling
-) -> str | None:
-    institution = account.item.institution_name or ""
-    if institution.strip().lower() != ruling.institution_name.strip().lower():
-        return "institution_mismatch"
-    if inferred.treatment not in ("unknown", ruling.treatment):
-        return "provider_tax_treatment_differs"
-    return None
-
-
-def applicable_tax_treatment_ruling(
-    account: Account, rulings: tuple[AccountTaxTreatmentRuling, ...] | None = None
-) -> AccountTaxTreatmentRuling | None:
-    """The owner ruling for this account, unless provider evidence contradicts it."""
-    active = TAX_TREATMENT_RULINGS if rulings is None else rulings
-    for ruling in active:
-        if ruling.account_id == account.account_id:
-            inferred = tax_treatment_detail(account.type, account.subtype, account.name)
-            if _tax_treatment_contradiction(account, inferred, ruling) is None:
-                return ruling
-    return None
-
-
-def account_tax_treatment(
-    account: Account, rulings: tuple[AccountTaxTreatmentRuling, ...] | None = None
-) -> TaxTreatmentDetail:
-    """The account's five-way treatment: an uncontradicted owner ruling, else inference."""
-    ruling = applicable_tax_treatment_ruling(account, rulings)
-    if ruling is None:
-        return tax_treatment_detail(account.type, account.subtype, account.name)
-    return TaxTreatmentDetail(
-        treatment=ruling.treatment,
-        evidence=f"owner_ruling:{ruling.treatment} (confirmed {ruling.ruled_on})",
-        confidence="high",
-    )
-
-
-def tax_treatment_ruling_contradictions(
-    session: Session, rulings: tuple[AccountTaxTreatmentRuling, ...] | None = None
-) -> dict[int, str]:
-    """Return ``{account_id: reason}`` for each tax-treatment ruling that does not apply."""
-    active = TAX_TREATMENT_RULINGS if rulings is None else rulings
-    contradictions: dict[int, str] = {}
-    for ruling in active:
-        account = session.get(Account, ruling.account_id)
-        if account is None:
-            contradictions[ruling.account_id] = "account_missing"
-            continue
-        inferred = tax_treatment_detail(account.type, account.subtype, account.name)
-        reason = _tax_treatment_contradiction(account, inferred, ruling)
-        if reason is not None:
-            contradictions[ruling.account_id] = reason
     return contradictions
 
 

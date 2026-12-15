@@ -489,3 +489,20 @@ def test_disabled_authorization_never_writes_complete_current_holdings(session, 
     assert gap.reason_code == CashFlowSourceGapReason.PROVIDER_HISTORY_UNAVAILABLE
     assert result.holdings_written == 0
     assert session.scalar(select(Item)).last_refreshed_at is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "subtype"),
+    [
+        pytest.param({"meta": {"type": "ROTH_IRA"}, "raw_type": "Cash"}, "ROTH_IRA", id="meta"),
+        pytest.param({"meta": {"type": None}, "raw_type": "ROTH_IRA"}, "ROTH_IRA", id="raw_type"),
+        pytest.param({"raw_type": "Joint"}, "Joint", id="meta_removed"),
+        # A bank type known only from raw_type must not drop a tracked account.
+        pytest.param({"meta": {}, "raw_type": "CHECKING"}, None, id="raw_bank_type"),
+        pytest.param({}, None, id="neither"),
+    ],
+)
+def test_account_subtype_falls_back_to_raw_type(fields: dict[str, object], subtype: str | None):
+    account = snaptrade_client._account_from_snaptrade({"id": "acct", "name": "Example", **fields})
+    assert account.subtype == subtype
+    assert account.type == "investment"

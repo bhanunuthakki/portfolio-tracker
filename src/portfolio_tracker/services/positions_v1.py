@@ -6,19 +6,14 @@ locally — by joining `GET /api/portfolio/holdings` with `GET /api/plaid/items`
 
   * each position's ``percent_of_portfolio`` (market value / total book), and
   * a per-account-lot ``tax_treatment`` in the ratified five-way detailed enum
-    (``taxable`` / ``pretax`` / ``roth`` / ``hsa`` / ``unknown``) inferred from
-    the account ``type`` + ``subtype``.
+    (``taxable`` / ``pretax`` / ``roth`` / ``hsa`` / ``unknown``).
 
 The five-way enum is the Phase 0 SC-1 ruling: Roth and HSA stay distinct because
-wealthplan models their cash-flow and withdrawal behavior separately. This is
-intentionally NOT the coarser ``services.positioning.classify_tax_treatment``
-(one collapsed tax-advantaged display slice) — the v1 contract needs the finer
-split, with evidence + confidence on every inference tier (subtype high; cash
-subtype / account-name / type medium; bare individual-joint low).
+wealthplan models their cash-flow and withdrawal behavior separately. The rules
+live in ``services.tax_treatment``; ``services.account_tax`` adds owner choices.
 
 This module is split so the math is testable without a database: the pure
-:func:`tax_treatment` mapping and :func:`build_positions_result` assembler know
-nothing about SQLAlchemy; the thin DB-facing `services/v1_snapshot.build_positions`
+:func:`build_positions_result` assembler knows nothing about SQLAlchemy; the thin DB-facing `services/v1_snapshot.build_positions`
 (used by `api/routes/positions_v1.py`) fetches + consolidates and calls the assembler.
 """
 
@@ -32,130 +27,7 @@ from pydantic import BaseModel
 
 from portfolio_tracker.schemas import ConsolidatedHoldingOut
 from portfolio_tracker.services.option_contracts import OptionContract, QuantityUnit, contracts
-
-# Detailed tax-treatment values, in display order. The SC-1 five-way enum used
-# by every `/api/v1` resource; consumers (wealthplan `TaxBucket`, the
-# earnings-summary client) map from these values and never from account names.
-TAX_TREATMENTS: tuple[str, ...] = ("taxable", "pretax", "roth", "hsa", "unknown")
-
-# Traditional / pretax subtypes checked by exact match (the ``401k`` / ``ira``
-# tokens are matched as substrings before this set).
-_PRETAX_SUBTYPES: frozenset[str] = frozenset(
-    {
-        "403b",
-        "457b",
-        "sep",
-        "simple",
-        "pension",
-        "keogh",
-        "retirement",
-        "rrsp",
-        "sarsep",
-        "profit sharing plan",
-    }
-)
-
-
-# Cash-account subtypes some providers attach to brokerage cash-management
-# sleeves (e.g. Robinhood "Cash Management"/"Spending" arrive as CHECKING via
-# SnapTrade). Outside any tax shelter -> taxable, at medium confidence.
-_CASH_ACCOUNT_SUBTYPES: frozenset[str] = frozenset(
-    {"checking", "savings", "cash management", "cash"}
-)
-
-
-class TaxTreatmentDetail(BaseModel):
-    """The SC-1 detailed tax treatment plus its evidence trail.
-
-    ``evidence`` names the account field + value that decided the treatment
-    (e.g. ``subtype:roth ira``, ``name:brokeragelink``); ``confidence`` is
-    ``high`` for an explicit subtype match, ``medium`` for a name/type/cash
-    fallback tier, ``low`` for the weakest tier (bare individual/joint) or an
-    ``unknown`` treatment.
-    """
-
-    treatment: str
-    evidence: str | None
-    confidence: str
-
-
-def _name_tier(name: str | None) -> TaxTreatmentDetail | None:
-    """Provider-owned account-NAME heuristics (confidence ``medium``).
-
-    Centralizes the fallbacks both consumers used to hand-roll — needed
-    because SnapTrade omits ``subtype`` entirely for some institutions, so the
-    name is the only evidence (e.g. Fidelity "BrokerageLink Roth", "Health
-    Savings Account", "META PLATFORMS, INC. 401(K) PLAN"). Rules:
-
-      * ``roth`` anywhere -> roth (checked first, so "BrokerageLink Roth" wins);
-      * ``hsa`` / ``health savings`` -> hsa;
-      * ``401k`` / ``401(k)`` / word-ish `` ira `` / ``retirement`` /
-        ``brokeragelink`` -> pretax — a bare BrokerageLink is the self-directed
-        401(k) window (owner-confirmed, carried over from the wealthplan
-        adapter this replaces);
-      * ``brokerage`` / ``self-directed`` / ``taxable`` -> taxable.
-    """
-    n = (name or "").strip().lower()
-    if not n:
-        return None
-    if "roth" in n:
-        return TaxTreatmentDetail(treatment="roth", evidence=f"name:{n}", confidence="medium")
-    if "hsa" in n or "health savings" in n:
-        return TaxTreatmentDetail(treatment="hsa", evidence=f"name:{n}", confidence="medium")
-    padded = f" {n} "
-    if (
-        "401k" in n
-        or "401(k)" in n
-        or " ira " in padded
-        or "retirement" in n
-        or "brokeragelink" in n
-        or "brokerage link" in n
-    ):
-        return TaxTreatmentDetail(treatment="pretax", evidence=f"name:{n}", confidence="medium")
-    if "brokerage" in n or "self-directed" in n or "taxable" in n:
-        return TaxTreatmentDetail(treatment="taxable", evidence=f"name:{n}", confidence="medium")
-    return None
-
-
-def tax_treatment_detail(
-    account_type: str | None, subtype: str | None, name: str | None = None
-) -> TaxTreatmentDetail:
-    """Map an account to the detailed five-way treatment, with evidence.
-
-    Precedence: explicit subtype (high) -> cash-account subtype (medium) ->
-    account-name heuristics (medium) -> brokerage type / individual-joint
-    subtype (medium/low) -> unknown (low). The ``roth`` check runs first at
-    every tier so "roth ira" / "BrokerageLink Roth" land in ``roth``.
-    """
-    s = (subtype or "").strip().lower()
-    t = (account_type or "").strip().lower()
-    if "roth" in s:
-        return TaxTreatmentDetail(treatment="roth", evidence=f"subtype:{s}", confidence="high")
-    if s == "hsa":
-        return TaxTreatmentDetail(treatment="hsa", evidence=f"subtype:{s}", confidence="high")
-    if "401k" in s or "ira" in s or s in _PRETAX_SUBTYPES:
-        return TaxTreatmentDetail(treatment="pretax", evidence=f"subtype:{s}", confidence="high")
-    if "brokerage" in s:
-        return TaxTreatmentDetail(treatment="taxable", evidence=f"subtype:{s}", confidence="high")
-    if s in _CASH_ACCOUNT_SUBTYPES:
-        return TaxTreatmentDetail(treatment="taxable", evidence=f"subtype:{s}", confidence="medium")
-    named = _name_tier(name)
-    if named is not None:
-        return named
-    if t == "brokerage":
-        return TaxTreatmentDetail(treatment="taxable", evidence=f"type:{t}", confidence="medium")
-    if s in ("individual", "joint"):
-        # Weakest positive signal: an individual/joint sleeve with no shelter
-        # marker is a taxable account in practice (both consumers' legacy
-        # heuristics agreed). Low confidence so operators can review.
-        return TaxTreatmentDetail(treatment="taxable", evidence=f"subtype:{s}", confidence="low")
-    evidence = f"subtype:{s}" if s else (f"type:{t}" if t else None)
-    return TaxTreatmentDetail(treatment="unknown", evidence=evidence, confidence="low")
-
-
-def tax_treatment(account_type: str | None, subtype: str | None, name: str | None = None) -> str:
-    """The five-way treatment value alone (see :func:`tax_treatment_detail`)."""
-    return tax_treatment_detail(account_type, subtype, name).treatment
+from portfolio_tracker.services.tax_treatment import TAX_TREATMENTS
 
 
 class PositionLotV1(BaseModel):
@@ -219,7 +91,7 @@ def build_positions_result(
 
     Pure (no DB): ``consolidated`` is the output of
     `api/routes/portfolio.py:_consolidate_holdings`; ``account_tax`` maps each
-    contributing ``account_id`` to its five-way :func:`tax_treatment`. The
+    contributing ``account_id`` to its five-way tax treatment. The
     total book is the sum of position market values; ``percent_of_portfolio``
     is ``market_value / total × 100`` (matching the earnings-summary client's
     100× percent convention and the codebase's ``weight_pct`` cuts).
@@ -283,8 +155,9 @@ def build_positions_result(
         "over the latest snapshot's positions; a position with no market value "
         "is omitted from the total and reports null.",
         "tax_treatment is the detailed five-way value (taxable / pretax / roth "
-        "/ hsa / unknown) inferred from each account's type + subtype; a bare "
-        "'individual' / 'joint' subtype with no 'brokerage' token is 'unknown'.",
+        "/ hsa / unknown) from the owner's choice for the account or, without "
+        "one, from its provider subtype, name and type; see /api/v1/accounts "
+        "for the evidence.",
     ]
     if not consolidated:
         notes = ["No active holdings in the latest snapshot."]

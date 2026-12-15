@@ -19,6 +19,27 @@ export interface ItemOut {
   accounts: AccountOut[];
 }
 
+export type TaxChoice = "taxable" | "pretax" | "roth" | "hsa";
+
+/** The fields of `GET /api/v1/accounts` that the Accounts page reads. */
+export interface V1AccountOut {
+  account_id: number;
+  institution: string | null;
+  name: string;
+  included_in_totals: boolean;
+  tax_treatment: TaxChoice | "unknown";
+  tax_treatment_evidence: string | null;
+}
+
+export interface AccountTaxOverrideOut {
+  account_id: number;
+  tax_treatment: TaxChoice;
+  carried_over: boolean;
+  survives_relink: boolean;
+  notes: string | null;
+  updated_at: string;
+}
+
 export type CostBasisSource = "manual" | "inferred_acats" | "inferred_1099";
 
 export interface HoldingByAccountOut {

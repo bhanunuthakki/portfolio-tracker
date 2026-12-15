@@ -540,6 +540,23 @@ class CostBasisOverrideOut(BaseModel):
     updated_at: datetime
 
 
+class AccountTaxOverrideIn(BaseModel):
+    account_id: int
+    tax_treatment: Literal["taxable", "pretax", "roth", "hsa"]
+    notes: str | None = None
+
+
+class AccountTaxOverrideOut(BaseModel):
+    """An owner tax choice and the linked account it applies to now."""
+
+    account_id: int
+    tax_treatment: str
+    carried_over: bool  # made on an earlier link of the same account
+    survives_relink: bool  # the account has a number that identifies it after a relink
+    notes: str | None
+    updated_at: datetime
+
+
 class TickerOverrideIn(BaseModel):
     security_id: int
     ticker: str

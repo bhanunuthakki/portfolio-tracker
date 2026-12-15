@@ -287,6 +287,12 @@ Some institutions don't expose `cost_basis` (notably SoFi via Plaid). The
   internal codes, foreign listings), enter a yfinance-compatible symbol,
   re-run `jobs.prices`.
 
+On the **Accounts** page:
+
+- **Tax type** — taxable, pretax, Roth or HSA. The tracker works it out from the
+  provider's data; set it when an account is marked "Tax type unknown" or is wrong.
+  Your choice wins, and it returns after a relink when the account has a number.
+
 ## Checks
 
 ```bash
