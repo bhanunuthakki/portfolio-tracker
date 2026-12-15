@@ -12,9 +12,9 @@ Single-user portfolio data service: FastAPI, SQLAlchemy, SQLite; React frontend.
 No check can make these calls, and no eval run could exercise them.
 
 - **Live state.** The Windows host owns the live database and the always-on loopback API.
-  Remote Mac access goes through the Earnings Summary HTTPS origin printed by live Windows
-  `tailscale serve status`, never a Mac loopback, a raw Tailnet IP, or a new listener. A
-  request to edit code does not authorize a live run.
+  Remote Mac access goes through the approved key-only SSH route
+  (`docs/api/agent-adapter.md`), never a Mac loopback, a raw Tailnet IP, or a new listener.
+  A request to edit code does not authorize a live run.
 - **Schema changes.** Live schema changes go through `jobs.operations`
   (`docs/api/operations.md`), never a direct `alembic` run. Run an `additive` plan for work
   the owner asked for after you report its preview; every other plan waits for the owner.

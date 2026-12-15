@@ -4,10 +4,12 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 from portfolio_tracker import plaid_client
 from portfolio_tracker.jobs import backfill
-from portfolio_tracker.models import Item
+from portfolio_tracker.models import Base, InvestmentTransaction, Item
 from portfolio_tracker.plaid_client import (
     InvestmentsTransactionsResponse,
     PlaidAccount,
@@ -16,6 +18,9 @@ from portfolio_tracker.plaid_client import (
 from portfolio_tracker.provider_delivery import (
     ProviderPayloadError,
     build_provider_delivery_metadata,
+)
+from portfolio_tracker.services.provider_transaction_provenance import (
+    ProviderTransactionConflictError,
 )
 
 
@@ -102,3 +107,123 @@ def test_backfill_fails_instead_of_skipping_transaction_with_unmapped_account(se
         backfill._backfill_item_with_delivery_receipt(
             session, item, date(2025, 1, 1), date(2025, 1, 31)
         )
+
+
+def _isolated_run(monkeypatch, tmp_path, outcomes):
+    """Run three linked Items whose provider calls return or raise `outcomes`."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'tracker.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    with factory() as session:
+        for name in outcomes:
+            session.add(Item(source="plaid", plaid_item_id=name, plaid_access_token_encrypted=name))
+        session.commit()
+    calls: list[str] = []
+
+    def provider(token, *_dates):
+        calls.append(token)
+        outcome = outcomes[token]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(backfill, "SessionLocal", factory)
+    monkeypatch.setattr(backfill, "decrypt_token", lambda value: value)
+    monkeypatch.setattr(plaid_client, "get_investment_transactions", provider)
+    return factory, calls
+
+
+def _item_response(name: str, **changes) -> InvestmentsTransactionsResponse:
+    row = _transaction(name).model_copy(
+        update={"plaid_investment_transaction_id": f"tx-{name}"} | changes
+    )
+    return _response(
+        [PlaidAccount(plaid_account_id=name, name="Brokerage", type="investment")], [row]
+    )
+
+
+def _run():
+    return backfill.run_with_delivery_receipts(date(2025, 1, 1), date(2025, 1, 31))
+
+
+def _stored(factory) -> dict[str, Decimal]:
+    with factory() as session:
+        return {
+            row.plaid_investment_transaction_id: Decimal(row.amount)
+            for row in session.scalars(select(InvestmentTransaction))
+        }
+
+
+def test_conflict_on_one_item_does_not_block_the_others(monkeypatch, tmp_path):
+    outcomes: dict[str, object] = {"a": _item_response("a")}
+    factory, calls = _isolated_run(monkeypatch, tmp_path, outcomes)
+    _run()
+    with factory() as session:
+        session.add_all(
+            Item(source="plaid", plaid_item_id=name, plaid_access_token_encrypted=name)
+            for name in ("b", "c")
+        )
+        session.commit()
+    # The first Item now delivers a changed amount plus a new row.
+    changed = _item_response("a", amount=Decimal("99"))
+    new_row = changed.transactions[0].model_copy(
+        update={"plaid_investment_transaction_id": "tx-a-new"}
+    )
+    outcomes |= {
+        "a": _response(changed.accounts, [changed.transactions[0], new_row]),
+        "b": _item_response("b"),
+        "c": _item_response("c"),
+    }
+    calls.clear()
+
+    with pytest.raises(backfill.BackfillIncompleteError) as error:
+        _run()
+
+    assert calls == ["a", "b", "c"]
+    (failure,) = error.value.failures
+    assert isinstance(failure.error, ProviderTransactionConflictError)
+    assert failure.error.correction_plan is not None
+    assert error.value.result.rows_written == 2
+    assert len(error.value.result.item_receipts) == 2
+    # The failed Item keeps its old row and stores nothing new; the others commit.
+    assert _stored(factory) == {
+        "tx-a": Decimal("25"),
+        "tx-b": Decimal("25"),
+        "tx-c": Decimal("25"),
+    }
+    assert "tx-a" not in str(error.value) and "99" not in str(error.value)
+
+
+def test_provider_error_on_one_item_does_not_block_the_others(monkeypatch, tmp_path):
+    login_required = RuntimeError("ITEM_LOGIN_REQUIRED")
+    factory, calls = _isolated_run(
+        monkeypatch,
+        tmp_path,
+        {"a": _item_response("a"), "b": login_required, "c": _item_response("c")},
+    )
+
+    with pytest.raises(backfill.BackfillIncompleteError) as error:
+        _run()
+
+    assert calls == ["a", "b", "c"]
+    assert [failure.error for failure in error.value.failures] == [login_required]
+    assert set(_stored(factory)) == {"tx-a", "tx-c"}
+
+
+def test_every_failed_item_is_reported(monkeypatch, tmp_path):
+    factory, _calls = _isolated_run(
+        monkeypatch, tmp_path, {name: RuntimeError(name) for name in ("a", "b")}
+    )
+    with pytest.raises(backfill.BackfillIncompleteError, match=r"item\(s\) 1, 2$") as error:
+        _run()
+    assert len(error.value.failures) == 2
+    assert error.value.result.item_receipts == ()
+    assert _stored(factory) == {}
+
+
+def test_run_without_failures_returns_the_result(monkeypatch, tmp_path):
+    factory, _calls = _isolated_run(
+        monkeypatch, tmp_path, {name: _item_response(name) for name in ("a", "b")}
+    )
+    assert _run().rows_written == 2
+    assert set(_stored(factory)) == {"tx-a", "tx-b"}

@@ -101,6 +101,28 @@ def _step(name: str, action: Callable[[], str]) -> int:
     return 0
 
 
+def _plaid_capture_summary(capture: backfill.BackfillRunResult) -> str:
+    summary = f"{capture.rows_written} rows written across {len(capture.item_receipts)} item(s)"
+    if capture.settlement_dates_moved:
+        summary += f"; {capture.settlement_dates_moved} fee date(s) moved to settlement"
+    return summary
+
+
+def _report_plaid_failure(failure: backfill.BackfillItemFailure) -> None:
+    prefix = f"[daily_refresh]   plaid transactions item {failure.item_id}: FAILED"
+    if not isinstance(failure.error, ProviderTransactionConflictError):
+        print(prefix)
+        traceback.print_exception(failure.error)
+        return
+    # The rollback keeps the prior evidence. The plan is private.
+    plan = failure.error.correction_plan
+    print(
+        f"{prefix} (provider conflict on "
+        f"{len(plan.corrections) if plan is not None else 'unknown'} transaction(s); "
+        "inspect the private correction preview)"
+    )
+
+
 def run(*, dq_state_path: Path | None = None) -> int:
     """Run the full daily refresh. Returns 0 on success, nonzero if any
     step failed. Continues through individual failures so a broken
@@ -119,24 +141,15 @@ def run(*, dq_state_path: Path | None = None) -> int:
     #     SnapTrade already refreshes the same evidence in its sync below.
     try:
         capture = backfill.run_with_delivery_receipts(end_date=today)
-        print(
-            f"[daily_refresh]   plaid transactions: {capture.rows_written} rows written "
-            f"across {len(capture.item_receipts)} item(s)"
-            + (
-                f"; {capture.settlement_dates_moved} fee date(s) moved to settlement"
-                if capture.settlement_dates_moved
-                else ""
-            )
-        )
-    except ProviderTransactionConflictError as exc:
-        # The rollback keeps the prior evidence. The plan is private.
-        plan = exc.correction_plan
+        print(f"[daily_refresh]   plaid transactions: {_plaid_capture_summary(capture)}")
+    except backfill.BackfillIncompleteError as exc:
         failures += 1
         print(
-            "[daily_refresh]   plaid transactions: FAILED (provider conflict on "
-            f"{len(plan.corrections) if plan is not None else 'unknown'} transaction(s); "
-            "inspect the private correction preview)"
+            f"[daily_refresh]   plaid transactions: FAILED for {len(exc.failures)} item(s); "
+            f"{_plaid_capture_summary(exc.result)}"
         )
+        for failure in exc.failures:
+            _report_plaid_failure(failure)
     except Exception:
         failures += 1
         print("[daily_refresh]   plaid transactions: FAILED")
