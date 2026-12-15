@@ -9,7 +9,15 @@ from typing import Any, cast
 import pytest
 
 from portfolio_tracker.api.routes import snaptrade as snaptrade_routes
-from portfolio_tracker.jobs import backfill, benchmarks, classify_securities, daily_refresh, prices
+from portfolio_tracker.jobs import (
+    backfill,
+    benchmarks,
+    classify_securities,
+    daily_refresh,
+    prices,
+    snapshot,
+)
+from portfolio_tracker.jobs._helpers import ItemFailure
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderTransactionConflictError,
 )
@@ -100,13 +108,13 @@ def test_plaid_conflict_is_reported_without_blocking_later_steps(monkeypatch, ca
         raise backfill.BackfillIncompleteError(
             backfill.BackfillRunResult(rows_written=2, item_receipts=(receipt, receipt)),
             (
-                backfill.BackfillItemFailure(
+                ItemFailure(
                     2,
                     ProviderTransactionConflictError(
                         private_marker, correction_plan=cast("Any", plan)
                     ),
                 ),
-                backfill.BackfillItemFailure(7, RuntimeError("login required")),
+                ItemFailure(7, RuntimeError("login required")),
             ),
         )
 
@@ -124,6 +132,42 @@ def test_plaid_conflict_is_reported_without_blocking_later_steps(monkeypatch, ca
     assert private_marker not in output + captured.err
     assert "snaptrade" in calls
     assert "prices" in calls
+
+
+def test_failed_snapshot_items_are_reported_without_blocking_later_steps(
+    monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    _patch_steps_after_plaid_capture(monkeypatch, calls)
+    monkeypatch.setattr(
+        backfill,
+        "run_with_delivery_receipts",
+        lambda **_kwargs: backfill.BackfillRunResult(rows_written=0, item_receipts=()),
+    )
+    baseline = daily_refresh.run()
+    assert "plaid snapshot: 0 holdings rows written\n" in capsys.readouterr().out
+    calls.clear()
+
+    def partial() -> int:
+        raise snapshot.SnapshotIncompleteError(
+            4,
+            (
+                ItemFailure(2, RuntimeError("login required")),
+                ItemFailure(7, RuntimeError("provider timeout")),
+            ),
+        )
+
+    monkeypatch.setattr(snapshot, "run", partial)
+
+    assert daily_refresh.run() == baseline + 1
+
+    captured = capsys.readouterr()
+    assert "plaid snapshot: FAILED for 2 item(s); 4 holdings rows written\n" in captured.out
+    assert "plaid snapshot item 2: FAILED\n" in captured.out
+    assert "plaid snapshot item 7: FAILED\n" in captured.out
+    assert "login required" in captured.err and "provider timeout" in captured.err
+    assert "plaid transactions: 0 rows written" in captured.out
+    assert calls == ["snaptrade", "snaptrade", "prices"]
 
 
 def test_daily_refresh_reports_partial_benchmark_endpoint_coverage(

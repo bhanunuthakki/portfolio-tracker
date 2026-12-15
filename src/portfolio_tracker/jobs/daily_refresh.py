@@ -45,6 +45,7 @@ from portfolio_tracker.jobs import (
     reconcile_option_direction,
     snapshot,
 )
+from portfolio_tracker.jobs._helpers import ItemFailure, ItemsIncompleteError
 from portfolio_tracker.services import data_quality
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderTransactionConflictError,
@@ -108,8 +109,15 @@ def _plaid_capture_summary(capture: backfill.BackfillRunResult) -> str:
     return summary
 
 
-def _report_plaid_failure(failure: backfill.BackfillItemFailure) -> None:
-    prefix = f"[daily_refresh]   plaid transactions item {failure.item_id}: FAILED"
+def _report_failed_items(step: str, error: ItemsIncompleteError, committed: str) -> None:
+    """Print the step's failure, what the other Items committed, and each failed Item."""
+    print(f"[daily_refresh]   {step}: FAILED for {len(error.failures)} item(s); {committed}")
+    for failure in error.failures:
+        _report_item_failure(step, failure)
+
+
+def _report_item_failure(step: str, failure: ItemFailure) -> None:
+    prefix = f"[daily_refresh]   {step} item {failure.item_id}: FAILED"
     if not isinstance(failure.error, ProviderTransactionConflictError):
         print(prefix)
         traceback.print_exception(failure.error)
@@ -133,7 +141,16 @@ def run(*, dq_state_path: Path | None = None) -> int:
 
     # 1. Plaid snapshot — handles its own session and also refreshes
     #    today's row in `portfolio_values_daily` after committing.
-    failures += _step("plaid snapshot", lambda: f"{snapshot.run()} holdings rows written")
+    #    Other Items commit when one fails; their rows alone never make a total.
+    try:
+        print(f"[daily_refresh]   plaid snapshot: {snapshot.run()} holdings rows written")
+    except snapshot.SnapshotIncompleteError as exc:
+        failures += 1
+        _report_failed_items("plaid snapshot", exc, f"{exc.rows_written} holdings rows written")
+    except Exception:
+        failures += 1
+        print("[daily_refresh]   plaid snapshot: FAILED")
+        traceback.print_exc()
 
     # 1b. Plaid investment activity. The snapshot above stores balances only.
     #     Without this capture, flow evidence for every Plaid account stops at
@@ -144,12 +161,7 @@ def run(*, dq_state_path: Path | None = None) -> int:
         print(f"[daily_refresh]   plaid transactions: {_plaid_capture_summary(capture)}")
     except backfill.BackfillIncompleteError as exc:
         failures += 1
-        print(
-            f"[daily_refresh]   plaid transactions: FAILED for {len(exc.failures)} item(s); "
-            f"{_plaid_capture_summary(exc.result)}"
-        )
-        for failure in exc.failures:
-            _report_plaid_failure(failure)
+        _report_failed_items("plaid transactions", exc, _plaid_capture_summary(exc.result))
     except Exception:
         failures += 1
         print("[daily_refresh]   plaid transactions: FAILED")

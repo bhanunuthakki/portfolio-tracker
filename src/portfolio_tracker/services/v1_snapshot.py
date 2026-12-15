@@ -30,6 +30,7 @@ from portfolio_tracker.models import Account, HoldingSnapshot, Security
 from portfolio_tracker.schemas import PositioningOut
 from portfolio_tracker.services import positioning as positioning_service
 from portfolio_tracker.services.account_tax import account_tax_treatments
+from portfolio_tracker.services.active_items import unrefreshed_accounts_note
 from portfolio_tracker.services.positioning import AssetType, classify_asset_type
 from portfolio_tracker.services.positions_v1 import (
     PositionsV1Result,
@@ -110,7 +111,9 @@ def build_positions(session: Session, rows: _HoldingRows | None = None) -> Posit
     consolidated = _consolidate_holdings(snapshot_date, rows, _load_cost_basis_overrides(session))
     # account_id → five-way tax treatment, the same value `/api/v1/accounts` reports.
     account_tax = {aid: d.treatment for aid, d in account_tax_treatments(session).items()}
-    return build_positions_result(snapshot_date, consolidated, account_tax)
+    result = build_positions_result(snapshot_date, consolidated, account_tax)
+    result.notes[:0] = unrefreshed_accounts_note(session, snapshot_date)
+    return result
 
 
 def build_equity_fraction(

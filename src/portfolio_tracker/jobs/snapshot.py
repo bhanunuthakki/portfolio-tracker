@@ -7,6 +7,10 @@ re-running the job for the same day overwrites rows rather than duplicating.
 SnapTrade-sourced Items are skipped here — their snapshot is written
 inline by the SnapTrade sync flow (`/api/snaptrade/sync`).
 
+Each Item is one transaction. A failed Item rolls back alone, the other Items
+commit, and the run then raises `SnapshotIncompleteError`. The daily-value cache
+gets no row for a day on which an account is missing.
+
 Run manually:
     python -m portfolio_tracker.jobs.snapshot
 """
@@ -16,18 +20,21 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from portfolio_tracker import plaid_client
 from portfolio_tracker.crypto import decrypt_token
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.jobs._helpers import (
+    ItemFailure,
+    ItemsIncompleteError,
     is_investment_account,
+    run_each_plaid_item,
     upsert_account,
     upsert_security,
 )
-from portfolio_tracker.models import AccountValuationSourceKind, HoldingSnapshot, Item, ItemSource
+from portfolio_tracker.models import AccountValuationSourceKind, HoldingSnapshot, Item
 from portfolio_tracker.services.account_valuations import (
     NewAccountValuationObservation,
     canonical_account_balance_source_sha256,
@@ -41,31 +48,37 @@ from portfolio_tracker.services.plaid_short_calls import (
 )
 
 
+class SnapshotIncompleteError(ItemsIncompleteError):
+    """Some Items failed. `rows_written` counts what the other Items committed."""
+
+    def __init__(self, rows_written: int, failures: tuple[ItemFailure, ...]) -> None:
+        self.rows_written = rows_written
+        super().__init__("snapshot", failures)
+
+
 def run() -> int:
-    """Snapshot every linked Item. Returns the number of holdings rows written."""
+    """Snapshot every linked Item. Returns the number of holdings rows written.
+
+    Raises `SnapshotIncompleteError` after the last Item when any Item failed.
+    """
     snapshot_date = date.today()
-    rows_written = 0
     with SessionLocal() as session:
-        items = (
-            session.execute(select(Item).where(Item.source == ItemSource.PLAID.value))
-            .scalars()
-            .all()
+        written, failures = run_each_plaid_item(
+            session, lambda item: _snapshot_item(session, item, snapshot_date)
         )
-        for item in items:
-            try:
-                rows_written += _snapshot_item(session, item, snapshot_date)
-            except Exception:
-                session.rollback()
-                raise
-            session.commit()
+    rows_written = sum(written)
 
     # Cache today's total in `portfolio_values_daily` so the chart reads
     # don't have to recompute it on every request. Imported lazily to keep
     # snapshot.py free of the performance-service dependency at module load.
+    # After a failed Item this still runs: the cache job itself skips a day
+    # that misses an account, and a failed inactive Item must not block it.
     from portfolio_tracker.jobs import daily_values
 
     daily_values.run(start_date=snapshot_date, end_date=snapshot_date)
 
+    if failures:
+        raise SnapshotIncompleteError(rows_written, failures) from failures[0].error
     return rows_written
 
 

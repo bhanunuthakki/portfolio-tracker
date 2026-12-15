@@ -17,6 +17,8 @@ wins.
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime, time
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -58,3 +60,36 @@ def valued_account_ids(session: Session) -> frozenset[int]:
         .all()
     )
     return frozenset(rows)
+
+
+def unrefreshed_account_ids(session: Session, snapshot_date: date) -> frozenset[int]:
+    """Valued accounts absent on `snapshot_date` because their Item did not refresh.
+
+    Totals over that date's rows omit these accounts. An account that was
+    emptied also has no rows, but its Item did refresh, so it is not returned.
+    """
+    day_start = datetime.combine(snapshot_date, time.min).astimezone(UTC)
+    unrefreshed = session.scalars(
+        select(Account.account_id)
+        .join(Item, Item.item_id == Account.item_id)
+        .where(Item.last_refreshed_at < day_start)
+    ).all()
+    reported = session.scalars(
+        select(HoldingSnapshot.account_id)
+        .where(HoldingSnapshot.snapshot_date == snapshot_date)
+        .distinct()
+    ).all()
+    return (valued_account_ids(session) & frozenset(unrefreshed)) - frozenset(reported)
+
+
+def unrefreshed_accounts_note(session: Session, snapshot_date: date) -> list[str]:
+    """The note a total over `snapshot_date` must carry, or no note."""
+    missing = unrefreshed_account_ids(session, snapshot_date)
+    if not missing:
+        return []
+    return [
+        f"INCOMPLETE: {len(missing)} account(s) are missing on {snapshot_date.isoformat()} "
+        f"because their connection did not refresh (account ids "
+        f"{', '.join(str(account_id) for account_id in sorted(missing))}). Totals and "
+        f"weights omit them and understate the book."
+    ]

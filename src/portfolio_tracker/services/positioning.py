@@ -45,7 +45,7 @@ from portfolio_tracker.schemas import (
     PositioningOut,
 )
 from portfolio_tracker.services.account_tax import account_tax_treatments
-from portfolio_tracker.services.active_items import active_account_ids
+from portfolio_tracker.services.active_items import active_account_ids, unrefreshed_accounts_note
 from portfolio_tracker.services.beta import (
     _benchmark_price_daily_returns_for,  # pyright: ignore[reportPrivateUsage]
     _daily_returns,  # pyright: ignore[reportPrivateUsage]
@@ -489,5 +489,6 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
         correlations=correlations,
         weighted_avg_correlation_spy=weighted_avg_corr_spy,
         has_policy=has_policy,
-        notes=_positioning_notes(unknown_accounts, no_price_count, has_policy, etf_fund_pct),
+        notes=unrefreshed_accounts_note(session, snapshot_date)
+        + _positioning_notes(unknown_accounts, no_price_count, has_policy, etf_fund_pct),
     )
