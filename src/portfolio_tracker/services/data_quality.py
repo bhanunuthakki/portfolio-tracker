@@ -38,6 +38,7 @@ from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.option_direction import Verdict, examine_option_rows
 from portfolio_tracker.services.owner_rulings import (
     inception_ruling_contradictions,
+    tax_treatment_ruling_contradictions,
     zero_value_ruling_contradictions,
 )
 from portfolio_tracker.services.performance import (
@@ -642,6 +643,26 @@ def _find_contradicted_owner_rulings(session: Session, today: date) -> list[Data
                 ),
                 recommended_action=(
                     "Verify the account's actual open date, then update or remove "
+                    "its entry in services/owner_rulings.py."
+                ),
+                context={"account_id": str(account_id), "reason": reason},
+            )
+        )
+    for account_id, reason in sorted(tax_treatment_ruling_contradictions(session).items()):
+        if reason == "account_missing":
+            continue
+        findings.append(
+            DataQualityFindingOut(
+                category=OWNER_RULING_CONTRADICTED,
+                severity=ERROR,
+                title=f"Account #{account_id}: tax-treatment ruling contradicted ({reason})",
+                detail=(
+                    f"Account #{account_id} has an owner-ruled tax treatment, but stored "
+                    f"evidence shows {reason.replace('_', ' ')}. The API reports the treatment "
+                    f"inferred from provider data until the ruling is reviewed."
+                ),
+                recommended_action=(
+                    "Confirm the account's tax treatment, then update or remove "
                     "its entry in services/owner_rulings.py."
                 ),
                 context={"account_id": str(account_id), "reason": reason},

@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Account, HoldingSnapshot, Item
-from portfolio_tracker.services.positions_v1 import tax_treatment_detail
+from portfolio_tracker.services.owner_rulings import account_tax_treatment
 from portfolio_tracker.services.v1_common import (
     W_NO_CANONICAL_LINK,
     W_UNKNOWN_TAX_TREATMENT,
@@ -132,7 +132,7 @@ def build_accounts_result(
             as_of = d if as_of is None or d > as_of else as_of
 
     for account, item in rows:
-        detail = tax_treatment_detail(account.type, account.subtype, account.name)
+        detail = account_tax_treatment(account)
         holdings_as_of, value = values.get(account.account_id, (None, None))
         acct_warnings: list[V1Warning] = []
         if item.is_data_active:

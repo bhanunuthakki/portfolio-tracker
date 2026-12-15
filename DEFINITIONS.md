@@ -69,7 +69,11 @@ standardized.
   `tax_treatment_confidence`). Refines the coarse Positioning **Tax
   treatment** above (which may still group `Retirement / tax-advantaged` for
   display); consumers requiring Roth/HSA distinction (wealthplan tax buckets)
-  must use the detailed field, never account-name inference.
+  must use the detailed field, never account-name inference. When the provider
+  fields do not resolve, an owner-confirmed ruling in
+  `services/owner_rulings.py` supplies the value, with `owner_ruling:`
+  evidence. A ruling never overrides provider fields that resolve to a
+  different value; data quality then reports `owner_ruling_contradicted`.
 
 - **Canonical account** — the API-owned reconciliation of duplicate provider
   representations of one real account. Every v1 account carries

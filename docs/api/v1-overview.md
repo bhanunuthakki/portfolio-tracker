@@ -335,7 +335,8 @@ Every decision-support response carries a `meta` block:
 ## Detailed Tax treatment (SC-1)
 
 Field `tax_treatment`, enum exactly: `taxable | pretax | roth | hsa | unknown`.
-Companions: `tax_treatment_evidence` (e.g. `"subtype:roth ira"`) and
+Companions: `tax_treatment_evidence` (e.g. `"subtype:roth ira"`, or
+`"owner_ruling:taxable (confirmed 2026-12-14)"` for an owner ruling) and
 `tax_treatment_confidence` (`high | medium | low`).
 
 Rules for consumers:
