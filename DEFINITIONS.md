@@ -37,7 +37,8 @@ standardized.
 - **Tax treatment** — an account's tax location. Canonical values: `Taxable`,
   `Retirement / tax-advantaged` (IRA / 401(k) / Roth / HSA / 529 / …),
   `Unknown`. Derived from account subtype, with a name fallback for feeds that
-  omit it.
+  omit it, then an owner ruling (`services/owner_rulings.py`) for an account
+  that is still `Unknown`.
 
 - **Classification (security)** — the cached `(sector, region)` for a security,
   stored in `security_classifications`. **Source** is `auto` (yfinance

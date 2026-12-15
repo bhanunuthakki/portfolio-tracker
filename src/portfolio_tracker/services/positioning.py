@@ -51,6 +51,7 @@ from portfolio_tracker.services.beta import (
     _daily_returns,  # pyright: ignore[reportPrivateUsage]
     _ols,  # pyright: ignore[reportPrivateUsage]
 )
+from portfolio_tracker.services.owner_rulings import applicable_tax_treatment_ruling
 
 
 class AssetType(StrEnum):
@@ -213,6 +214,19 @@ def classify_tax_treatment(
         if words & _TAXABLE_NAME_WORDS:
             return TaxTreatment.TAXABLE
     return TaxTreatment.UNKNOWN
+
+
+def account_tax_location(account: Account) -> TaxTreatment:
+    """`classify_tax_treatment`, with an owner ruling filling an `UNKNOWN` result."""
+    treatment = classify_tax_treatment(account.subtype, account.type, account.name)
+    if treatment is not TaxTreatment.UNKNOWN:
+        return treatment
+    ruling = applicable_tax_treatment_ruling(account)
+    if ruling is None:
+        return TaxTreatment.UNKNOWN
+    if ruling.treatment == "taxable":
+        return TaxTreatment.TAXABLE
+    return TaxTreatment.TAX_ADVANTAGED
 
 
 _US_COUNTRY_NAMES: frozenset[str] = frozenset(
@@ -527,7 +541,7 @@ def compute_positioning(session: Session, start_date: date, end_date: date) -> P
         classification = classifications.get(security.security_id)
         sector = classification.sector if classification else None
         region = classification.region if classification else None
-        treatment = classify_tax_treatment(account.subtype, account.type, account.name)
+        treatment = account_tax_location(account)
 
         asset_items.append((asset_type.value, value))
         sector_items.append((_sector_bucket(asset_type, sector), value))
