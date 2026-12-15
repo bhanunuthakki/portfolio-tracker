@@ -3,6 +3,11 @@ import { useCallback, useEffect, useState } from "react";
 import { usePlaidLink } from "react-plaid-link";
 
 import { api } from "@/api/client";
+import {
+  AccountTaxType,
+  UnknownTaxTypeBanner,
+  useAccountTaxTypes,
+} from "@/components/AccountTaxType";
 import { PolicyEditor } from "@/components/PolicyEditor";
 import { SnapTradeButtons } from "@/components/SnapTradeButtons";
 import {
@@ -21,9 +26,12 @@ export function Accounts(): JSX.Element {
     queryKey: ["items"],
     queryFn: ({ signal }) => api.listItems({ signal }),
   });
+  const taxTypes = useAccountTaxTypes();
 
   const invalidatePortfolioCaches = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["items"] });
+    queryClient.invalidateQueries({ queryKey: ["v1-accounts"] });
+    queryClient.invalidateQueries({ queryKey: ["tax-overrides"] });
     queryClient.invalidateQueries({ queryKey: ["holdings"] });
     queryClient.invalidateQueries({ queryKey: ["transactions"] });
     queryClient.invalidateQueries({ queryKey: ["data-quality"] });
@@ -124,6 +132,10 @@ export function Accounts(): JSX.Element {
       />
 
       {error && <ErrorBanner>{error}</ErrorBanner>}
+      {taxTypes.error && (
+        <ErrorBanner>Tax types did not load. {taxTypes.error.message}</ErrorBanner>
+      )}
+      <UnknownTaxTypeBanner accounts={taxTypes.unknown} />
 
       {items.isLoading ? (
         <div className="text-sm text-slate-500">Loading…</div>
@@ -185,20 +197,29 @@ export function Accounts(): JSX.Element {
                 </div>
               </div>
               <ul className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {item.accounts.map((account) => (
-                  <li
-                    key={account.account_id}
-                    className="rounded border border-slate-100 bg-slate-50 px-3 py-2 text-sm"
-                  >
-                    <div className="font-medium text-slate-900 truncate">
-                      {account.name}
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      {account.subtype ?? account.type}
-                      {account.mask && ` · ····${account.mask}`}
-                    </div>
-                  </li>
-                ))}
+                {item.accounts.map((account) => {
+                  const taxAccount = taxTypes.byId.get(account.account_id);
+                  return (
+                    <li
+                      key={account.account_id}
+                      className="rounded border border-slate-100 bg-slate-50 px-3 py-2 text-sm"
+                    >
+                      <div className="font-medium text-slate-900 truncate">
+                        {account.name}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        {account.subtype ?? account.type}
+                        {account.mask && ` · ····${account.mask}`}
+                      </div>
+                      {taxAccount && !taxTypes.isLoading && (
+                        <AccountTaxType
+                          account={taxAccount}
+                          choice={taxTypes.choiceById.get(account.account_id)}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </Card>
           ))}

@@ -1,6 +1,6 @@
 """User-managed overrides for fields the aggregator didn't supply.
 
-Three override types:
+Override types:
   * cost-basis  — total dollars paid for a position in a specific account.
     Used when Plaid/SnapTrade returns NULL cost_basis.
   * ticker      — yfinance-compatible symbol for a security Plaid couldn't
@@ -8,6 +8,8 @@ Three override types:
   * transaction — per-tx cashflow classification override. Lets the user
     force a row to count as contribution / withdrawal / internal so the
     contribution number on the chart matches their mental model.
+  * tax-treatment — the account's tax type. Wins over provider evidence and is
+    found again after a relink (`services/account_tax.py`).
 
 All endpoints are idempotent (PUT semantics — set or replace).
 """
@@ -31,6 +33,8 @@ from portfolio_tracker.models import (
     TransactionOverride,
 )
 from portfolio_tracker.schemas import (
+    AccountTaxOverrideIn,
+    AccountTaxOverrideOut,
     BulkTransactionOverrideIn,
     CostBasisOverrideIn,
     CostBasisOverrideOut,
@@ -40,6 +44,12 @@ from portfolio_tracker.schemas import (
     TickerOverrideOut,
     TransactionOverrideIn,
     TransactionOverrideOut,
+)
+from portfolio_tracker.services.account_tax import (
+    AppliedChoice,
+    clear_tax_choice,
+    resolve_tax_choices,
+    set_tax_choice,
 )
 
 _VALID_TX_CLASSIFICATIONS: frozenset[str] = frozenset({"external_in", "external_out", "internal"})
@@ -138,6 +148,49 @@ def delete_cost_basis_override(
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     session.delete(record)
     session.commit()
+
+
+# ---- account tax treatment ----------------------------------------------
+
+
+def _serialize_tax_choice(choice: AppliedChoice) -> AccountTaxOverrideOut:
+    return AccountTaxOverrideOut(
+        account_id=choice.account_id,
+        tax_treatment=choice.override.tax_treatment,
+        carried_over=choice.carried_over,
+        survives_relink=choice.survives_relink,
+        notes=choice.override.notes,
+        updated_at=choice.override.updated_at,
+    )
+
+
+@router.get("/tax-treatment", response_model=list[AccountTaxOverrideOut])
+def list_tax_treatment_overrides(
+    session: Annotated[Session, Depends(get_session)],
+) -> list[AccountTaxOverrideOut]:
+    """Choices that apply to a linked account."""
+    choices = resolve_tax_choices(session)
+    return [_serialize_tax_choice(choices[account_id]) for account_id in sorted(choices)]
+
+
+@router.put("/tax-treatment", response_model=AccountTaxOverrideOut)
+def upsert_tax_treatment_override(
+    body: AccountTaxOverrideIn,
+    session: Annotated[Session, Depends(get_session)],
+) -> AccountTaxOverrideOut:
+    account = session.get(Account, body.account_id)
+    if account is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "account not found")
+    return _serialize_tax_choice(set_tax_choice(session, account, body.tax_treatment, body.notes))
+
+
+@router.delete("/tax-treatment/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_tax_treatment_override(
+    account_id: int,
+    session: Annotated[Session, Depends(get_session)],
+) -> None:
+    if not clear_tax_choice(session, account_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
 
 
 # ---- ticker --------------------------------------------------------------

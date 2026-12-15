@@ -86,35 +86,26 @@ positions), every position reports `null`.
 
 ### `tax_treatment` (detailed five-way, SC-1)
 
-Inferred from each account's `type` + `subtype`. The mapping is the ratified
-**detailed** contract — *not* the coarser
-`services/positioning.py:classify_tax_treatment`, which collapses everything
-tax-advantaged into a single display slice and maps a bare `individual` to
-taxable:
+The owner's choice for the account, set on the Accounts page, else the rules in
+`services/tax_treatment.py`. The coarse positioning split is derived from the same
+result. Order of evidence:
 
-| Value     | Matches (in precedence order)                                                                    |
-| --------- | ------------------------------------------------------------------------------------------------ |
-| `roth`    | subtype contains `roth` (incl. Roth 401k/IRA); or account NAME contains `roth`                    |
-| `hsa`     | subtype is `hsa`; or name contains `hsa` / `health savings`                                       |
-| `pretax`  | subtype contains `401k` or `ira`, or is one of `403b`/`457b`/`sep`/`simple`/`pension`/`keogh`/`retirement`/`rrsp`/`sarsep`/`profit sharing plan`; or name contains `401k`/`401(k)`/word-ish `ira`/`retirement`/`brokeragelink` |
-| `taxable` | subtype contains `brokerage`; cash-account subtype (`checking`/`savings`/`cash management`); name contains `brokerage`/`self-directed`/`taxable`; account `type` is `brokerage`; or a bare `individual`/`joint` subtype (LOW confidence) |
-| `unknown` | everything else                                                                                   |
+1. **Owner choice**: `high` confidence, evidence `owner_choice:<value>`. A choice made
+   on an earlier link of the same account adds `(from an earlier link)` and yields to an
+   explicit provider subtype.
+2. **Documented subtype**: every Plaid subtype and the SnapTrade types have one entry.
+   A kind that no five-way value describes (529, Coverdell, annuity, TFSA,
+   `non-taxable brokerage account`) is `unknown`, and the account name does not change that.
+3. **Account name**: only when the subtype is absent or says nothing about tax (`Cash`,
+   `Margin`, `other`, `trust`). Shelter words win over taxable words, so
+   "Individual 401(k)" is `pretax`. A bare "BrokerageLink" is the self-directed 401(k)
+   window (owner-confirmed), so it is `pretax`. An ownership or stock-plan label
+   ("Individual", "Joint", "Equity Awards") is `taxable` at `low` confidence.
+4. **Bank subtype or legacy `brokerage` type**: `taxable` at `medium` confidence.
+5. Everything else is `unknown`.
 
-Subtype evidence is `high` confidence; cash-subtype/name/type tiers are
-`medium`; the bare `individual`/`joint` fallback is `low`. The name tier
-exists because SnapTrade omits `subtype` for some institutions (Fidelity
-"BrokerageLink", "Health Savings Account") — it centralizes, in the provider,
-the heuristics the consumers used to hand-roll. A bare "BrokerageLink" is the
-self-directed 401(k) window (owner-confirmed) → `pretax`.
-
-When these fields resolve to `unknown`, an owner-confirmed ruling for that exact
-account (`services/owner_rulings.py`) supplies the value at `high` confidence. A
-ruling never overrides fields that resolve to a different value.
-
-The `roth` check runs first at every tier, so "roth ira" / "BrokerageLink
-Roth" land in `roth`, not `pretax`. Bucketing is done at the **lot** level, so
-a position held in both a Roth IRA and a taxable brokerage contributes to both
-`roth` and `taxable` in `by_tax_treatment`.
+Bucketing is done at the **lot** level, so a position held in both a Roth IRA and a
+taxable brokerage contributes to both `roth` and `taxable` in `by_tax_treatment`.
 
 Roth and HSA stay distinct because wealthplan models their cash-flow and
 withdrawal behavior separately. Consumers needing the old coarse buckets map

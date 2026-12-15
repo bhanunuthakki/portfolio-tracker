@@ -34,11 +34,11 @@ from portfolio_tracker.models import (
     TickerOverride,
 )
 from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+from portfolio_tracker.services.account_tax import contradicted_tax_choices
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.option_direction import Verdict, examine_option_rows
 from portfolio_tracker.services.owner_rulings import (
     inception_ruling_contradictions,
-    tax_treatment_ruling_contradictions,
     zero_value_ruling_contradictions,
 )
 from portfolio_tracker.services.performance import (
@@ -66,6 +66,7 @@ MISSING_POLICY_BENCHMARK = "missing_policy_benchmark"
 OVERRIDE_DISAGREES_WITH_BROKER = "override_disagrees_with_broker"
 OPTION_DIRECTION = "option_direction"
 OWNER_RULING_CONTRADICTED = "owner_ruling_contradicted"
+TAX_CHOICE_CONTRADICTED = "tax_choice_contradicted"
 
 # Tolerance for "broker disagrees with override" comparisons. Brokers
 # round and may differ by rounding noise from the user's stated total —
@@ -108,6 +109,7 @@ def build_report(session: Session, today: date | None = None) -> DataQualityRepo
     findings.extend(_find_overrides_disagreeing_with_broker(session))
     findings.extend(_find_unconfirmed_option_direction(session))
     findings.extend(_find_contradicted_owner_rulings(session, today or date.today()))
+    findings.extend(_find_contradicted_tax_choices(session))
 
     counts: dict[str, int] = defaultdict(int)
     for f in findings:
@@ -648,24 +650,36 @@ def _find_contradicted_owner_rulings(session: Session, today: date) -> list[Data
                 context={"account_id": str(account_id), "reason": reason},
             )
         )
-    for account_id, reason in sorted(tax_treatment_ruling_contradictions(session).items()):
-        if reason == "account_missing":
-            continue
+    return findings
+
+
+def _find_contradicted_tax_choices(session: Session) -> list[DataQualityFindingOut]:
+    """Report an owner tax choice that differs from the provider's explicit subtype."""
+    findings: list[DataQualityFindingOut] = []
+    for conflict in contradicted_tax_choices(session):
+        used = conflict.choice if conflict.applied else conflict.provider_treatment
         findings.append(
             DataQualityFindingOut(
-                category=OWNER_RULING_CONTRADICTED,
-                severity=ERROR,
-                title=f"Account #{account_id}: tax-treatment ruling contradicted ({reason})",
+                category=TAX_CHOICE_CONTRADICTED,
+                severity=WARNING,
+                title=f"Account #{conflict.account_id}: tax type differs from the provider",
                 detail=(
-                    f"Account #{account_id} has an owner-ruled tax treatment, but stored "
-                    f"evidence shows {reason.replace('_', ' ')}. The API reports the treatment "
-                    f"inferred from provider data until the ruling is reviewed."
+                    f"Your choice is {conflict.choice}, but the provider's account subtype "
+                    f"means {conflict.provider_treatment}. The API reports {used}."
+                    + (
+                        ""
+                        if conflict.applied
+                        else " The choice was made on an earlier link of this account, so it "
+                        "does not overrule the provider."
+                    )
                 ),
-                recommended_action=(
-                    "Confirm the account's tax treatment, then update or remove "
-                    "its entry in services/owner_rulings.py."
-                ),
-                context={"account_id": str(account_id), "reason": reason},
+                recommended_action="Confirm the tax type on the Accounts page, or clear it there.",
+                context={
+                    "account_id": str(conflict.account_id),
+                    "choice": conflict.choice,
+                    "provider_treatment": conflict.provider_treatment,
+                    "applied": str(conflict.applied).lower(),
+                },
             )
         )
     return findings

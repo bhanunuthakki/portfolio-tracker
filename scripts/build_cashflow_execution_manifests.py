@@ -58,7 +58,7 @@ from portfolio_tracker.services.evidence import (  # noqa: E402
 )
 
 # Reviewed by hand: raise it only after checking that the new revision changes nothing read here.
-EXPECTED_ALEMBIC_REVISION = "0034"
+EXPECTED_ALEMBIC_REVISION = "0035"
 PARSER_VERSION = "robinhood_activity_csv.v4"
 SOURCE_TIMEZONE = "America/New_York"
 _DATE_SHIFT_DAYS = 14

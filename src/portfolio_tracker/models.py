@@ -1389,6 +1389,39 @@ class ProviderTransactionCorrectionReceipt(Base):
     )
 
 
+class AccountTaxOverride(Base):
+    """The owner's tax type for an account, set on the Accounts page.
+
+    It outlives the account row. Unlinking a connection deletes its accounts,
+    and a new link creates new ids, so ``account_id`` becomes NULL instead of
+    cascading, and ``institution_name`` + ``account_mask`` keep the identity
+    that finds the account again. Rules: `services/account_tax.py`.
+    """
+
+    __tablename__ = "account_tax_overrides"
+    __table_args__ = (
+        CheckConstraint(
+            "tax_treatment IN ('taxable', 'pretax', 'roth', 'hsa')",
+            name="ck_account_tax_overrides_tax_treatment",
+        ),
+    )
+
+    override_id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.account_id", ondelete="SET NULL"), nullable=True, unique=True
+    )
+    institution_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    account_mask: Mapped[str | None] = mapped_column(String, nullable=True)
+    tax_treatment: Mapped[str] = mapped_column(String(16), nullable=False)
+    notes: Mapped[str | None] = mapped_column(String, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
 class TickerOverride(Base):
     """User-supplied ticker symbol for a security Plaid returned without one.
 

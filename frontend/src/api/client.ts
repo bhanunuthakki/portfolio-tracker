@@ -1,4 +1,5 @@
 import type {
+  AccountTaxOverrideOut,
   ConsolidatedHoldingOut,
   DataQualityReportOut,
   ExchangePublicTokenOut,
@@ -9,8 +10,10 @@ import type {
   PolicyReplaceIn,
   PositioningOut,
   SecurityClassificationOut,
+  TaxChoice,
   TransactionOverrideIn,
   TransactionOverrideOut,
+  V1AccountOut,
 } from "@/types";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -126,6 +129,28 @@ export const api = {
     request(`/api/overrides/cost-basis/${accountId}/${securityId}`, {
       method: "DELETE",
     }),
+
+  listV1Accounts: (options?: {
+    signal?: AbortSignal;
+  }): Promise<{ accounts: V1AccountOut[] }> =>
+    request("/api/v1/accounts", { signal: options?.signal }),
+
+  listTaxOverrides: (options?: {
+    signal?: AbortSignal;
+  }): Promise<AccountTaxOverrideOut[]> =>
+    request("/api/overrides/tax-treatment", { signal: options?.signal }),
+
+  setTaxOverride: (input: {
+    account_id: number;
+    tax_treatment: TaxChoice;
+  }): Promise<AccountTaxOverrideOut> =>
+    request("/api/overrides/tax-treatment", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
+  deleteTaxOverride: (accountId: number): Promise<void> =>
+    request(`/api/overrides/tax-treatment/${accountId}`, { method: "DELETE" }),
 
   setTickerOverride: (input: {
     security_id: number;
