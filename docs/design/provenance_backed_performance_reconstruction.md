@@ -205,7 +205,9 @@ preview. The database mutation and an append-only
 retains the provider record locator, delivery-set hash, changed fields,
 before/after payloads and hashes, approval time, and backup/preview hashes.
 This is a narrow correction authority, not permission for provider sync to
-edit historical rows silently.
+edit historical rows silently. The only standing exception is the settlement-date
+rule for Plaid fee rows (`apply_settlement_date_rule`), described in
+`docs/api/v1-overview.md`.
 
 Description-only provider variants are admitted without a historical rewrite
 when all other normalized fields and every description-derived accounting rule

@@ -6,6 +6,8 @@ from datetime import date
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
+
 from portfolio_tracker.api.routes import snaptrade as snaptrade_routes
 from portfolio_tracker.jobs import backfill, benchmarks, classify_securities, daily_refresh, prices
 from portfolio_tracker.services.provider_transaction_provenance import (
@@ -60,6 +62,31 @@ def test_daily_refresh_captures_plaid_activity_before_slow_market_data(
 
     assert calls.index("snapshot") < calls.index("plaid_transactions") < calls.index("prices")
     assert "plaid transactions: 3 rows written" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("moved", "line"),
+    [
+        (0, "plaid transactions: 9 rows written across 1 item(s)\n"),
+        (
+            3,
+            "plaid transactions: 9 rows written across 1 item(s); "
+            "3 fee date(s) moved to settlement\n",
+        ),
+    ],
+)
+def test_daily_refresh_reports_moved_settlement_dates(monkeypatch, capsys, moved, line) -> None:
+    _patch_steps_after_plaid_capture(monkeypatch, [])
+    receipt = cast("Any", SimpleNamespace(settlement_dates_moved=moved))
+    monkeypatch.setattr(
+        backfill,
+        "run_with_delivery_receipts",
+        lambda **_kwargs: backfill.BackfillRunResult(rows_written=9, item_receipts=(receipt,)),
+    )
+
+    daily_refresh.run()
+
+    assert line in capsys.readouterr().out
 
 
 def test_plaid_conflict_is_reported_without_blocking_later_steps(monkeypatch, capsys) -> None:
