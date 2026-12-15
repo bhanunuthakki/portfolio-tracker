@@ -68,7 +68,8 @@ the active accounts (the same snapshot the Holdings view consolidates).
     "hsa": "0",
     "unknown": "5000.000000"
   },
-  "notes": ["…"]
+  "notes": ["…"]                         // first note starts with "INCOMPLETE:" when a connection
+                                         // did not refresh and its accounts are missing from the total
 }
 ```
 

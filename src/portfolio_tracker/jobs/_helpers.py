@@ -2,16 +2,65 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TypeVar
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
     INVESTMENT_ACCOUNT_TYPES,
     Account,
+    Item,
+    ItemSource,
     Security,
     is_non_investment_subtype,
 )
 from portfolio_tracker.plaid_client import PlaidAccount, PlaidSecurity
+
+_ResultT = TypeVar("_ResultT")
+
+
+@dataclass(frozen=True)
+class ItemFailure:
+    item_id: int
+    error: Exception
+
+
+class ItemsIncompleteError(RuntimeError):
+    """Some Items failed and rolled back; the other Items committed.
+
+    The message names Items only. The private detail stays on `failure.error`.
+    """
+
+    def __init__(self, job: str, failures: tuple[ItemFailure, ...]) -> None:
+        self.failures = failures
+        super().__init__(
+            f"{job} failed for item(s) " + ", ".join(str(failure.item_id) for failure in failures)
+        )
+
+
+def run_each_plaid_item(
+    session: Session, action: Callable[[Item], _ResultT]
+) -> tuple[list[_ResultT], tuple[ItemFailure, ...]]:
+    """Run `action` on every Plaid Item, each in its own transaction."""
+    results: list[_ResultT] = []
+    failures: list[ItemFailure] = []
+    item_ids = session.scalars(
+        select(Item.item_id).where(Item.source == ItemSource.PLAID.value).order_by(Item.item_id)
+    ).all()
+    for item_id in item_ids:
+        try:
+            result = action(session.get_one(Item, item_id))
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            failures.append(ItemFailure(item_id, exc))
+            continue
+        results.append(result)
+    return results, tuple(failures)
+
 
 # Money-market funds whose NAV is essentially fixed at $1/share. We mark
 # them as cash equivalents so the historical valuation in the backfill
