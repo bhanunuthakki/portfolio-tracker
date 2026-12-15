@@ -96,16 +96,32 @@ def test_plaid_conflict_is_reported_without_blocking_later_steps(monkeypatch, ca
     plan = SimpleNamespace(corrections=(SimpleNamespace(record=private_marker),))
 
     def conflict(*, end_date: date) -> backfill.BackfillRunResult:
-        raise ProviderTransactionConflictError(private_marker, correction_plan=cast("Any", plan))
+        receipt = cast("Any", SimpleNamespace(settlement_dates_moved=0))
+        raise backfill.BackfillIncompleteError(
+            backfill.BackfillRunResult(rows_written=2, item_receipts=(receipt, receipt)),
+            (
+                backfill.BackfillItemFailure(
+                    2,
+                    ProviderTransactionConflictError(
+                        private_marker, correction_plan=cast("Any", plan)
+                    ),
+                ),
+                backfill.BackfillItemFailure(7, RuntimeError("login required")),
+            ),
+        )
 
     monkeypatch.setattr(backfill, "run_with_delivery_receipts", conflict)
 
     failures = daily_refresh.run()
 
-    output = capsys.readouterr().out
+    captured = capsys.readouterr()
+    output = captured.out
     assert failures >= 1
-    assert "plaid transactions: FAILED (provider conflict on 1 transaction(s)" in output
-    assert private_marker not in output
+    assert "plaid transactions: FAILED for 2 item(s); 2 rows written across 2 item(s)\n" in output
+    assert "item 2: FAILED (provider conflict on 1 transaction(s)" in output
+    assert "item 7: FAILED\n" in output
+    assert "login required" in captured.err
+    assert private_marker not in output + captured.err
     assert "snaptrade" in calls
     assert "prices" in calls
 

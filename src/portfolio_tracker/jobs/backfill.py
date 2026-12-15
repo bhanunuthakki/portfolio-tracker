@@ -9,6 +9,9 @@ SnapTrade-sourced Items are skipped here — their transactions are written
 inline by the SnapTrade sync flow (`/api/snaptrade/sync`), which uses
 SnapTrade's own `get_account_activities` (often longer history than Plaid).
 
+Each Item is one transaction. A failed Item rolls back alone, the other Items
+commit, and the run then raises `BackfillIncompleteError`.
+
 Run manually:
     python -m portfolio_tracker.jobs.backfill
 """
@@ -146,6 +149,29 @@ class BackfillRunResult:
         return sum(receipt.settlement_dates_moved for receipt in self.item_receipts)
 
 
+@dataclass(frozen=True)
+class BackfillItemFailure:
+    item_id: int
+    error: Exception
+
+
+class BackfillIncompleteError(RuntimeError):
+    """Some Items failed. `result` holds what the other Items committed.
+
+    The message names Items only. A conflict keeps its private correction plan on
+    `failure.error.correction_plan`.
+    """
+
+    def __init__(
+        self, result: BackfillRunResult, failures: tuple[BackfillItemFailure, ...]
+    ) -> None:
+        self.result = result
+        self.failures = failures
+        super().__init__(
+            "backfill failed for item(s) " + ", ".join(str(failure.item_id) for failure in failures)
+        )
+
+
 def run_with_delivery_receipts(
     start_date: date | None = None,
     end_date: date | None = None,
@@ -153,40 +179,44 @@ def run_with_delivery_receipts(
     transaction_correction_approvals: Mapping[str, ProviderTransactionCorrectionApproval]
     | None = None,
 ) -> BackfillRunResult:
-    """Backfill and return count/digest receipts without private transaction values."""
+    """Backfill and return count/digest receipts without private transaction values.
+
+    Raises `BackfillIncompleteError` after the last Item when any Item failed.
+    """
     if end_date is None:
         end_date = date.today()
 
     rows_written = 0
     receipts: list[BackfillItemDeliveryReceipt] = []
+    failures: list[BackfillItemFailure] = []
     with SessionLocal() as session:
-        items = (
-            session.execute(select(Item).where(Item.source == ItemSource.PLAID.value))
-            .scalars()
-            .all()
-        )
-        for item in items:
-            item_start = (
-                start_date
-                if start_date is not None
-                else _adaptive_item_start_date(session, item.item_id, end_date)
-            )
+        item_ids = session.scalars(
+            select(Item.item_id).where(Item.source == ItemSource.PLAID.value).order_by(Item.item_id)
+        ).all()
+        for item_id in item_ids:
             try:
+                item = session.get_one(Item, item_id)
                 receipt = _backfill_item_with_delivery_receipt(
                     session,
                     item,
-                    item_start,
+                    start_date
+                    if start_date is not None
+                    else _adaptive_item_start_date(session, item_id, end_date),
                     end_date,
                     transaction_correction_approvals=transaction_correction_approvals,
                 )
-            except Exception:
+                session.commit()
+            except Exception as exc:
                 session.rollback()
-                raise
+                failures.append(BackfillItemFailure(item_id, exc))
+                continue
             if receipt is not None:
                 receipts.append(receipt)
                 rows_written += receipt.rows_written
-            session.commit()
-    return BackfillRunResult(rows_written=rows_written, item_receipts=tuple(receipts))
+    result = BackfillRunResult(rows_written=rows_written, item_receipts=tuple(receipts))
+    if failures:
+        raise BackfillIncompleteError(result, tuple(failures)) from failures[0].error
+    return result
 
 
 def _backfill_item_with_delivery_receipt(
