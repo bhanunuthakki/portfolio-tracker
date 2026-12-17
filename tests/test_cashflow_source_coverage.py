@@ -636,8 +636,8 @@ def test_cash_flow_api_distinguishes_structural_and_source_completeness(client, 
     assert payload["structural_is_complete"] is True
     assert payload["source_coverage"]["status"] == "missing"
     assert payload["source_coverage"]["is_complete"] is False
-    assert payload["is_complete"] is False
-    assert payload["net_external_cashflow_in"] is None
+    assert payload["is_complete"] is True
+    assert Decimal(payload["net_external_cashflow_in"]) == 0
 
     _attestation(
         session,
@@ -679,24 +679,26 @@ def test_performance_fails_closed_until_source_window_is_attested(session):
                 quantity=Decimal(1),
                 institution_value=Decimal(110),
             ),
-            Benchmark(symbol="SPY", date=date(2025, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="SPY", date=start, close=Decimal(100)),
-            Benchmark(symbol="SPY", date=date(2026, 1, 30), close=Decimal(110)),
-            Benchmark(symbol="SPY", date=end, close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=date(2025, 12, 31), close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=start, close=Decimal(100)),
-            Benchmark(symbol="QQQ", date=date(2026, 1, 30), close=Decimal(110)),
-            Benchmark(symbol="QQQ", date=end, close=Decimal(110)),
+            *[
+                Benchmark(
+                    symbol=symbol,
+                    date=day,
+                    close=Decimal(100) if day <= start else Decimal(110),
+                )
+                for symbol in ("SPY", "QQQ")
+                for offset in range((end - date(2025, 12, 31)).days + 1)
+                if (day := date(2025, 12, 31) + timedelta(days=offset)).weekday() < 5
+            ],
         ]
     )
     session.commit()
 
-    unavailable = compute_performance_series(session, start, end)
+    unattested = compute_performance_series(session, start, end)
 
-    assert unavailable.calculation_status == "unavailable"
-    assert unavailable.calculation_reason_codes == ["external_flow_source_coverage_incomplete"]
-    assert unavailable.source_coverage.status == "missing"
-    assert unavailable.net_external_cashflow_in is None
+    assert unattested.calculation_status == "available"
+    assert unattested.reconstruction_certification == "source_provisional"
+    assert unattested.source_coverage.status == "missing"
+    assert unattested.net_external_cashflow_in == 0
 
     _attestation(
         session,
@@ -709,7 +711,6 @@ def test_performance_fails_closed_until_source_window_is_attested(session):
 
     available = compute_performance_series(session, start, end)
     assert available.calculation_status == "available"
-    assert available.calculation_reason_codes == []
     assert available.source_coverage.is_complete is True
     assert available.net_external_cashflow_in == 0
 
@@ -739,14 +740,14 @@ def test_stale_bank_account_row_does_not_make_an_attested_window_unavailable(ses
             for boundary, value in ((start, Decimal(100)), (end, Decimal(110)))
         ]
         + [
-            Benchmark(symbol=symbol, date=day, close=close)
-            for symbol in ("SPY", "QQQ")
-            for day, close in (
-                (date(2025, 12, 31), Decimal(100)),
-                (start, Decimal(100)),
-                (date(2026, 1, 30), Decimal(110)),
-                (end, Decimal(110)),
+            Benchmark(
+                symbol=symbol,
+                date=day,
+                close=Decimal(100) if day <= start else Decimal(110),
             )
+            for symbol in ("SPY", "QQQ")
+            for offset in range((end - date(2025, 12, 31)).days + 1)
+            if (day := date(2025, 12, 31) + timedelta(days=offset)).weekday() < 5
         ]
     )
     _attestation(

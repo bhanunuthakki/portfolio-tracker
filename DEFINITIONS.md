@@ -171,25 +171,54 @@ holds Monday's close. Raw snapshot endpoints still report labels.
 
 ## Portfolio Value Basis
 
-**Definition.** The one source of a window's boundary values. Holdings come first
-when both boundaries have complete holdings for every valued account; an account
-with a complete zero total on that market day counts as reported. Each holding is
-valued at split-normalized quantity x the eligible official close of its market
-day. The broker's value is kept for cash equivalents, options, a holding with no
-close, and a close-based value outside 0.67-1.5x the broker's. A SnapTrade
-account's cash is the `cash_value` of the capture that wrote its holdings rows, and
-its cash-equivalent rows are left out: SnapTrade omits cash rows at some brokers and
-moves money-market rows only at settlement. Negative cash (margin) is valid. A
-SnapTrade account without that cash on a day counts as missing for that day. A
-SnapTrade account with no holdings rows counts as reported at its cash when its
-complete total equals its cash. Plaid's `cash_value` is buying power and is never
-used; Plaid accounts keep their cash rows. A non-USD holding makes its day
-incomplete (`non_usd_holding_snapshot`). Otherwise complete account
-totals are used at both boundaries, and otherwise a transaction walk-back from a
-complete anchor. Bases are never mixed within one calculation.
-**Lives in.** `services/performance.py`.
-**Not to be confused with.** A broker's own total, which can lag the holdings by
-a day and is used only when holdings are incomplete.
+**Definition.** The single per-account daily ledger (`AccountDay`) produced by
+`services/account_ledger.py` for every active account and market day. Each
+`AccountDay` carries split-normalized positions and market values, USD cash,
+total value, valuation method (`snapshot`, `carried`, `rebuilt`, or
+`statement`), `error_usd`, and structured `LedgerFault` entries naming the
+account, dates, cause, and dollar size. Each equity holding is valued at
+split-normalized quantity x the eligible official close of its market day,
+keeping the broker's value when a close-based value falls outside 0.67-1.5x the
+broker's. Option quantities are normalized to underlying share units and checked
+against broker fill direction. A SnapTrade account's cash is the `cash_value` of
+the capture that wrote its holdings rows (replacing cash-equivalent rows), or
+carried through recorded transactions from the account's nearest settled cash
+capture; Plaid's `cash_value` is buying power and is never used. Every return,
+risk, attribution, weekly-value, benchmark-estimate, and daily cache calculation
+reads this ledger.
+**Lives in.** `services/account_ledger.py`.
+**Not to be confused with.** Separate per-endpoint valuation paths or legacy
+cached `portfolio_values_daily` rows.
+
+## Account History Rebuild
+
+**Definition.** How `services/account_ledger.py` constructs `AccountDay` when an
+account has no direct holding snapshot on a market day, using only that
+account's own records. In priority order: (a) `snapshot` — the account's own
+holding snapshot (or provider API total for a total-only account); (b) `carried`
+— a missing interior gap day or unrefreshed trailing day walked through the
+account's recorded transactions (carrying the discrepancy or unrefreshed balance
+in `error_usd`), a SnapTrade snapshot whose cash is carried from a settled cash
+capture, or a total-only account interpolated between surrounding statements;
+(c) `rebuilt` — a day before the account's first snapshot walked backward from
+that snapshot through its own transactions (checked against any complete broker
+statement on a rebuilt day); (d) `statement` — a complete broker statement or
+export total on a total-only account. Every account window also computes one
+conservation bridge (`delta_value = price_gain + income + external_flows +
+residual`). A window publishes when no account is unbounded and total
+`error_usd < 0.001 * assets_usd` (0.1% of portfolio assets), surfacing small
+faults in `notes`; larger faults withhold the result with
+`error_budget_exceeded` and name the account, dates, and dollar amount.
+Stored provider rows (`holdings_snapshots`, `investment_transactions`,
+`account_valuation_observations`) are never mutated; query-time normalizations
+of provider quirks in `services/account_ledger.py` are recorded on
+`AccountLedger.adjustments`, and any future unmodeled provider drift surfaces
+automatically in the per-account conservation residual.
+**Lives in.** `services/account_ledger.py`.
+**Not to be confused with.** A portfolio-wide backcast from one anchor date or
+binary yes/no attestation gates. Each account walks only from its own records,
+and source-coverage attestations remain supporting metadata rather than a hard
+blocker.
 
 ## Reconstruction Certification
 
@@ -206,7 +235,7 @@ source date range alone does not certify the underlying reconstruction.
 ## Canonical Portfolio Return
 
 **Definition.** The whole-portfolio result produced only by
-`performance.modified_dietz` methodology version `3` over an explicit
+`performance.modified_dietz` methodology version `4` over an explicit
 `(start_date, end_date]` window, the dated account universe, the canonical
 Effective external flow ledger, and cash-flow-matched benchmark books. For a
 "latest" lookback, `end_date` is first resolved to the latest complete broker

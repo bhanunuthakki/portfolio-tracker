@@ -33,6 +33,8 @@
     "calculation_reason_codes": [],
     "calculation_status": "available",
     "end_date": "2026-07-22",
+    "error_pct_of_assets": "0E+16",
+    "error_usd": "0",
     "excluded_positions": [],
     "has_policy": false,
     "matched_returns": {
@@ -47,6 +49,7 @@
     },
     "methodology": "position_alpha.split_normalized_price_trade_modified_dietz",
     "methodology_version": "4",
+    "notes": [],
     "rows": [
       {
         "actual_pl": "0.00",

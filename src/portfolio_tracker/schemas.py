@@ -431,9 +431,19 @@ class PerformanceEquationReceipt(BaseModel):
         return self
 
 
+class PerformanceRebuiltAccount(BaseModel):
+    """One account whose boundary value came from carry, rebuild, or statement."""
+
+    account_id: int
+    boundary: Literal["opening", "ending"]
+    method: Literal["carried", "rebuilt", "statement"]
+    value: Decimal
+    error_usd: Decimal = Decimal(0)
+
+
 class PerformanceSeries(BaseModel):
     methodology: Literal["performance.modified_dietz"]
-    methodology_version: Literal["3"]
+    methodology_version: Literal["4"]
     calculation_status: Literal["available", "unavailable"]
     reconstruction_certification: Literal[
         "observed_certified", "source_provisional", "modeled_provisional", "unavailable"
@@ -481,6 +491,16 @@ class PerformanceSeries(BaseModel):
     # Exact account universe whose value and flows were paired by the return
     # engine. Empty only when no valued account universe could be established.
     valuation_account_ids: list[int]
+    # Accounts whose opening or ending value is carried, rebuilt, or from a statement.
+    rebuilt_accounts: list[PerformanceRebuiltAccount] = Field(
+        default_factory=list[PerformanceRebuiltAccount]
+    )
+    # Total measured dollar error across opening, ending, and period conservation.
+    error_usd: Decimal = Decimal(0)
+    # Total measured dollar error as a percentage of portfolio assets.
+    error_pct_of_assets: Decimal | None = None
+    # Human-readable fault notes naming account, dates, cause, and dollar amount.
+    notes: list[str] = Field(default_factory=list[str])
     # Present only when every prerequisite is available. All headline dollar
     # and percentage values are derived atomically from this exact input set.
     equation_receipt: PerformanceEquationReceipt | None

@@ -45,12 +45,12 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.models import PortfolioValueDaily
-from portfolio_tracker.services.market_day import current_market_day
-from portfolio_tracker.services.performance import (
-    _complete_account_valuations_by_date,  # pyright: ignore[reportPrivateUsage]
-    _daily_portfolio_value_assessment,  # pyright: ignore[reportPrivateUsage]
-    _is_observed_value,  # pyright: ignore[reportPrivateUsage]
+from portfolio_tracker.services.account_ledger import (
+    FAULT_TOLERANCE_SHARE,
+    assess_portfolio_window,
+    build_account_ledger,
 )
+from portfolio_tracker.services.market_day import current_market_day
 
 # Maximum bootstrap span — match Plaid's investment-transaction retention
 # so we don't try to reconstruct dates with no source data anyway.
@@ -82,6 +82,7 @@ def run(
         end_date = today
 
     with SessionLocal() as session:
+        explicit_range = start_date is not None and start_date < end_date
         if bootstrap or start_date is None:
             start_date = _resolve_start(session, start_date, bootstrap, today)
 
@@ -95,16 +96,27 @@ def run(
             apply_modeled_cache_rebuild(session, preview)
             session.flush()
 
-        # `_daily_portfolio_value_assessment` already resolves whole-account
-        # valuation observations, complete snapshots, and walk-back fallback.
-        # Tag every observed date (complete account valuations OR complete
-        # holdings snapshots) as `"snapshot"` so modeled rebuilds preserve it.
-        assessment = _daily_portfolio_value_assessment(session, start_date, end_date)
+        assessment = assess_portfolio_window(session, start_date, end_date)
+        ledger = build_account_ledger(session, start_date, end_date)
         observed_dates = {
-            day for day, prov in assessment.provenance.items() if _is_observed_value(prov)
-        } | _dates_with_snapshots(session, start_date, end_date)
+            day
+            for day, prov in assessment.daily_provenance.items()
+            if prov in {"observed_complete_snapshot", "observed_account_valuation"}
+        }
+        eligible_values: dict[date, Decimal] = {}
+        for day, val in assessment.daily_values.items():
+            if not bootstrap and not explicit_range and day not in observed_dates:
+                continue
+            acct_days = [ledger.day(aid, day) for aid in ledger.account_ids]
+            if any(d is None or d.unbounded for d in acct_days):
+                continue
+            day_err = sum((d.error_usd for d in acct_days if d is not None), Decimal(0))
+            if (abs(val) > 0 and day_err < FAULT_TOLERANCE_SHARE * abs(val)) or (
+                val == 0 and day_err == 0
+            ):
+                eligible_values[day] = val
 
-        rows_written = _upsert(session, assessment.values, observed_dates)
+        rows_written = _upsert(session, eligible_values, observed_dates)
         session.commit()
         return rows_written
 
@@ -124,17 +136,6 @@ def _resolve_start(session: Session, start_date: date | None, bootstrap: bool, t
     if not bootstrap:
         return today
     return today - timedelta(days=_BOOTSTRAP_MAX_LOOKBACK_DAYS)
-
-
-def _dates_with_snapshots(session: Session, start_date: date, end_date: date) -> set[date]:
-    from portfolio_tracker.services.performance import (
-        _complete_snapshot_dates,  # pyright: ignore[reportPrivateUsage]
-        _snapshot_dates,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    return set(
-        _complete_snapshot_dates(session, _snapshot_dates(session, start_date, end_date))
-    ) | set(_complete_account_valuations_by_date(session, start_date, end_date))
 
 
 @dataclass(frozen=True)

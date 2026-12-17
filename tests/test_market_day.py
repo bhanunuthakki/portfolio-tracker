@@ -34,6 +34,10 @@ from portfolio_tracker.models import (
     Security,
 )
 from portfolio_tracker.services import performance as performance_service
+from portfolio_tracker.services.account_ledger import (
+    assess_portfolio_window,
+    build_account_ledger,
+)
 from portfolio_tracker.services.account_valuations import (
     NewAccountValuationObservation,
     record_account_valuation_observation,
@@ -322,10 +326,8 @@ def test_two_snapshot_labels_of_one_market_day_are_not_summed(session) -> None:
     assert snapshot_market_days(session, [account.account_id]) == {
         (account.account_id, day + timedelta(days=1)): day
     }
-    values = performance_service._forward_values_from_snapshots(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=frozenset({account.account_id})
-    )
-    assert values == {day: Decimal(1010)}
+    ledger = build_account_ledger(session, day, day, account_ids=frozenset({account.account_id}))
+    assert ledger.portfolio_value(day) == Decimal(1010)
 
 
 def test_two_observations_of_one_market_day_are_not_summed_and_in_session_loses(
@@ -339,11 +341,8 @@ def test_two_observations_of_one_market_day_are_not_summed_and_in_session_loses(
     _capture(session, account, _at(day + timedelta(days=1), 12, 0, NEW_YORK), 1500)
     session.commit()
 
-    by_day = performance_service._complete_account_valuations_by_date(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=frozenset({account.account_id})
-    )
-
-    assert [obs.total_value for obs in by_day[day]] == [Decimal(1010)]
+    ledger = build_account_ledger(session, day, day, account_ids=frozenset({account.account_id}))
+    assert ledger.portfolio_value(day) == Decimal(1010)
 
 
 def test_an_in_session_capture_is_used_when_it_is_the_only_one(session) -> None:
@@ -352,11 +351,8 @@ def test_an_in_session_capture_is_used_when_it_is_the_only_one(session) -> None:
     _capture(session, account, _at(day + timedelta(days=1), 12, 0, NEW_YORK), 1500)
     session.commit()
 
-    by_day = performance_service._complete_account_valuations_by_date(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=frozenset({account.account_id})
-    )
-
-    assert [obs.total_value for obs in by_day[day]] == [Decimal(1500)]
+    ledger = build_account_ledger(session, day, day, account_ids=frozenset({account.account_id}))
+    assert ledger.portfolio_value(day) == Decimal(1500)
 
 
 def test_mixed_provider_sync_times_give_one_complete_day(session) -> None:
@@ -377,15 +373,10 @@ def test_mixed_provider_sync_times_give_one_complete_day(session) -> None:
     session.commit()
     accounts = frozenset({evening.account_id, morning.account_id})
 
-    totals = performance_service._complete_account_valuations_by_date(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=accounts
-    )
-    holdings = performance_service._forward_values_from_snapshots(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=accounts
-    )
+    assessment = assess_portfolio_window(session, day, day, account_ids=accounts)
 
-    assert sum(obs.total_value for obs in totals[day]) == Decimal(300)
-    assert holdings == {day: Decimal(300)}
+    assert assessment.daily_values == {day: Decimal(300)}
+    assert assessment.daily_provenance[day] == "observed_complete_snapshot"
 
 
 # --- Value basis ---------------------------------------------------------------
@@ -412,11 +403,11 @@ def test_a_day_late_account_total_does_not_affect_complete_holdings(session) -> 
     _capture(session, account, morning_capture(end), 1000)
     session.commit()
 
-    assessment = performance_service._daily_portfolio_value_assessment(session, start, end)  # pyright: ignore[reportPrivateUsage]
+    assessment = assess_portfolio_window(session, start, end)
 
-    assert assessment.values[start] == Decimal(1000)
-    assert assessment.values[end] == Decimal(1100)
-    assert assessment.provenance[end] == "observed_complete_snapshot"
+    assert assessment.daily_values[start] == Decimal(1000)
+    assert assessment.daily_values[end] == Decimal(1100)
+    assert assessment.daily_provenance[end] == "observed_complete_snapshot"
 
 
 def test_an_empty_account_does_not_block_the_holdings_basis(session) -> None:
@@ -426,11 +417,11 @@ def test_an_empty_account_does_not_block_the_holdings_basis(session) -> None:
         _capture(session, empty, morning_capture(day), 0, is_empty=True)
     session.commit()
 
-    assessment = performance_service._daily_portfolio_value_assessment(session, start, end)  # pyright: ignore[reportPrivateUsage]
+    assessment = assess_portfolio_window(session, start, end)
 
     assert empty.account_id in assessment.valuation_account_ids
-    assert assessment.values == {start: Decimal(1000), end: Decimal(1100)}
-    assert assessment.provenance[end] == "observed_complete_snapshot"
+    assert assessment.daily_values == {start: Decimal(1000), end: Decimal(1100)}
+    assert assessment.daily_provenance[end] == "observed_complete_snapshot"
 
 
 def test_a_non_usd_holding_makes_its_day_incomplete_with_a_reason(session) -> None:
@@ -441,10 +432,12 @@ def test_a_non_usd_holding_makes_its_day_incomplete_with_a_reason(session) -> No
     )
     session.commit()
 
-    assessment = performance_service._daily_portfolio_value_assessment(session, start, end)  # pyright: ignore[reportPrivateUsage]
+    assessment = assess_portfolio_window(session, start, end)
 
-    assert end not in assessment.values
-    assert "non_usd_holding_snapshot" in assessment.calculation_reason_codes
+    assert end not in assessment.daily_values
+    assert assessment.within_budget is False
+    assert assessment.unbounded is True
+    assert any("non-USD" in note for note in assessment.notes)
 
 
 def test_holdings_are_marked_at_the_market_day_close_within_the_guard(session) -> None:
@@ -466,11 +459,9 @@ def test_holdings_are_marked_at_the_market_day_close_within_the_guard(session) -
     )
     session.commit()
 
-    values = performance_service._forward_values_from_snapshots(  # pyright: ignore[reportPrivateUsage]
-        session, day, day, account_ids=frozenset({account.account_id})
-    )
+    ledger = build_account_ledger(session, day, day, account_ids=frozenset({account.account_id}))
 
-    assert values == {day: Decimal(2050)}
+    assert ledger.portfolio_value(day) == Decimal(2050)
 
 
 # --- Benchmark refreshes --------------------------------------------------------

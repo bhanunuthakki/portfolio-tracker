@@ -68,10 +68,11 @@ from portfolio_tracker.services.owner_rulings import (
     zero_value_account_ids,
     zero_value_ruling_contradictions,
 )
-from portfolio_tracker.services.performance import (
-    _complete_account_valuations_by_date,  # pyright: ignore[reportPrivateUsage]
-    compute_performance_series,
+from portfolio_tracker.services.account_ledger import (
+    assess_portfolio_window,
+    build_account_ledger,
 )
+from portfolio_tracker.services.performance import compute_performance_series
 from portfolio_tracker.services.provider_decision_rules import RuleResolution, resolve
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderAccountTransactionCapture,
@@ -596,18 +597,20 @@ def test_ruled_feeder_without_snapshots_does_not_block_daily_values(
     _snapshot(session, held, vti, label_carrying(END), "1100")
     session.commit()
 
-    blocked = performance_service._daily_portfolio_value_assessment(session, START, END)  # pyright: ignore[reportPrivateUsage]
-    assert START not in blocked.values
+    blocked = assess_portfolio_window(session, START, END)
+    assert START not in blocked.daily_values
+    assert blocked.within_budget is False
 
     monkeypatch.setattr(
         owner_rulings,
         "ZERO_VALUE_FLOW_THROUGH",
         (ZeroValueFlowThroughRuling(feeder.account_id, "Fidelity", date(2026, 11, 12)),),
     )
-    ruled = performance_service._daily_portfolio_value_assessment(session, START, END)  # pyright: ignore[reportPrivateUsage]
+    session.info.clear()
+    ruled = assess_portfolio_window(session, START, END)
 
-    assert ruled.values[START] == Decimal(1000)
-    assert ruled.values[END] == Decimal(1100)
+    assert ruled.daily_values[START] == Decimal(1000)
+    assert ruled.daily_values[END] == Decimal(1100)
     assert feeder.account_id in ruled.valuation_account_ids
 
 
@@ -896,8 +899,10 @@ def test_ruled_zero_value_account_does_not_block_observation_dates_or_weekly_val
         "ZERO_VALUE_FLOW_THROUGH",
         (ZeroValueFlowThroughRuling(awards.account_id, "Schwab", date(2026, 12, 2)),),
     )
-    assert performance_service._complete_portfolio_observation_dates(session) == {START, END}  # pyright: ignore[reportPrivateUsage]
-    assert performance_service._earliest_observed_date(session, START, END) == START  # pyright: ignore[reportPrivateUsage]
+    assessment = assess_portfolio_window(session, START, END)
+    assert assessment.daily_provenance[START] == "observed_complete_snapshot"
+    assert assessment.daily_provenance[END] == "observed_complete_snapshot"
+    assert assessment.earliest_observed_date == START
     expected, _points = build_daily_value_points(session, START, END)
     assert awards.account_id in expected
 
@@ -1037,10 +1042,10 @@ def test_effective_from_zero_value_ruling_requires_pre_sweep_and_exempts_post_sw
 
     # Per-date valuations require feeder on 2025-11-30 and exempt it on 2026-05-31.
     universe = frozenset({core.account_id, feeder.account_id})
-    complete = _complete_account_valuations_by_date(session, nov30, may31, account_ids=universe)
-    assert set(complete) == {nov30, may31}
-    assert sum((row.total_value for row in complete[nov30]), Decimal(0)) == Decimal("120319.06")
-    assert sum((row.total_value for row in complete[may31]), Decimal(0)) == Decimal("130000.00")
+    led_nov = build_account_ledger(session, nov30, nov30, account_ids=universe)
+    led_may = build_account_ledger(session, may31, may31, account_ids=universe)
+    assert led_nov.portfolio_value(nov30) == Decimal("120319.06")
+    assert led_may.portfolio_value(may31) == Decimal("130000.00")
 
     # A nonzero valuation on/after effective_from contradicts the ruling and fails closed.
     _record_valuation(session, feeder, may31, "500.00")
@@ -1079,16 +1084,18 @@ def test_inception_ruling_exempts_pre_open_dates_and_contradicts_prior_activity(
     assert rules.required_on(universe, open_day) == universe
 
     # jul24 is complete (newer not yet open); nov25 is incomplete until newer reports.
-    complete = _complete_account_valuations_by_date(session, jul24, nov25, account_ids=universe)
-    assert set(complete) == {jul24}
-    assert sum((row.total_value for row in complete[jul24]), Decimal(0)) == Decimal("100000.00")
+    session.info.clear()
+    a1 = assess_portfolio_window(session, jul24, nov25, account_ids=universe)
+    assert a1.daily_values.get(jul24) == Decimal("100000.00")
+    assert nov25 not in a1.daily_values
 
     # Once newer reports on nov25, both boundaries are complete.
     _record_valuation(session, newer, nov25, "50000.00")
     session.commit()
-    complete2 = _complete_account_valuations_by_date(session, jul24, nov25, account_ids=universe)
-    assert set(complete2) == {jul24, nov25}
-    assert sum((row.total_value for row in complete2[nov25]), Decimal(0)) == Decimal("160000.00")
+    session.info.clear()
+    a2 = assess_portfolio_window(session, jul24, nov25, account_ids=universe)
+    assert a2.daily_values[jul24] == Decimal("100000.00")
+    assert a2.daily_values[nov25] == Decimal("160000.00")
 
     # A transaction strictly before opened_on contradicts the inception ruling and fails closed.
     session.add(
@@ -1114,8 +1121,9 @@ def test_inception_ruling_exempts_pre_open_dates_and_contradicts_prior_activity(
         and f.context["reason"] == "transaction_before_inception"
         for f in findings
     )
-    complete3 = _complete_account_valuations_by_date(session, jul24, nov25, account_ids=universe)
-    assert jul24 not in complete3
+    session.info.clear()
+    a3 = assess_portfolio_window(session, jul24, nov25, account_ids=universe)
+    assert a3.within_budget is False
 
 
 def test_nonzero_quantity_null_value_holding_contradicts_zero_value_ruling(session):
@@ -1142,11 +1150,7 @@ def test_nonzero_quantity_null_value_holding_contradicts_zero_value_ruling(sessi
 
 
 def test_all_exempt_snapshot_date_is_never_marked_complete(session, monkeypatch):
-    """A zero-quantity snapshot on a date where every account is exempt must not return $0 complete."""
-    from portfolio_tracker.services.performance import (
-        _complete_snapshot_dates,  # pyright: ignore[reportPrivateUsage]
-    )
-
+    """A zero-quantity snapshot on a date where every account is exempt must not return $0 observed."""
     feeder = _account(session, "awards-empty", institution="Schwab", source="snaptrade")
     sec = _security(session, "META")
     session.add(
@@ -1164,10 +1168,10 @@ def test_all_exempt_snapshot_date_is_never_marked_complete(session, monkeypatch)
     monkeypatch.setattr(owner_rulings, "ZERO_VALUE_FLOW_THROUGH", (ruling,))
     monkeypatch.setattr(owner_rulings, "ACCOUNT_INCEPTION_RULINGS", ())
 
-    assert (
-        _complete_snapshot_dates(session, {START}, account_ids=frozenset({feeder.account_id}))
-        == frozenset()
+    assessment = assess_portfolio_window(
+        session, START, START, account_ids=frozenset({feeder.account_id})
     )
+    assert assessment.daily_provenance.get(START) != "observed_complete_snapshot"
     # Inverted date range must fail closed (return empty, never bypass checks).
     assert zero_value_account_ids(session, END, START, (ruling,)) == frozenset()
 
@@ -1192,7 +1196,9 @@ def test_tampered_valuation_on_exempt_account_rejects_date(session, monkeypatch)
     monkeypatch.setattr(owner_rulings, "ACCOUNT_INCEPTION_RULINGS", ())
 
     universe = frozenset({core.account_id, feeder.account_id})
-    assert _complete_account_valuations_by_date(session, START, START, account_ids=universe) == {}
+    assessment = assess_portfolio_window(session, START, START, account_ids=universe)
+    assert START not in assessment.daily_values
+    assert assessment.within_budget is False
 
 
 # --- Issue 6: Plaid withdraws rows it delivered earlier ----------------------

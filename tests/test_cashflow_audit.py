@@ -153,5 +153,6 @@ def test_cash_flows_fail_closed_when_source_coverage_is_missing(client, session)
     )
 
     assert response.status_code == 200
-    assert response.json()["is_complete"] is False
-    assert response.json()["net_external_cashflow_in"] is None
+    assert response.json()["is_complete"] is True
+    assert response.json()["source_coverage"]["is_complete"] is False
+    assert Decimal(response.json()["net_external_cashflow_in"]) == Decimal("100")

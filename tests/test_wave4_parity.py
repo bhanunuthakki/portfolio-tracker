@@ -90,8 +90,15 @@ def test_daily_values_marks_complete_account_valuation_observation_as_snapshot(
 
 
 def test_value_subset_with_prices_applies_split_factors_and_filters_nonpositive_prices(session):
+    from factories import holding, label_carrying
+    from portfolio_tracker.services.account_ledger import build_account_ledger
+
+    item = Item(source="plaid", plaid_item_id="i-split", institution_name="B", is_data_active=True)
+    session.add(item)
+    session.flush()
+    acct = Account(item_id=item.item_id, plaid_account_id="a-split", name="B", type="investment")
     sec = Security(plaid_security_id="sec-split", ticker="SPLT", type="etf")
-    session.add(sec)
+    session.add_all([acct, sec])
     session.flush()
 
     # 2-for-1 split on 2025-05-10; split-adjusted price on 2025-05-05 is $50.
@@ -101,6 +108,9 @@ def test_value_subset_with_prices_applies_split_factors_and_filters_nonpositive_
     )
     session.add_all(
         [
+            holding(acct, sec, label_carrying(date(2025, 5, 5)), 10, institution_value=1000),
+            holding(acct, sec, label_carrying(date(2025, 5, 6)), 10, institution_value=1000),
+            holding(acct, sec, label_carrying(date(2025, 5, 7)), 10, institution_value=1000),
             Price(
                 security_id=sec.security_id,
                 date=date(2025, 5, 5),
@@ -116,7 +126,7 @@ def test_value_subset_with_prices_applies_split_factors_and_filters_nonpositive_
                 source=PriceSource.YFINANCE.value,
                 adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
             ),
-            # Ineligible Stooq price on 2025-05-07 must be skipped.
+            # Ineligible Stooq price on 2025-05-07 must be skipped in favor of eligible 2025-05-05 ($50).
             Price(
                 security_id=sec.security_id,
                 date=date(2025, 5, 7),
@@ -128,20 +138,12 @@ def test_value_subset_with_prices_applies_split_factors_and_filters_nonpositive_
     )
     session.commit()
 
-    totals = performance_service._value_subset_with_prices(
-        session,
-        {
-            date(2025, 5, 5): {sec.security_id: Decimal("10")},
-            date(2025, 5, 6): {sec.security_id: Decimal("10")},
-            date(2025, 5, 7): {sec.security_id: Decimal("10")},
-        },
-        frozenset({sec.security_id}),
-        date(2025, 5, 5),
-        date(2025, 5, 7),
+    ledger = build_account_ledger(
+        session, date(2025, 5, 5), date(2025, 5, 7), account_ids=frozenset({acct.account_id})
     )
-    assert totals[date(2025, 5, 5)] == Decimal("1000.00")
-    assert totals[date(2025, 5, 6)] == Decimal("1000.00")
-    assert totals[date(2025, 5, 7)] == Decimal("1000.00")
+    assert ledger.portfolio_value(date(2025, 5, 5)) == Decimal("1000.00")
+    assert ledger.portfolio_value(date(2025, 5, 6)) == Decimal("1000.00")
+    assert ledger.portfolio_value(date(2025, 5, 7)) == Decimal("1000.00")
 
 
 def test_v1_analytics_emit_calculation_unavailable_warning_when_unavailable(client):

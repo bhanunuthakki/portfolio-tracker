@@ -1,7 +1,7 @@
 """Benchmark comparison estimate: lookback returns vs any benchmark, with a band.
 
-The Canonical portfolio return (`performance.modified_dietz` v3) fails closed
-whenever a boundary is modeled or a source gap exists. This service answers the
+The Canonical portfolio return (`performance.modified_dietz` v4) fails closed
+when a rebuilt boundary is not sound or a source gap exists. This service answers the
 same question as a separately labeled estimate instead: it reuses the retained
 value history (`weekly_values.build_daily_value_points`), the canonical external
 flow ledger, and stored benchmark total-return closes, and it reports the

@@ -47,9 +47,9 @@ State-changing work goes through the governed operations in
 | `GET /api/v1/valuation-observations/{observation_key}` | Resolve a performance receipt key to sanitized valuation-source metadata; raw provider account locators and balance values are intentionally omitted |
 | `GET /api/v1/analytics/positioning` | Positioning cuts (asset type / sector / region / account type, concentration, correlations) + equity fraction |
 | `GET /api/v1/analytics/benchmark-estimate` | Benchmark comparison estimate (`benchmark_comparison.estimate` v2): for each `lookback_days` (default 180, 365, 730) and each `benchmarks` ticker (default VOO, QQQ), the portfolio and matched-flow benchmark returns, percentage-point gap and dollar gap as `{central, low, high}` bands, with opening/ending value bases, matched internal share transfers, unresolved flow-issue count, and the Canonical portfolio return status for the same window. Each benchmark states one `return_basis` (`total_return_adjusted`, else `raw_price_fallback`) for the whole window and never mixes them; a non-positive Modified-Dietz denominator returns `tier=unavailable` |
-| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over the canonical whole-portfolio flow ledger (`performance.modified_dietz` v3); `calculation_status=unavailable` suppresses derived fields unless exact requested opening/ending valuations, approved source evidence for every valued account over `(start, end]`, priceable external flows, and exact same-day or immediately previous U.S.-market closes are all available |
-| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals (`position_alpha.split_normalized_price_trade_modified_dietz` v4); derived fields are null with stable reason codes when share movements or price provenance cannot be reconciled. An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote. When a connection did not refresh for the ending market day, the whole result, and the risk, beta and sector attribution built on it, is unavailable with `partial_snapshot_end_date`. When a ticker's end quantity differs from its start quantity plus the window's ledger quantity by more than 0.1% of the Dietz denominator in value (end price, else start price), or a residual has no price, the result is unavailable with `unexplained_quantity_change` |
-| `GET /api/v1/analytics/risk` | Beta/alpha/R², Sharpe/Sortino, tracking error + max drawdown/recovery together (`risk.beta_drawdown` v3); drawdown fails closed with the performance reason codes when its return index is unavailable |
+| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over `services/account_ledger.py` and the canonical whole-portfolio flow ledger (`performance.modified_dietz` v4); publishes whenever total measured dollar error across all accounts is `< 0.1%` of assets (surfacing small faults in `notes`), and withholds with `error_budget_exceeded` naming account, dates, and dollar amount when larger or unbounded; `source_coverage` is informational metadata |
+| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals backed by `services/account_ledger.py` (`position_alpha.split_normalized_price_trade_modified_dietz` v4); enforces the same `< 0.1%` of assets dollar error budget (`error_usd`, `error_pct_of_assets`, `notes`, `error_budget_exceeded`). An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote |
+| `GET /api/v1/analytics/risk` | Beta/alpha/R², Sharpe/Sortino, tracking error + max drawdown/recovery together (`risk.beta_drawdown` v4); drawdown fails closed with the performance reason codes when its return index is unavailable |
 | `GET /api/v1/analytics/beta` | The regression half of `risk` alone — for consumers that don't need drawdown |
 | `GET /api/v1/analytics/drawdown` | The loss-shaped half of `risk` alone — max drawdown, underwater curve, recovery, Calmar, and structural availability |
 | `GET /api/v1/analytics/exit-quality` | Sell-side quality: regret vs holding, exit alpha vs SPY (`exit_quality.repricing` v1) |
@@ -60,18 +60,19 @@ State-changing work goes through the governed operations in
 Wealthplan normally needs exactly one `portfolio-snapshot` read per refresh.
 
 Every analytics calculation dates a value by its market day (see `DEFINITIONS.md`,
-Market Day): the 05:00 Pacific capture labelled Tuesday holds Monday's close, so
-analytics `meta.as_of`, performance and risk points, weekly values, and the
-benchmark estimate use Monday. Raw `position-snapshots` and `portfolio-snapshot`
-rows keep the stored label. Performance values both boundaries from complete
-holdings when it can, each holding marked at its market day's close; it falls back
-to complete account totals, then to a transaction walk-back, and never mixes bases.
-A SnapTrade account's cash is the `cash_value` of the capture that wrote its
-holdings, in place of its cash-equivalent rows; without it, the account is missing
-for that day (`partial_snapshot_start_date` or `partial_snapshot_end_date`). Plaid accounts keep their cash rows, because
-Plaid's `cash_value` is buying power. The `marked_positions` weekly basis and the
-transaction walk-back's anchor use the same cash.
-A non-USD holding makes its market day incomplete with `non_usd_holding_snapshot`.
+Market Day) and reads the single daily per-account ledger in
+`services/account_ledger.py` (`AccountDay` with method `snapshot`, `carried`,
+`rebuilt`, or `statement`, `error_usd`, and `LedgerFault` entries). A SnapTrade
+account's cash comes from its capture's `cash_value` (or is carried from its
+nearest settled cash capture through recorded transactions) in place of
+cash-equivalent rows; Plaid accounts keep their cash rows because Plaid's
+`cash_value` is buying power. Every window enforces one per-account conservation
+bridge and one `< 0.1%` of assets dollar error budget (`error_usd`,
+`error_pct_of_assets`, `notes`): faults below 0.1% publish with notes, while
+larger or unbounded faults return `calculation_status=unavailable` with
+`error_budget_exceeded` and name the account, dates, and dollar amount.
+`source_coverage` remains exposed on `/api/v1/cash-flows` and
+`/api/v1/analytics/performance` as supporting metadata rather than a hard gate.
 
 An available performance result includes `series.equation_receipt`, the atomic
 whole-portfolio bridge used for the headline: opening value, dated net external
@@ -105,22 +106,24 @@ available from complete provider delivery but the provider did not assert
 possession of the broker's complete archive, or a structurally complete direct
 provider valuation uses its successful capture date because the provider
 omitted an effective timestamp;
-`modeled_provisional` means the opening is a transaction walkback; and
-`unavailable` means the series did not pass the existing fail-closed gates.
-A modeled opening remains provisional until position activity, account
-lifecycle, broker cash/account-total closure, and eligible on-or-before-date
-historical prices are all proven; the current schema does not claim those
-additional closure proofs. Available source-provisional results carry
-`broker_archive_coverage_not_complete` and/or
+`modeled_provisional` means at least one account's opening or ending value is
+carried, rebuilt, or statement-derived (`series.rebuilt_accounts` lists each one
+with its boundary, method `carried` / `rebuilt` / `statement`, value, and
+`error_usd`, and `calculation_reason_codes` carries `account_history_rebuilt`);
+and `unavailable` means total measured error exceeded `< 0.1%` of assets
+(`error_budget_exceeded`), a required benchmark price was missing, or the
+Modified-Dietz denominator was non-positive. Available source-provisional
+results carry `broker_archive_coverage_not_complete` and/or
 `provider_valuation_as_of_unasserted`, and `source_coverage` exposes global,
 per-account, and per-attestation archive status/ranges separately from provider
-delivery completeness. Unavailable results set the receipt and all derived point fields to null and
-return stable reason codes such as `portfolio_start_value_unavailable`,
-`portfolio_end_value_unavailable`, `spy_benchmark_price_unavailable`,
+delivery completeness. Unavailable results set the receipt and all derived point
+fields to null and return stable reason codes (`error_budget_exceeded`,
+`no_portfolio_values`, `spy_benchmark_price_unavailable`,
 `qqq_benchmark_price_unavailable`, `policy_benchmark_price_unavailable`,
-`unpriceable_holding_snapshot`, and `non_usd_holding_snapshot`. Certified modeled boundaries are recomputed
-from current transactions, overrides, prices, and the complete observed anchor;
-unversioned `portfolio_values_daily` backfill cache rows are not consumed.
+`nonpositive_dietz_denominator`) alongside `notes` naming each fault's account,
+dates, and dollar amount. Rebuilt boundaries are recomputed from current
+transactions, overrides, prices, and each account's own snapshots; unversioned
+`portfolio_values_daily` backfill cache rows are not consumed.
 
 Provider synchronization remains insert-only for existing transaction IDs.
 If a provider reuses an ID with changed normalized economics, synchronization
