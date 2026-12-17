@@ -5,6 +5,8 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+from factories import label_carrying
+
 from portfolio_tracker.models import (
     Account,
     Benchmark,
@@ -664,14 +666,14 @@ def test_performance_fails_closed_until_source_window_is_attested(session):
     session.add_all(
         [
             HoldingSnapshot(
-                snapshot_date=start,
+                snapshot_date=label_carrying(start),
                 account_id=account.account_id,
                 security_id=security_id,
                 quantity=Decimal(1),
                 institution_value=Decimal(100),
             ),
             HoldingSnapshot(
-                snapshot_date=end,
+                snapshot_date=label_carrying(end),
                 account_id=account.account_id,
                 security_id=security_id,
                 quantity=Decimal(1),
@@ -728,7 +730,7 @@ def test_stale_bank_account_row_does_not_make_an_attested_window_unavailable(ses
     session.add_all(
         [
             HoldingSnapshot(
-                snapshot_date=boundary,
+                snapshot_date=label_carrying(boundary),
                 account_id=account.account_id,
                 security_id=security_id,
                 quantity=Decimal(1),

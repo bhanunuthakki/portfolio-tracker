@@ -150,7 +150,8 @@ def test_correction_is_append_only_and_latest_capture_wins(session):
         _observation(
             account.account_id,
             total_value=Decimal("1250.00"),
-            fetched_at=datetime(2026, 9, 3, 14, tzinfo=UTC),
+            # Before the 09:30 open, so neither capture is in session.
+            fetched_at=datetime(2026, 9, 3, 13, tzinfo=UTC),
             source_payload_sha256="b" * 64,
         ),
     )

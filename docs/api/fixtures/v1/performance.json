@@ -23,7 +23,7 @@
       "risk": "/api/v1/analytics/risk"
     },
     "methodology": "performance.modified_dietz",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",
@@ -42,7 +42,7 @@
     "ending_value_provenance": "observed_complete_snapshot",
     "equation_receipt": {
       "benchmark_price_resolution_policy": "same_day_or_previous_us_market_close",
-      "calculation_id": "sha256:6e0ec9fcba26a04515bb16170175ebf7649bf52f378bb5ac7a6f7c93c072dd97",
+      "calculation_id": "sha256:0f83933a2d20112fc80fe488d566aa8d80f2ecc51c2ef7331388613309635c25",
       "dated_external_cashflows": [
         {
           "amount": "-250.000000",
@@ -60,14 +60,14 @@
         }
       ],
       "ending_valuation_observation_keys": [],
-      "ending_value": "20000.000000",
+      "ending_value": "17800.0000000000000000",
       "external_flow_ledger_id": "sha256:e2c6b919671a824b39c8e207cc9c846b7ab926eb5a103d0dbe4a5ac8826086f3",
       "included_account_ids": [
         1,
         2,
         3
       ],
-      "investment_gain": "2932.0000000000000000",
+      "investment_gain": "732.0000000000000000",
       "modified_dietz_denominator": "16315.93956043956043956043956",
       "net_external_cashflow_in": "750.000000",
       "opening_valuation_observation_keys": [],
@@ -104,15 +104,15 @@
       ],
       "policy": null,
       "portfolio_equation_residual": "0E-16",
-      "portfolio_return_pct": "17.97015727558266523567427659",
-      "portfolio_valuation_input_id": "sha256:e3a1eb44e82fcd4262800ee4a9acac92d8354104348928861f3f4e61587f9a52",
+      "portfolio_return_pct": "4.486410343017227473572159094",
+      "portfolio_valuation_input_id": "sha256:0ebd27b2cfe0fd3f9065dd7cd4e05df018f3c27c23b47973f3b01cf22a3edd92",
       "qqq": {
         "benchmark": "QQQ",
-        "dollar_alpha": "1300.20000000000000000000000",
+        "dollar_alpha": "-899.80000000000000000000000",
         "ending_value": "18699.80000000000000000000000",
         "equation_residual": "0E-23",
         "investment_gain": "1631.80000000000000000000000",
-        "percentage_point_alpha": "7.96889443714617371740235144",
+        "percentage_point_alpha": "-5.514852495419264044699766056",
         "price_input_id": "sha256:339a6f37bb114f78fcb2b419fb01707e941ed204492806e5618e937548232295",
         "price_inputs": [
           {
@@ -3042,11 +3042,11 @@
       "requested_start_date": "2025-07-23",
       "spy": {
         "benchmark": "SPY",
-        "dollar_alpha": "1626.55999999999999999999999",
+        "dollar_alpha": "-573.44000000000000000000001",
         "ending_value": "18373.44000000000000000000001",
         "equation_residual": "0E-23",
         "investment_gain": "1305.44000000000000000000001",
-        "percentage_point_alpha": "9.969147004833472021056736410",
+        "percentage_point_alpha": "-3.514599927731965741045381086",
         "price_input_id": "sha256:6612c52b4da64bf41f1075a538594b1fdad5ddd91881eb57991bc44d43dc70cd",
         "price_inputs": [
           {
@@ -5974,7 +5974,7 @@
       }
     },
     "methodology": "performance.modified_dietz",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "net_external_cashflow_in": "750.000000",
     "opening_valuation_observation_keys": [],
     "opening_value_provenance": "modeled_transaction_walkback",
@@ -9987,8 +9987,8 @@
         "date": "2026-07-22",
         "policy_equivalent_value": null,
         "policy_return_pct": null,
-        "portfolio_return_pct": "17.97015727558266523567427659",
-        "portfolio_value": "20000.000000",
+        "portfolio_return_pct": "4.486410343017227473572159094",
+        "portfolio_value": "17800.0000000000000000",
         "qqq_equivalent_value": "18699.80000000000000000000000",
         "qqq_return_pct": "10.00126283843649151827192515",
         "spy_equivalent_value": "18373.44000000000000000000001",

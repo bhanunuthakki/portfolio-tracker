@@ -13,7 +13,7 @@
     "end_date": "2026-07-22",
     "information_ratio": -1.0039920318408906,
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "notes": [
       "Risk-free rate defaulted to 4.0%/yr \u2014 no 13-week T-bill (^IRX) data for the window; run jobs.benchmarks."
     ],
@@ -49,7 +49,7 @@
       "positioning": "/api/v1/analytics/positioning"
     },
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",

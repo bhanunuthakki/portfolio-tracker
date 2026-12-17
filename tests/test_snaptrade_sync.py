@@ -26,6 +26,7 @@ from portfolio_tracker import snaptrade_client
 from portfolio_tracker.models import (
     Account,
     AccountValuationObservation,
+    CashFlowSourceAttestation,
     CashFlowSourceGap,
     CashFlowSourceGapReason,
     HoldingSnapshot,
@@ -254,12 +255,13 @@ def test_account_type_follows_the_provider_declared_subtype(
     assert account.subtype == provider_type
 
 
-def _activities_with_transaction(tx, start, end):
+def _activities_with_transaction(tx, start, end, *more):
+    rows = [tx, *more]
     return SnapTradeTransactionsResponse(
         accounts=[],
         securities=[],
-        transactions=[tx],
-        total_transactions=1,
+        transactions=rows,
+        total_transactions=len(rows),
         delivery=build_provider_delivery_metadata(
             provider="snaptrade",
             source_format="snaptrade_account_activities_api",
@@ -267,9 +269,9 @@ def _activities_with_transaction(tx, start, end):
             requested_start_date=start,
             requested_end_date=end,
             page_count=1,
-            provider_reported_total=1,
-            record_ids=[tx.plaid_investment_transaction_id],
-            normalized_records=[tx.model_dump(mode="json")],
+            provider_reported_total=len(rows),
+            record_ids=[row.plaid_investment_transaction_id for row in rows],
+            normalized_records=[row.model_dump(mode="json") for row in rows],
         ),
     )
 
@@ -323,7 +325,7 @@ def test_sync_accepts_description_variant_and_records_refresh_time(session, monk
     assert item.last_refreshed_at is not None
 
 
-def test_sync_conflict_rolls_back_and_reports_safe_actionable_error(session, monkeypatch):
+def test_sync_conflict_keeps_the_rest_and_reports_safe_actionable_error(session, monkeypatch):
     account, old_security = _seed_account_with_stale_position(session, date.today())
     route_mod = _patch_snaptrade(monkeypatch)
     tx = PlaidInvestmentTransaction(
@@ -352,10 +354,11 @@ def test_sync_conflict_rolls_back_and_reports_safe_actionable_error(session, mon
     )
     session.commit()
     delivered = tx.model_copy(update={"amount": Decimal(101)})
+    new_row = tx.model_copy(update={"plaid_investment_transaction_id": "snaptrade:new-row"})
     monkeypatch.setattr(
         snaptrade_client,
         "get_account_activities",
-        lambda _c, _a, start, end: _activities_with_transaction(delivered, start, end),
+        lambda _c, _a, start, end: _activities_with_transaction(delivered, start, end, new_row),
     )
 
     with pytest.raises(HTTPException) as exc:
@@ -364,16 +367,21 @@ def test_sync_conflict_rolls_back_and_reports_safe_actionable_error(session, mon
     assert exc.value.status_code == 409
     assert exc.value.detail["code"] == "PROVIDER_TRANSACTION_CONFLICT"
     assert exc.value.detail["changed_fields"] == ["amount"]
+    assert "rest of the sync was saved" in exc.value.detail["message"]
     assert "conflict-test" not in str(exc.value.detail)
+    session.expire_all()
     assert session.get(InvestmentTransaction, tx.plaid_investment_transaction_id).amount == Decimal(
         100
     )
+    # The stored row stays and the account is unattested; the rest of the sync commits.
+    assert session.get(InvestmentTransaction, "snaptrade:new-row") is not None
+    assert session.scalar(select(CashFlowSourceAttestation)) is None
     assert (
         session.get(HoldingSnapshot, (date.today(), account.account_id, old_security.security_id))
-        is not None
+        is None
     )
-    assert session.scalar(select(AccountValuationObservation)) is None
-    assert session.get(Item, account.item_id).last_refreshed_at is None
+    assert session.scalar(select(AccountValuationObservation)) is not None
+    assert session.get(Item, account.item_id).last_refreshed_at is not None
 
 
 def test_holding_from_snaptrade_cost_basis_is_total_not_per_share():

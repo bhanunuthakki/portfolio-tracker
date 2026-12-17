@@ -3,14 +3,16 @@
 This is the script you point Task Scheduler / cron / launchd at. It:
 
   1. Snapshots every linked Plaid Item (writes today's holdings rows and
-     refreshes today's `portfolio_values_daily` cache row inline).
+     refreshes the market day's `portfolio_values_daily` cache row inline).
   2. Captures Plaid investment activity and its source attestations. The
-     snapshot stores balances only, so returns need this capture.
+     snapshot stores balances only, so returns need this capture. Then it
+     compares each Item's full retention range with the stored rows and
+     records rows that Plaid withdrew (read-only for transactions).
   3. Syncs every configured SnapTrade profile (primary + spouse), pulling
      today's holdings and recent transactions into the same tables.
-  4. Re-runs the daily-values cache update so today's row reflects whatever
-     SnapTrade pulled (snapshot.run already did this for the Plaid leg, but
-     SnapTrade lands afterwards so we redo it).
+  4. Refreshes benchmarks and prices, then re-runs the daily-values cache
+     update for the market day the morning capture holds, so its row uses
+     those closes and whatever SnapTrade pulled.
   5. Runs the data-quality detectors and compares their warning/error
      findings with the previous run, so only new findings get attention.
      Stores value-free, holding-free keys in `<db file>.dq_state.json`.
@@ -111,7 +113,8 @@ def _plaid_capture_summary(capture: backfill.BackfillRunResult) -> str:
 
 def _report_failed_items(step: str, error: ItemsIncompleteError, committed: str) -> None:
     """Print the step's failure, what the other Items committed, and each failed Item."""
-    print(f"[daily_refresh]   {step}: FAILED for {len(error.failures)} item(s); {committed}")
+    items = len({failure.item_id for failure in error.failures})
+    print(f"[daily_refresh]   {step}: FAILED for {items} item(s); {committed}")
     for failure in error.failures:
         _report_item_failure(step, failure)
 
@@ -122,7 +125,7 @@ def _report_item_failure(step: str, failure: ItemFailure) -> None:
         print(prefix)
         traceback.print_exception(failure.error)
         return
-    # The rollback keeps the prior evidence. The plan is private.
+    # The stored row is unchanged and its account unattested. The plan is private.
     plan = failure.error.correction_plan
     print(
         f"{prefix} (provider conflict on "
@@ -166,6 +169,18 @@ def run(*, dq_state_path: Path | None = None) -> int:
         failures += 1
         print("[daily_refresh]   plaid transactions: FAILED")
         traceback.print_exc()
+
+    # 1b-2. Withdrawn Plaid rows. The capture above asks for about 35 days, but
+    #       Plaid withdraws rows from months back. This step reads each Item's
+    #       full retention range, writes no transaction, and fails on its own.
+    def check_withdrawals() -> str:
+        result = backfill.check_withdrawn_transactions(today)
+        return (
+            f"{result.items_checked} item(s) checked; {result.withdrawn_rows} withdrawn "
+            f"row(s); {result.items_changed} change(s) recorded"
+        )
+
+    failures += _step("plaid withdrawals", check_withdrawals)
 
     # 1c. Option direction. Plaid omits long/short for SoFi options, so the
     #     sign comes from broker fills; re-check now that today's are captured.
@@ -214,14 +229,6 @@ def run(*, dq_state_path: Path | None = None) -> int:
         failures += 1
         print("[daily_refresh]   snaptrade module: FAILED to import / configure")
         traceback.print_exc()
-
-    # 3. Final daily-values cache refresh — idempotent, makes sure today's
-    #    row reflects whatever the syncs pulled.
-    def refresh_daily_values() -> str:
-        daily_values.run(start_date=today, end_date=today)
-        return "refreshed"
-
-    failures += _step("daily_values cache", refresh_daily_values)
 
     # 4. Benchmarks — pull SPY/QQQ + every policy ticker. Without this,
     #    a newly added policy ticker (e.g., VTI/VWO after the user edits
@@ -272,6 +279,15 @@ def run(*, dq_state_path: Path | None = None) -> int:
         )
 
     failures += _step("prices", refresh_prices)
+
+    # 5b. Final daily-values cache refresh — idempotent. It runs after prices
+    #     because holdings are valued at the closes that step stores, and it
+    #     writes the previous market day, whose close the morning capture holds.
+    def refresh_daily_values() -> str:
+        daily_values.run()
+        return "refreshed"
+
+    failures += _step("daily_values cache", refresh_daily_values)
 
     # 6. Security classification — sector/region enrichment for the positioning
     #    view. `only_missing=True` so the daily path only hits yfinance for

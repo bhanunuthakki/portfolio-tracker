@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
@@ -27,6 +29,7 @@ from portfolio_tracker.models import (
     Benchmark,
     CostBasisOverride,
     HoldingSnapshot,
+    InvestmentTransaction,
     Item,
     PolicyWeight,
     Price,
@@ -36,6 +39,8 @@ from portfolio_tracker.models import (
 from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
 from portfolio_tracker.services.account_tax import contradicted_tax_choices
 from portfolio_tracker.services.active_items import active_account_ids
+from portfolio_tracker.services.market_day import snapshot_market_days
+from portfolio_tracker.services.option_contracts import option_from_occ
 from portfolio_tracker.services.option_direction import Verdict, examine_option_rows
 from portfolio_tracker.services.owner_rulings import (
     inception_ruling_contradictions,
@@ -45,7 +50,11 @@ from portfolio_tracker.services.performance import (
     _ABNORMAL_DAILY_RETURN,  # pyright: ignore[reportPrivateUsage]
     _daily_external_cashflows,  # pyright: ignore[reportPrivateUsage]
     _daily_portfolio_value,  # pyright: ignore[reportPrivateUsage]
+    superseded_share_transfer_ids,
+    transaction_quantity_delta,
 )
+from portfolio_tracker.services.provider_withdrawals import latest_withdrawn_record_ids
+from portfolio_tracker.services.splits import load_split_factors
 
 # --- severity values --------------------------------------------------------
 
@@ -67,6 +76,16 @@ OVERRIDE_DISAGREES_WITH_BROKER = "override_disagrees_with_broker"
 OPTION_DIRECTION = "option_direction"
 OWNER_RULING_CONTRADICTED = "owner_ruling_contradicted"
 TAX_CHOICE_CONTRADICTED = "tax_choice_contradicted"
+PROVIDER_WITHDRAWN_TRANSACTIONS = "provider_withdrawn_transactions"
+UNEXPLAINED_SHARE_CHANGE = "unexplained_share_change"
+
+# A share change worth less than this is rounding or a small reinvestment.
+UNEXPLAINED_SHARE_CHANGE_MIN_VALUE: Decimal = Decimal(100)
+# Snapshots and transactions can lag each other by days, so changes this close
+# together are judged by their net, and only once the last one is this old.
+_SHARE_CHANGE_CLUSTER_DAYS = 7
+# One side can count an option in contracts and the other in underlying shares.
+_OPTION_QUANTITY_SCALES: tuple[Decimal, ...] = (Decimal(1), Decimal(100), Decimal("0.01"))
 
 # Tolerance for "broker disagrees with override" comparisons. Brokers
 # round and may differ by rounding noise from the user's stated total —
@@ -110,6 +129,8 @@ def build_report(session: Session, today: date | None = None) -> DataQualityRepo
     findings.extend(_find_unconfirmed_option_direction(session))
     findings.extend(_find_contradicted_owner_rulings(session, today or date.today()))
     findings.extend(_find_contradicted_tax_choices(session))
+    findings.extend(_find_withdrawn_provider_rows(session))
+    findings.extend(_find_unexplained_share_changes(session, backfill_end))
 
     counts: dict[str, int] = defaultdict(int)
     for f in findings:
@@ -685,6 +706,257 @@ def _find_contradicted_tax_choices(session: Session) -> list[DataQualityFindingO
     return findings
 
 
+def _excluded_transaction_ids(session: Session) -> set[str]:
+    """Rows the owner removed on purpose, where that table exists."""
+    if not inspect(session.connection()).has_table("transaction_exclusions"):
+        return set()
+    return set(
+        session.scalars(text("SELECT plaid_investment_transaction_id FROM transaction_exclusions"))
+    )
+
+
+def _find_withdrawn_provider_rows(session: Session) -> list[DataQualityFindingOut]:
+    """Stored rows that Plaid's latest complete delivery no longer contains."""
+    accts = active_account_ids(session)
+    withdrawn = {
+        account_id: (item_id, ids)
+        for item_id, by_account in latest_withdrawn_record_ids(session).items()
+        for account_id, ids in by_account.items()
+        if account_id in accts
+    }
+    if not withdrawn:
+        return []
+    live = set(
+        session.scalars(
+            select(InvestmentTransaction.plaid_investment_transaction_id).where(
+                InvestmentTransaction.plaid_investment_transaction_id.in_(
+                    [record_id for _, ids in withdrawn.values() for record_id in ids]
+                )
+            )
+        )
+    ) - _excluded_transaction_ids(session)
+    findings: list[DataQualityFindingOut] = []
+    for account_id, (item_id, ids) in sorted(withdrawn.items()):
+        remaining = [record_id for record_id in ids if record_id in live]
+        if not remaining:
+            continue
+        findings.append(
+            DataQualityFindingOut(
+                category=PROVIDER_WITHDRAWN_TRANSACTIONS,
+                severity=WARNING,
+                title=(
+                    f"Account #{account_id}: {len(remaining)} stored transaction(s) "
+                    "no longer delivered by Plaid"
+                ),
+                detail=(
+                    "Plaid's latest complete delivery of this account's retention range "
+                    "does not contain these stored rows. Plaid can withdraw a row it "
+                    "delivered earlier, for example when it replaces it under a new ID. "
+                    "The stored rows still count in history and returns."
+                ),
+                recommended_action=(
+                    "Compare each row with the broker's activity. Keep a real trade; "
+                    "remove a duplicate or cancelled row through the correction workflow."
+                ),
+                context={
+                    "account_id": str(account_id),
+                    "item_id": str(item_id),
+                    "record_ids": ",".join(remaining),
+                },
+            )
+        )
+    return findings
+
+
+def _find_unexplained_share_changes(session: Session, today: date) -> list[DataQualityFindingOut]:
+    """Snapshot share changes that the recorded transactions do not explain.
+
+    A trade dated D shows on the first snapshot that carries market day D or
+    later (see `services/market_day.py`). An account's first snapshot is the
+    baseline, and a day without rows for an account is missing data. Quantities are split-normalized and summed per
+    ticker, so two security records of one ticker are one position.
+    """
+    accts = active_account_ids(session)
+    if not accts:
+        return []
+    snapshot_rows = session.execute(
+        select(
+            HoldingSnapshot.account_id,
+            HoldingSnapshot.snapshot_date,
+            HoldingSnapshot.security_id,
+            HoldingSnapshot.quantity,
+            HoldingSnapshot.institution_value,
+        ).where(HoldingSnapshot.account_id.in_(accts))
+    ).all()
+    transactions = list(
+        session.scalars(
+            select(InvestmentTransaction).where(
+                InvestmentTransaction.account_id.in_(accts),
+                InvestmentTransaction.security_id.is_not(None),
+            )
+        )
+    )
+    security_ids = {row.security_id for row in snapshot_rows} | {
+        tx.security_id for tx in transactions if tx.security_id is not None
+    }
+    positions: dict[int, tuple[str, bool] | None] = {}
+    for sid, ticker, is_cash, security_type, contract_json in session.execute(
+        select(
+            Security.security_id,
+            Security.ticker,
+            Security.is_cash_equivalent,
+            Security.type,
+            Security.option_contract_json,
+        ).where(Security.security_id.in_(security_ids))
+    ):
+        label = (ticker or "").strip().upper()
+        positions[sid] = (
+            None
+            if is_cash or label.startswith("CUR:")
+            else (
+                label or f"security:{sid}",
+                security_type in ("option", "derivative")
+                or contract_json is not None
+                or option_from_occ(label) is not None,
+            )
+        )
+    splits = load_split_factors(session, security_ids)
+
+    dates_by_account: dict[int, set[date]] = defaultdict(set)
+    quantity: dict[tuple[int, str], dict[date, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    value: dict[tuple[int, str], dict[date, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    is_option: dict[str, bool] = {}
+    for account_id, snapshot_date, sid, qty, institution_value in snapshot_rows:
+        dates_by_account[account_id].add(snapshot_date)
+        position = positions.get(sid)
+        if position is None:
+            continue
+        key = (account_id, position[0])
+        is_option[position[0]] = position[1]
+        quantity[key][snapshot_date] += Decimal(qty) * splits.factor_after(sid, snapshot_date)
+        if institution_value is not None:
+            value[key][snapshot_date] += Decimal(institution_value)
+    account_dates = {account_id: sorted(dates) for account_id, dates in dates_by_account.items()}
+    # A snapshot holds the end of the market day it carries, so a trade dated D
+    # shows in the first snapshot carrying D or later.
+    carried = snapshot_market_days(session, accts, date.min, date.max)
+    account_days = {
+        account_id: [
+            carried.get((account_id, label), label - timedelta(days=1)) for label in labels
+        ]
+        for account_id, labels in account_dates.items()
+    }
+
+    traded: dict[tuple[int, str], dict[date, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    superseded = superseded_share_transfer_ids(transactions)
+    for tx in transactions:
+        position = positions.get(tx.security_id) if tx.security_id is not None else None
+        delta = transaction_quantity_delta(tx)
+        dates = account_dates.get(tx.account_id)
+        days = account_days.get(tx.account_id)
+        if (
+            position is None
+            or delta is None
+            or not dates
+            or not days
+            or tx.plaid_investment_transaction_id in superseded
+            or tx.date <= days[0]
+        ):
+            continue
+        index = bisect_left(days, tx.date)
+        if index == len(days):
+            continue
+        is_option[position[0]] = position[1]
+        traded[(tx.account_id, position[0])][dates[index]] += delta * splits.factor_after(
+            tx.security_id, tx.date
+        )
+
+    settled_before = today - timedelta(days=_SHARE_CHANGE_CLUSTER_DAYS)
+    findings: list[DataQualityFindingOut] = []
+    for key in sorted(set(quantity) | set(traded)):
+        account_id, ticker = key
+        dates = account_dates[account_id]
+        held = quantity[key]
+        changes = [
+            (
+                current,
+                # A feed without option direction stores a short as long until
+                # the direction job flips it; that flip is no trade.
+                Decimal(0)
+                if is_option[ticker] and held.get(previous) and held.get(current) == -held[previous]
+                else held.get(current, Decimal(0)) - held.get(previous, Decimal(0)),
+            )
+            for previous, current in pairwise(dates)
+        ]
+        moves = [
+            (current, shares, traded[key].get(current, Decimal(0)))
+            for current, shares in changes
+            if shares or traded[key].get(current)
+        ]
+        clusters: list[list[tuple[date, Decimal, Decimal]]] = []
+        for move in moves:
+            if clusters and (move[0] - clusters[-1][-1][0]).days <= _SHARE_CHANGE_CLUSTER_DAYS:
+                clusters[-1].append(move)
+            else:
+                clusters.append([move])
+        for cluster in clusters:
+            if cluster[-1][0] > settled_before:
+                continue
+            shares = sum((move[1] for move in cluster), Decimal(0))
+            trades = sum((move[2] for move in cluster), Decimal(0))
+            # The same feed shows a short sale of X as +X, so either sign matches.
+            scales = (
+                (*_OPTION_QUANTITY_SCALES, *(-scale for scale in _OPTION_QUANTITY_SCALES))
+                if is_option[ticker]
+                else (Decimal(1),)
+            )
+            residual = min((shares - scale * trades for scale in scales), key=abs)
+            if residual == 0:
+                continue
+            first_index = dates.index(cluster[0][0])
+            unit_price = next(
+                (
+                    value[key][day] / quantity[key][day]
+                    for day in reversed(dates[first_index - 1 : dates.index(cluster[-1][0]) + 1])
+                    if quantity[key].get(day) and day in value[key]
+                ),
+                None,
+            )
+            if unit_price is not None and abs(residual * unit_price) < (
+                UNEXPLAINED_SHARE_CHANGE_MIN_VALUE
+            ):
+                continue
+            changed_on = cluster[0][0]
+            findings.append(
+                DataQualityFindingOut(
+                    category=UNEXPLAINED_SHARE_CHANGE,
+                    severity=WARNING,
+                    title=(
+                        f"{ticker} in account #{account_id}: shares changed on "
+                        f"{changed_on.isoformat()} without a matching trade"
+                    ),
+                    detail=(
+                        f"Snapshots from {changed_on.isoformat()} to "
+                        f"{cluster[-1][0].isoformat()} change the position by "
+                        f"{residual.normalize():+f} shares more than the recorded transactions do. "
+                        "A trade the provider never delivered makes position performance "
+                        "read a sale as a total loss or a purchase as a gain."
+                    ),
+                    recommended_action=(
+                        "Compare the broker's activity for these dates with the Transactions "
+                        "page, and record the missing trade or transfer."
+                    ),
+                    context={
+                        "account_id": str(account_id),
+                        "ticker": ticker,
+                        "date": changed_on.isoformat(),
+                        "shares": f"{residual.normalize():f}",
+                    },
+                )
+            )
+    return findings
+
+
 def _find_missing_policy_benchmarks(
     session: Session,
 ) -> list[DataQualityFindingOut]:
@@ -973,6 +1245,7 @@ _HASHED_CONTEXT_KEYS: tuple[str, ...] = (
     "plaid_security_id",
     "institution",
     "name",
+    "record_ids",
 )
 
 

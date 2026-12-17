@@ -69,12 +69,15 @@ portfolio.
 **Data quality** (`/api/portfolio/data-quality`)
 - Surfaces missing cost basis, untickered securities, missing prices,
   anomalous backfill days, stale items, sparse forward snapshots,
-  overlapping aggregator connections, and missing policy-ticker benchmarks.
-  Each finding has a recommended fix.
+  overlapping aggregator connections, missing policy-ticker benchmarks,
+  stored rows that Plaid withdrew, and share changes that no recorded trade
+  explains. Each finding has a recommended fix.
 
 **Operations**
-- One-shot `daily_refresh` orchestrates Plaid snapshot → Plaid activity capture → SnapTrade sync →
-  cache rebuild → benchmarks pull.
+- One-shot `daily_refresh` orchestrates Plaid snapshot → Plaid activity capture → Plaid
+  withdrawal check → SnapTrade sync → benchmarks pull → prices → cache rebuild. The
+  cache values each holding at its market-day close, so it runs after prices; a 05:00
+  run writes the previous market day.
 - Daily SQLite backup (`jobs.backup --keep 365`) — point the folder at
   iCloud/Dropbox/OneDrive for off-machine durability.
 

@@ -14,7 +14,14 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from factories import benchmark_rows, holding, transaction, yfinance_split_adjusted_price
+from factories import (
+    benchmark_rows,
+    holding,
+    label_carrying,
+    morning_capture,
+    transaction,
+    yfinance_split_adjusted_price,
+)
 
 from portfolio_tracker.models import (
     Account,
@@ -794,7 +801,11 @@ def test_backfill_cash_adjustment_prevents_vstart_collapse(session):
     session.flush()
 
     anchor = date(2025, 1, 10)
-    session.add(holding(account, aapl, anchor, 10, institution_price=100, institution_value=1000))
+    session.add(
+        holding(
+            account, aapl, label_carrying(anchor), 10, institution_price=100, institution_value=1000
+        )
+    )
     # Bought 4 shares for $400 on Jan 5. Walking back, positions drop to 6 but
     # the +$400 cash adjustment compensates: at a flat $100 price, V stays
     # $1000 every day (no fake ramp from the deployment).
@@ -846,7 +857,12 @@ def test_backfill_applies_statement_activity_date_not_later_provider_posting(ses
     session.add_all(
         [
             holding(
-                account, security, anchor_date, 11, institution_price=100, institution_value=1100
+                account,
+                security,
+                label_carrying(anchor_date),
+                11,
+                institution_price=100,
+                institution_value=1100,
             ),
             transaction(
                 transaction_id,
@@ -957,7 +973,12 @@ def test_preperiod_in_kind_transfer_remains_in_opening_positions(session):
     session.add_all(
         [
             holding(
-                account, security, anchor_date, 10, institution_price=100, institution_value=1000
+                account,
+                security,
+                label_carrying(anchor_date),
+                10,
+                institution_price=100,
+                institution_value=1000,
             ),
             transaction(
                 "preperiod-in-kind-transfer",
@@ -1007,7 +1028,12 @@ def test_modeled_opening_rejects_future_snapshot_price_as_fallback(session):
     session.flush()
     session.add(
         holding(
-            account, security, date(2025, 1, 10), 10, institution_price=100, institution_value=1000
+            account,
+            security,
+            label_carrying(date(2025, 1, 10)),
+            10,
+            institution_price=100,
+            institution_value=1000,
         )
     )
     session.commit()
@@ -1046,7 +1072,7 @@ def test_modeled_values_ignore_stale_cache_after_transaction_mutation(session):
     )
     session.add_all(
         [
-            holding(account, security, anchor, 10, institution_value=1000),
+            holding(account, security, label_carrying(anchor), 10, institution_value=1000),
             transaction,
             PortfolioValueDaily(
                 date=start,
@@ -1079,8 +1105,8 @@ def test_whole_account_performance_fails_closed_on_unpriceable_share_transfer(cl
     session.flush()
     session.add_all(
         [
-            holding(account, security, start, 1, institution_value=100),
-            holding(account, security, end, 11, institution_value=1100),
+            holding(account, security, label_carrying(start), 1, institution_value=100),
+            holding(account, security, label_carrying(end), 11, institution_value=1100),
             transaction(
                 "tx-unpriceable-transfer",
                 account,
@@ -1128,9 +1154,9 @@ def test_whole_account_performance_uses_priceable_share_transfer_cashflow(sessio
     session.flush()
     session.add_all(
         [
-            holding(account, security, start, 1, institution_value=100),
-            holding(account, security, movement_date, 11, institution_value=1100),
-            holding(account, security, end, 11, institution_value=1100),
+            holding(account, security, label_carrying(start), 1, institution_value=100),
+            holding(account, security, label_carrying(movement_date), 11, institution_value=1100),
+            holding(account, security, label_carrying(end), 11, institution_value=1100),
             transaction(
                 "tx-priceable-transfer",
                 account,
@@ -1180,8 +1206,8 @@ def test_whole_account_performance_rejects_nonpositive_dietz_denominator(session
     session.flush()
     session.add_all(
         [
-            holding(account, cash, start, 0, institution_value=0),
-            holding(account, cash, end, 1100, institution_value=1100),
+            holding(account, cash, label_carrying(start), 0, institution_value=0),
+            holding(account, cash, label_carrying(end), 1100, institution_value=1100),
             transaction(
                 "deposit-at-end",
                 account,
@@ -1222,8 +1248,8 @@ def test_nonpositive_denominator_is_reported_with_missing_source_coverage(sessio
     session.flush()
     session.add_all(
         [
-            holding(account, cash, start, 100, institution_value=100),
-            holding(account, cash, end, 100, institution_value=100),
+            holding(account, cash, label_carrying(start), 100, institution_value=100),
+            holding(account, cash, label_carrying(end), 100, institution_value=100),
             transaction(
                 "large-withdrawal",
                 account,
@@ -1274,10 +1300,24 @@ def test_performance_rejects_partial_requested_end_boundary(session):
     end = date(2026, 1, 2)
     for account in accounts:
         session.add(
-            holding(account, security, start, 1, institution_price=100, institution_value=100)
+            holding(
+                account,
+                security,
+                label_carrying(start),
+                1,
+                institution_price=100,
+                institution_value=100,
+            )
         )
     session.add(
-        holding(accounts[0], security, end, 1, institution_price=101, institution_value=101)
+        holding(
+            accounts[0],
+            security,
+            label_carrying(end),
+            1,
+            institution_price=101,
+            institution_value=101,
+        )
     )
     # A stale cache row must not disguise the partial observed boundary.
     session.add(
@@ -1323,9 +1363,16 @@ def test_unpriceable_holding_makes_observed_boundary_unavailable(session):
     end = date(2026, 1, 2)
     session.add_all(
         [
-            holding(account, priced, start, 1, institution_value=100),
-            holding(account, priced, end, 1, institution_value=110),
-            holding(account, missing, end, 1, institution_value=None, institution_price=None),
+            holding(account, priced, label_carrying(start), 1, institution_value=100),
+            holding(account, priced, label_carrying(end), 1, institution_value=110),
+            holding(
+                account,
+                missing,
+                label_carrying(end),
+                1,
+                institution_value=None,
+                institution_price=None,
+            ),
             *benchmark_rows(("SPY", "QQQ"), {start: 100, end: 110}),
         ]
     )
@@ -1361,7 +1408,14 @@ def test_performance_reports_observed_boundary_provenance(session):
     end = date(2026, 1, 2)
     for on_date, value in ((start, Decimal(100)), (end, Decimal(110))):
         session.add(
-            holding(account, security, on_date, 1, institution_price=value, institution_value=value)
+            holding(
+                account,
+                security,
+                label_carrying(on_date),
+                1,
+                institution_price=value,
+                institution_value=value,
+            )
         )
     session.commit()
 
@@ -1390,7 +1444,11 @@ def test_performance_reports_supported_modeled_opening_provenance(session):
     session.flush()
     start = date(2026, 1, 1)
     end = date(2026, 1, 3)
-    session.add(holding(account, security, end, 1, institution_price=110, institution_value=110))
+    session.add(
+        holding(
+            account, security, label_carrying(end), 1, institution_price=110, institution_value=110
+        )
+    )
     session.add(yfinance_split_adjusted_price(security, start, 100))
     session.add(
         AccountValuationObservation(
@@ -1404,7 +1462,7 @@ def test_performance_reports_supported_modeled_opening_provenance(session):
             source_provider="plaid",
             source_reference="accounts[].balances.current",
             source_record_id="modeled-account",
-            fetched_at=datetime(2026, 1, 3, 20, tzinfo=UTC),
+            fetched_at=morning_capture(end),
             is_complete=True,
             is_empty=False,
         )
@@ -1460,7 +1518,7 @@ def test_modeled_opening_requires_full_account_anchor(session):
             holding(
                 accounts[index],
                 securities[index],
-                on_date,
+                label_carrying(on_date),
                 1,
                 institution_price=100,
                 institution_value=100,
@@ -1494,7 +1552,11 @@ def test_modeled_opening_fails_closed_when_anchor_position_cannot_be_valued(sess
     session.flush()
     start = date(2026, 1, 1)
     end = date(2026, 1, 3)
-    session.add(holding(account, security, end, 1, institution_price=None, institution_value=100))
+    session.add(
+        holding(
+            account, security, label_carrying(end), 1, institution_price=None, institution_value=100
+        )
+    )
     session.commit()
 
     result = compute_performance_series(session, start, end)
@@ -1522,7 +1584,11 @@ def test_backfill_does_not_reverse_cash_equivalent_quantity_and_cash_twice(sessi
     session.flush()
     start = date(2026, 1, 1)
     anchor = date(2026, 1, 3)
-    session.add(holding(account, cash, anchor, 1500, institution_price=1, institution_value=1500))
+    session.add(
+        holding(
+            account, cash, label_carrying(anchor), 1500, institution_price=1, institution_value=1500
+        )
+    )
     session.add(
         transaction(
             "cash-deposit",
@@ -1564,8 +1630,22 @@ def test_backfill_skips_broker_transfer_duplicated_by_acats_pair(session):
     transfer_day = date(2025, 1, 5)
     session.add_all(
         [
-            holding(sender, aapl, anchor, 1, institution_price=100, institution_value=100),
-            holding(receiver, vti, anchor, 372, institution_price=100, institution_value=37200),
+            holding(
+                sender,
+                aapl,
+                label_carrying(anchor),
+                1,
+                institution_price=100,
+                institution_value=100,
+            ),
+            holding(
+                receiver,
+                vti,
+                label_carrying(anchor),
+                372,
+                institution_price=100,
+                institution_value=37200,
+            ),
             transaction(
                 "broker-outgoing",
                 sender,
@@ -1626,6 +1706,34 @@ def test_transfer_shaped_fee_is_cash_neutral():
     ) == Decimal(0)
 
 
+def _snaptrade_capture(session, account: Account, day: date, total: int, cash: int) -> None:
+    """The 05:00 SnapTrade capture that wrote the label carrying ``day``, with its cash."""
+    from portfolio_tracker.models import AccountValuationSourceKind
+    from portfolio_tracker.services.account_valuations import (
+        NewAccountValuationObservation,
+        record_account_valuation_observation,
+    )
+
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=account.account_id,
+            as_of_date=label_carrying(day),
+            as_of_at=None,
+            total_value=Decimal(total),
+            cash_value=Decimal(cash),
+            currency="USD",
+            source_kind=AccountValuationSourceKind.PROVIDER_API,
+            source_provider="snaptrade",
+            source_reference="synthetic.capture",
+            source_record_id=f"synthetic-capture-{day}",
+            fetched_at=morning_capture(day),
+            is_complete=True,
+            is_empty=False,
+        ),
+    )
+
+
 def _option_history_book(session, *, exited=False):
     start, end = date(2025, 1, 2), date(2025, 1, 3)
     item = Item(
@@ -1652,7 +1760,7 @@ def _option_history_book(session, *, exited=False):
     session.flush()
     session.add_all(
         [
-            holding(account, cash, end, 10300, institution_value=10300),
+            holding(account, cash, label_carrying(end), 10300, institution_value=10300),
             yfinance_split_adjusted_price(option, start, 3),
             transaction(
                 "synthetic-option-sell",
@@ -1668,9 +1776,16 @@ def _option_history_book(session, *, exited=False):
     if not exited:
         session.add(
             holding(
-                account, option, end, -100, quantity_unit="underlying_units", institution_value=-300
+                account,
+                option,
+                label_carrying(end),
+                -100,
+                quantity_unit="underlying_units",
+                institution_value=-300,
             )
         )
+    # SnapTrade holdings need the same capture's cash to count as complete.
+    _snaptrade_capture(session, account, end, 10300 if exited else 10000, 10300)
     session.commit()
     return start, end, account, option, cash
 
@@ -1731,7 +1846,7 @@ def test_complete_option_account_nav_remains_computable_without_reconstruction(s
                 source_provider="snaptrade",
                 source_reference="synthetic.total",
                 source_record_id=f"synthetic-{on_date}",
-                fetched_at=datetime.combine(on_date, datetime.min.time(), tzinfo=UTC),
+                fetched_at=morning_capture(on_date),
                 is_complete=True,
                 is_empty=False,
             ),
@@ -1755,14 +1870,15 @@ def test_complete_marked_option_snapshots_do_not_need_activity_unit_reconstructi
             holding(
                 account,
                 option,
-                start,
+                label_carrying(start),
                 -100,
                 quantity_unit="underlying_units",
                 institution_value=-300,
             ),
-            holding(account, cash, start, 10300, institution_value=10300),
+            holding(account, cash, label_carrying(start), 10300, institution_value=10300),
         ]
     )
+    _snaptrade_capture(session, account, start, 10000, 10300)
     session.commit()
     assessment = performance_service._daily_portfolio_value_assessment(session, start, end)
     assert assessment.values[start] == Decimal(10000)

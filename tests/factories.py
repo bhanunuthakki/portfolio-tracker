@@ -10,9 +10,10 @@ keeps its model default.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import date
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from portfolio_tracker.models import (
     Account,
@@ -26,6 +27,18 @@ from portfolio_tracker.models import (
 )
 
 Number = Decimal | int | str
+
+
+def label_carrying(market_day: date) -> date:
+    """The label of the 05:00 Pacific snapshot that holds ``market_day``'s close."""
+    return market_day + timedelta(days=1)
+
+
+def morning_capture(market_day: date) -> datetime:
+    """The 05:00 Pacific capture time that holds ``market_day``'s close, in UTC."""
+    return datetime.combine(
+        label_carrying(market_day), time(5), ZoneInfo("America/Los_Angeles")
+    ).astimezone(UTC)
 
 
 def _decimals(fields: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:

@@ -27,6 +27,7 @@ from portfolio_tracker.services.beta import BetaResult
 from portfolio_tracker.services.brinson import BrinsonResult
 from portfolio_tracker.services.drawdown import DrawdownResult
 from portfolio_tracker.services.exit_quality import ExitQualityResult
+from portfolio_tracker.services.market_day import snapshot_market_days
 from portfolio_tracker.services.position_alpha import PositionAlphaResult
 from portfolio_tracker.services.v1_accounts import accounts_envelope, build_accounts_result
 from portfolio_tracker.services.v1_common import (
@@ -49,9 +50,16 @@ def _analytics_meta(
     generated_at: datetime | None = None,
 ) -> V1Meta:
     accounts_result = build_accounts_result(session, today=today, generated_at=generated_at)
+    # The latest market day the included accounts' snapshots hold, not their label.
+    latest_market_day = max(
+        snapshot_market_days(
+            session, accounts_result.meta.account_coverage.included_account_ids
+        ).values(),
+        default=None,
+    )
     return accounts_envelope(
         accounts_result,
-        as_of=as_of_override or accounts_result.meta.as_of,
+        as_of=as_of_override or latest_market_day,
         methodology=methodology,
         links=links,
         methodology_version=methodology_version,
@@ -161,7 +169,7 @@ def performance_meta(
     return _analytics_meta(
         session,
         methodology="performance.modified_dietz",
-        methodology_version="2",
+        methodology_version="3",
         links={
             "position_performance": "/api/v1/analytics/position-performance",
             "risk": "/api/v1/analytics/risk",
@@ -195,7 +203,7 @@ def benchmark_estimate_meta(
     return _analytics_meta(
         session,
         methodology="benchmark_comparison.estimate",
-        methodology_version="1",
+        methodology_version="2",
         links={
             "performance": "/api/v1/analytics/performance",
             "weekly_values": "/api/v1/weekly-values",
@@ -257,7 +265,7 @@ def position_performance_meta(
     return _analytics_meta(
         session,
         methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-        methodology_version="3",
+        methodology_version="4",
         links={"performance": "/api/v1/analytics/performance"},
         warnings=warnings,
         today=today,
@@ -298,7 +306,7 @@ def risk_meta(
     return _analytics_meta(
         session,
         methodology="risk.beta_drawdown",
-        methodology_version="2",
+        methodology_version="3",
         links={
             "performance": "/api/v1/analytics/performance",
             "positioning": "/api/v1/analytics/positioning",

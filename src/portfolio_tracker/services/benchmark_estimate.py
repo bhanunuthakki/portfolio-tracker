@@ -1,6 +1,6 @@
 """Benchmark comparison estimate: lookback returns vs any benchmark, with a band.
 
-The Canonical portfolio return (`performance.modified_dietz` v2) fails closed
+The Canonical portfolio return (`performance.modified_dietz` v3) fails closed
 whenever a boundary is modeled or a source gap exists. This service answers the
 same question as a separately labeled estimate instead: it reuses the retained
 value history (`weekly_values.build_daily_value_points`), the canonical external
@@ -43,7 +43,7 @@ from portfolio_tracker.services.weekly_values import (
 )
 
 METHODOLOGY = "benchmark_comparison.estimate"
-METHODOLOGY_VERSION = "1"
+METHODOLOGY_VERSION = "2"
 
 # Calibrated 2026-11-12: walking the transaction ledger back 180 days from an
 # observed full book reproduced later observed totals within 1.63%.
@@ -122,7 +122,7 @@ class LookbackComparison(BaseModel):
 
 class BenchmarkEstimateResult(BaseModel):
     methodology: Literal["benchmark_comparison.estimate"] = METHODOLOGY
-    methodology_version: Literal["1"] = METHODOLOGY_VERSION
+    methodology_version: Literal["2"] = METHODOLOGY_VERSION
     as_of: date | None
     benchmarks: list[str]
     model_error_per_180_days: Decimal

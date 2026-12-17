@@ -6,16 +6,19 @@ Each test reproduces one observed live pattern with synthetic rows:
 * a transfer described exactly as "contribution";
 * provider-unresolved decisions with one provable economic reading;
 * an owner-ruled zero-value flow-through account;
-* two distinct accounts at one broker connected through two aggregators.
+* two distinct accounts at one broker connected through two aggregators;
+* rows that Plaid withdraws after it delivered them;
+* share changes that no recorded trade explains.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from factories import holding, label_carrying, transaction
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import (
@@ -27,6 +30,7 @@ from portfolio_tracker.models import (
     InvestmentTransaction,
     Item,
     Security,
+    StockSplit,
 )
 from portfolio_tracker.plaid_client import PlaidInvestmentTransaction
 from portfolio_tracker.provider_delivery import build_provider_delivery_metadata
@@ -40,8 +44,14 @@ from portfolio_tracker.services.cashflow_source_coverage import assess_cashflow_
 from portfolio_tracker.services.data_quality import (
     OVERLAPPING_BROKER_CONNECTIONS,
     OWNER_RULING_CONTRADICTED,
+    PROVIDER_WITHDRAWN_TRANSACTIONS,
+    UNEXPLAINED_SHARE_CHANGE,
+    UNEXPLAINED_SHARE_CHANGE_MIN_VALUE,
     _find_contradicted_owner_rulings,  # pyright: ignore[reportPrivateUsage]
     _find_overlapping_broker_connections,  # pyright: ignore[reportPrivateUsage]
+    _find_unexplained_share_changes,  # pyright: ignore[reportPrivateUsage]
+    _find_withdrawn_provider_rows,  # pyright: ignore[reportPrivateUsage]
+    finding_key,
 )
 from portfolio_tracker.services.external_flow_ledger import (
     ExternalFlowEntry,
@@ -67,6 +77,7 @@ from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderAccountTransactionCapture,
     persist_provider_account_attestation,
 )
+from portfolio_tracker.services.provider_withdrawals import record_withdrawn_record_ids
 
 START = date(2026, 5, 1)
 END = date(2026, 5, 31)
@@ -581,8 +592,8 @@ def test_ruled_feeder_without_snapshots_does_not_block_daily_values(
     held = _account(session, "held")
     feeder = _account(session, "feeder", institution="Fidelity")
     vti = _security(session, "VTI")
-    _snapshot(session, held, vti, START, "1000")
-    _snapshot(session, held, vti, END, "1100")
+    _snapshot(session, held, vti, label_carrying(START), "1000")
+    _snapshot(session, held, vti, label_carrying(END), "1100")
     session.commit()
 
     blocked = performance_service._daily_portfolio_value_assessment(session, START, END)  # pyright: ignore[reportPrivateUsage]
@@ -876,8 +887,8 @@ def test_ruled_zero_value_account_does_not_block_observation_dates_or_weekly_val
     held = _account(session, "held-obs")
     awards = _account(session, "awards-obs", institution="Schwab")
     vti = _security(session, "VTI")
-    _snapshot(session, held, vti, START, "1000")
-    _snapshot(session, held, vti, END, "1100")
+    _snapshot(session, held, vti, label_carrying(START), "1000")
+    _snapshot(session, held, vti, label_carrying(END), "1100")
     session.commit()
 
     monkeypatch.setattr(
@@ -1182,3 +1193,244 @@ def test_tampered_valuation_on_exempt_account_rejects_date(session, monkeypatch)
 
     universe = frozenset({core.account_id, feeder.account_id})
     assert _complete_account_valuations_by_date(session, START, START, account_ids=universe) == {}
+
+
+# --- Issue 6: Plaid withdraws rows it delivered earlier ----------------------
+
+
+def test_withdrawn_rows_warn_per_account_until_each_row_is_gone(session: Session):
+    first, second = _account(session, "a"), _account(session, "b")
+    withdrawn = {
+        record_id: _row(record_id, account, type_="buy", subtype="buy", amount="10")
+        for record_id, account in (("w1", first), ("w2", first), ("w3", second))
+    }
+    session.add_all(withdrawn.values())
+    session.flush()
+    record_withdrawn_record_ids(session, first.item_id, {first.account_id: ["w1", "w2"]})
+    record_withdrawn_record_ids(session, second.item_id, {second.account_id: ["w3"]})
+
+    findings = _find_withdrawn_provider_rows(session)
+
+    assert [(f.category, f.context["account_id"], f.context["record_ids"]) for f in findings] == [
+        (PROVIDER_WITHDRAWN_TRANSACTIONS, str(first.account_id), "w1,w2"),
+        (PROVIDER_WITHDRAWN_TRANSACTIONS, str(second.account_id), "w3"),
+    ]
+    key = finding_key(findings[0])
+    assert "w1" not in key and "w2" not in key
+
+    # The owner deletes one row and excludes another, where that table exists.
+    session.delete(withdrawn["w1"])
+    session.execute(
+        text(
+            "CREATE TABLE transaction_exclusions "
+            "(plaid_investment_transaction_id TEXT PRIMARY KEY, reason TEXT NOT NULL)"
+        )
+    )
+    session.execute(text("INSERT INTO transaction_exclusions VALUES ('w3', 'duplicate')"))
+    session.flush()
+
+    (finding,) = _find_withdrawn_provider_rows(session)
+
+    assert (finding.context["account_id"], finding.context["record_ids"]) == (
+        str(first.account_id),
+        "w2",
+    )
+    assert finding_key(finding) != key
+
+
+# --- Issue 7: shares move with no trade on record -----------------------------
+
+SHARE_TODAY = date(2026, 6, 30)
+
+
+def _shares(
+    session: Session,
+    account: Account,
+    security: Security,
+    quantities: dict[date, str],
+    unit_price: str = "50",
+) -> None:
+    session.add_all(
+        holding(
+            account,
+            security,
+            day,
+            quantity,
+            institution_value=Decimal(quantity) * Decimal(unit_price),
+        )
+        for day, quantity in quantities.items()
+    )
+
+
+def _reporting(session: Session, account: Account, *days: date) -> None:
+    """A steady position, so the account reports on each day."""
+    vti = session.scalar(select(Security).where(Security.ticker == "VTI"))
+    _shares(session, account, vti or _security(session, "VTI"), dict.fromkeys(days, "10"))
+
+
+def _may(*days: int) -> list[date]:
+    return [date(2026, 5, day) for day in days]
+
+
+def _share_findings(session: Session) -> list[tuple[str, str, str, str]]:
+    session.flush()
+    return [
+        (f.context["account_id"], f.context["ticker"], f.context["date"], f.context["shares"])
+        for f in _find_unexplained_share_changes(session, SHARE_TODAY)
+    ]
+
+
+def test_a_sale_with_no_trade_is_reported(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3, 4))
+    _shares(session, account, _security(session, "XYZ"), dict(zip(_may(1, 2), ["100", "100"])))
+
+    findings = _find_unexplained_share_changes(session, SHARE_TODAY)
+
+    assert _share_findings(session) == [(str(account.account_id), "XYZ", "2026-05-03", "-100")]
+    assert findings[0].category == UNEXPLAINED_SHARE_CHANGE
+    # The key names account, date, and a hash of the ticker, never the share count.
+    assert finding_key(findings[0]).startswith(
+        f"{UNEXPLAINED_SHARE_CHANGE}|warning|account_id={account.account_id}|date=2026-05-03|ref="
+    )
+
+
+@pytest.mark.parametrize(
+    "sold_on",
+    [pytest.param(date(2026, 5, 2), id="next-snapshot"), pytest.param(date(2026, 5, 7), id="lag")],
+)
+def test_a_recorded_sale_explains_the_change(session: Session, sold_on: date):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3, 4, 5, 6, 7, 8))
+    xyz = _security(session, "XYZ")
+    _shares(session, account, xyz, dict(zip(_may(1, 2), ["100", "100"])))
+    session.add(
+        transaction("sale", account, sold_on, "sell", amount="-5000", security=xyz, quantity=-100)
+    )
+
+    assert _share_findings(session) == []
+
+
+def test_a_change_inside_the_lag_window_is_not_judged_yet(session: Session):
+    account = _account(session, "a")
+    recent = [SHARE_TODAY - timedelta(days=days) for days in (5, 4, 3)]
+    _reporting(session, account, *recent)
+    _shares(session, account, _security(session, "XYZ"), {recent[0]: "100", recent[1]: "100"})
+
+    assert _share_findings(session) == []
+
+
+def test_a_day_without_rows_is_missing_data_and_the_first_snapshot_is_a_baseline(
+    session: Session,
+):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 13))
+    _reporting(session, _account(session, "b"), *_may(*range(1, 14)))
+    # This account has no rows from May 3 to 12; XYZ appears with its first snapshot.
+    _shares(session, account, _security(session, "XYZ"), dict.fromkeys(_may(1, 2, 13), "5"))
+
+    assert _share_findings(session) == []
+
+
+def test_two_security_records_of_one_ticker_are_one_position(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3))
+    plaid_record = _security(session, "XYZ")
+    snaptrade_record = Security(plaid_security_id="snaptrade:XYZ", ticker="xyz", type="etf")
+    session.add(snaptrade_record)
+    session.flush()
+    _shares(session, account, plaid_record, dict(zip(_may(1, 2), ["100", "100"])))
+    _shares(session, account, snaptrade_record, {date(2026, 5, 3): "100"})
+
+    assert _share_findings(session) == []
+
+
+def test_cash_equivalents_and_small_changes_are_ignored(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3))
+    sweep = Security(plaid_security_id="sweep", ticker="SPAXX", is_cash_equivalent=True)
+    session.add(sweep)
+    session.flush()
+    _shares(session, account, sweep, dict(zip(_may(1, 2, 3), ["100", "100", "9000"])), "1")
+    # One share at $99.99 stays under the $100 floor.
+    _shares(
+        session,
+        account,
+        _security(session, "XYZ"),
+        dict(zip(_may(1, 2, 3), ["10", "10", "9"])),
+        "99.99",
+    )
+
+    assert Decimal(100) == UNEXPLAINED_SHARE_CHANGE_MIN_VALUE
+    assert _share_findings(session) == []
+
+
+@pytest.mark.parametrize(
+    ("held", "traded"),
+    [pytest.param("1", "100", id="contracts"), pytest.param("100", "1", id="shares")],
+)
+def test_option_units_may_differ_between_snapshot_and_trade(
+    session: Session, held: str, traded: str
+):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3))
+    option = Security(plaid_security_id="option", ticker="XYZ260619C00050000", type="derivative")
+    session.add(option)
+    session.flush()
+    _shares(session, account, option, {date(2026, 5, 3): held}, "300")
+    session.add(
+        transaction(
+            "open", account, date(2026, 5, 2), "buy", amount="300", security=option, quantity=traded
+        )
+    )
+
+    assert _share_findings(session) == []
+
+
+def _option(session: Session) -> Security:
+    option = Security(plaid_security_id="option", ticker="XYZ260619C00050000", type="derivative")
+    session.add(option)
+    session.flush()
+    return option
+
+
+def test_an_option_sign_flip_without_a_trade_is_not_a_share_change(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3, 4))
+    _shares(session, account, _option(session), dict(zip(_may(1, 2, 3, 4), ["1", "1", "-1", "-1"])))
+
+    assert _share_findings(session) == []
+
+
+def test_an_option_short_sale_stored_as_long_matches_its_trade(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3, 4))
+    option = _option(session)
+    _shares(session, account, option, dict(zip(_may(3, 4), ["1", "-1"])), "300")
+    session.add(
+        transaction(
+            "short", account, date(2026, 5, 2), "sell", amount="300", security=option, quantity="1"
+        )
+    )
+
+    assert _share_findings(session) == []
+
+
+def test_a_long_option_that_vanishes_without_a_trade_is_reported(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3))
+    _shares(session, account, _option(session), dict(zip(_may(1, 2), ["1", "1"])), "300")
+
+    assert _share_findings(session) == [
+        (str(account.account_id), "XYZ260619C00050000", "2026-05-03", "-1")
+    ]
+
+
+def test_a_split_is_not_a_share_change(session: Session):
+    account = _account(session, "a")
+    _reporting(session, account, *_may(1, 2, 3))
+    xyz = _security(session, "XYZ")
+    _shares(session, account, xyz, dict(zip(_may(1, 2, 3), ["100", "100", "200"])))
+    session.add(StockSplit(security_id=xyz.security_id, split_date=date(2026, 5, 3), ratio=2))
+
+    assert _share_findings(session) == []

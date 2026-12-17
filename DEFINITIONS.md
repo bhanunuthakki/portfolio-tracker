@@ -152,6 +152,45 @@ benchmark calculations.
 internal, excluded, or unresolved and therefore need not become an Effective
 external flow.
 
+## Market Day
+
+**Definition.** The calendar day whose end-of-day state a stored value holds. A
+weekend or market holiday is its own market day, valued at the last session's
+close. A provider capture at or after 16:00 New York holds that date; an earlier
+capture holds the previous calendar date. A statement or export total holds its
+`as_of_date`. A holdings snapshot labelled L holds L-1, unless the account's last
+capture on L came after L's close; then it holds L. When several captures of one
+account hold the same market day, the latest one that was not taken during a US
+session is used, and an in-session capture only when there is no other. Two
+labels that hold one market day are never summed: the later label is used.
+**Lives in.** `services/market_day.py`, used by every return calculation and by
+the `portfolio_values_daily` cache.
+**Not to be confused with.** A snapshot label (`snapshot_date`), which is the
+host's calendar date at capture time. The 05:00 Pacific capture labelled Tuesday
+holds Monday's close. Raw snapshot endpoints still report labels.
+
+## Portfolio Value Basis
+
+**Definition.** The one source of a window's boundary values. Holdings come first
+when both boundaries have complete holdings for every valued account; an account
+with a complete zero total on that market day counts as reported. Each holding is
+valued at split-normalized quantity x the eligible official close of its market
+day. The broker's value is kept for cash equivalents, options, a holding with no
+close, and a close-based value outside 0.67-1.5x the broker's. A SnapTrade
+account's cash is the `cash_value` of the capture that wrote its holdings rows, and
+its cash-equivalent rows are left out: SnapTrade omits cash rows at some brokers and
+moves money-market rows only at settlement. Negative cash (margin) is valid. A
+SnapTrade account without that cash on a day counts as missing for that day. A
+SnapTrade account with no holdings rows counts as reported at its cash when its
+complete total equals its cash. Plaid's `cash_value` is buying power and is never
+used; Plaid accounts keep their cash rows. A non-USD holding makes its day
+incomplete (`non_usd_holding_snapshot`). Otherwise complete account
+totals are used at both boundaries, and otherwise a transaction walk-back from a
+complete anchor. Bases are never mixed within one calculation.
+**Lives in.** `services/performance.py`.
+**Not to be confused with.** A broker's own total, which can lag the holdings by
+a day and is used only when holdings are incomplete.
+
 ## Reconstruction Certification
 
 **Definition.** The fail-closed determination that a requested return window has
@@ -167,7 +206,7 @@ source date range alone does not certify the underlying reconstruction.
 ## Canonical Portfolio Return
 
 **Definition.** The whole-portfolio result produced only by
-`performance.modified_dietz` methodology version `2` over an explicit
+`performance.modified_dietz` methodology version `3` over an explicit
 `(start_date, end_date]` window, the dated account universe, the canonical
 Effective external flow ledger, and cash-flow-matched benchmark books. For a
 "latest" lookback, `end_date` is first resolved to the latest complete broker
@@ -188,7 +227,7 @@ portfolio return. A separately disclosed estimate remains an estimate.
 
 **Definition.** A separately labeled, banded comparison of the portfolio with any
 stored benchmark over a lookback window, produced by
-`benchmark_comparison.estimate` methodology version `1`. It uses the retained
+`benchmark_comparison.estimate` methodology version `2`. It uses the retained
 value history (the `weekly-values` bases at daily resolution), the canonical
 Effective external flow ledger, and stored benchmark total-return closes. It
 treats a derived share transfer as internal when an equal opposite leg exists in

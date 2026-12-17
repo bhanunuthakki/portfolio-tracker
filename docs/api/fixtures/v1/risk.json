@@ -13,7 +13,7 @@
     "end_date": "2026-07-22",
     "information_ratio": -1.0039920318408906,
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "notes": [
       "Risk-free rate defaulted to 4.0%/yr \u2014 no 13-week T-bill (^IRX) data for the window; run jobs.benchmarks."
     ],
@@ -27,7 +27,7 @@
     "tracking_error_annualized": 0.03368231332627504
   },
   "drawdown": {
-    "annualized_return_pct": "18.04",
+    "annualized_return_pct": "4.50",
     "calculation_reason_codes": [],
     "calculation_status": "available",
     "calmar": null,
@@ -36,7 +36,7 @@
     "end_date": "2026-07-22",
     "max_drawdown_pct": "0.00",
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "peak_date": "2025-07-23",
     "recovery_date": "2025-07-24",
     "start_date": "2025-07-23",
@@ -1527,7 +1527,7 @@
       "positioning": "/api/v1/analytics/positioning"
     },
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",

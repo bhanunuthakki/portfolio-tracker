@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from factories import label_carrying
 
 from portfolio_tracker.models import (
     Account,
@@ -51,9 +52,10 @@ def _security(session, ticker: str) -> Security:
 
 
 def _snapshot(session, account: Account, security: Security, day: date, value: str) -> None:
+    """The 05:00 capture holding ``day``'s close."""
     session.add(
         HoldingSnapshot(
-            snapshot_date=day,
+            snapshot_date=label_carrying(day),
             account_id=account.account_id,
             security_id=security.security_id,
             quantity=Decimal(1),

@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from factories import holding, transaction, yfinance_split_adjusted_price
+from factories import holding, label_carrying, transaction, yfinance_split_adjusted_price
 
 from portfolio_tracker.models import (
     Account,
@@ -88,7 +88,9 @@ def _seed(session):
             currency="USD",
         )
     )
-    session.add(holding(acct, sec, _FRESH, 10, institution_value=1000, cost_basis=900))
+    session.add(
+        holding(acct, sec, label_carrying(_FRESH), 10, institution_value=1000, cost_basis=900)
+    )
     session.add(
         CashFlowSourceAttestation(
             attestation_key="synthetic-v1-history",
@@ -322,7 +324,7 @@ def test_position_snapshots(client, session):
     data = client.get("/api/v1/position-snapshots").json()
     assert len(data["snapshots"]) == 1
     row = data["snapshots"][0]
-    assert row["snapshot_date"] == _FRESH.isoformat()
+    assert row["snapshot_date"] == label_carrying(_FRESH).isoformat()
     assert row["origin"] == "broker"
     assert float(row["institution_value"]) == 1000.0
 
@@ -361,7 +363,7 @@ def test_analytics_wrappers_enveloped(client, session):
     _seed(session)
     perf = client.get("/api/v1/analytics/performance").json()
     assert perf["meta"]["methodology"] == "performance.modified_dietz"
-    assert perf["meta"]["methodology_version"] == "2"
+    assert perf["meta"]["methodology_version"] == "3"
     assert perf["series"]["methodology"] == perf["meta"]["methodology"]
     assert perf["series"]["methodology_version"] == perf["meta"]["methodology_version"]
     assert perf["meta"]["as_of"] == _FRESH.isoformat()  # holdings date, not query end
@@ -371,13 +373,13 @@ def test_analytics_wrappers_enveloped(client, session):
     assert (
         alpha["meta"]["methodology"] == "position_alpha.split_normalized_price_trade_modified_dietz"
     )
-    assert alpha["meta"]["methodology_version"] == "3"
+    assert alpha["meta"]["methodology_version"] == "4"
     assert alpha["result"]["methodology"] == alpha["meta"]["methodology"]
     assert alpha["result"]["methodology_version"] == alpha["meta"]["methodology_version"]
 
     risk = client.get("/api/v1/analytics/risk").json()
     assert risk["meta"]["methodology"] == "risk.beta_drawdown"
-    assert risk["meta"]["methodology_version"] == "2"
+    assert risk["meta"]["methodology_version"] == "3"
     assert "beta" in risk and "drawdown" in risk
     for raw_result in (risk["beta"], risk["drawdown"]):
         assert raw_result["methodology"] == risk["meta"]["methodology"]
@@ -402,7 +404,7 @@ def test_risk_split_resources_match_the_combined_read(client, session):
     for payload in (beta_only, drawdown_only):
         assert payload["meta"]["schema_version"] == "1.4.0"
         assert payload["meta"]["methodology"] == "risk.beta_drawdown"
-        assert payload["meta"]["methodology_version"] == "2"
+        assert payload["meta"]["methodology_version"] == "3"
     # Each half returns only its own half — that is the point of the split.
     assert "drawdown" not in beta_only
     assert "beta" not in drawdown_only
@@ -416,14 +418,14 @@ def test_analytics_results_embed_methodology_markers(client, session):
     }
     # path -> (result key inside the v1 envelope, methodology, version)
     expected = {
-        "/api/v1/analytics/performance": ("series", "performance.modified_dietz", "2"),
+        "/api/v1/analytics/performance": ("series", "performance.modified_dietz", "3"),
         "/api/v1/analytics/position-performance": (
             "result",
             "position_alpha.split_normalized_price_trade_modified_dietz",
-            "3",
+            "4",
         ),
-        "/api/v1/analytics/beta": ("beta", "risk.beta_drawdown", "2"),
-        "/api/v1/analytics/drawdown": ("drawdown", "risk.beta_drawdown", "2"),
+        "/api/v1/analytics/beta": ("beta", "risk.beta_drawdown", "3"),
+        "/api/v1/analytics/drawdown": ("drawdown", "risk.beta_drawdown", "3"),
     }
 
     for path, (key, methodology, version) in expected.items():

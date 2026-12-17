@@ -68,14 +68,14 @@ def run() -> int:
         )
     rows_written = sum(written)
 
-    # Cache today's total in `portfolio_values_daily` so the chart reads
+    # Cache the current market day's total in `portfolio_values_daily` so the chart reads
     # don't have to recompute it on every request. Imported lazily to keep
     # snapshot.py free of the performance-service dependency at module load.
     # After a failed Item this still runs: the cache job itself skips a day
     # that misses an account, and a failed inactive Item must not block it.
     from portfolio_tracker.jobs import daily_values
 
-    daily_values.run(start_date=snapshot_date, end_date=snapshot_date)
+    daily_values.run()
 
     if failures:
         raise SnapshotIncompleteError(rows_written, failures) from failures[0].error

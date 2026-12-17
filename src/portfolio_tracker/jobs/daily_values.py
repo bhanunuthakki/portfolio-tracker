@@ -8,8 +8,8 @@ fidelity. This job collapses that work into one row per date so the chart
 becomes a flat read.
 
 Layered semantics:
-  * Today and forward — `source = "snapshot"`, written when a holdings
-    snapshot is taken. Authoritative.
+  * Observed market days — `source = "snapshot"`, written when a holdings
+    snapshot is taken. Rows are keyed by market day, not by snapshot label.
   * Historical dates the engine reconstructs — `source = "backfill"`. Will
     drift over time as transactions age out of Plaid; the bootstrap is a
     one-shot crystallization of the best estimate while the data still
@@ -19,7 +19,7 @@ Run modes:
     # bootstrap from the very first reconstructable date through today
     python -m portfolio_tracker.jobs.daily_values --bootstrap
 
-    # incremental: append only today's value (cheap, idempotent — for cron)
+    # incremental: append only the current market day's value (cheap, idempotent — for cron)
     python -m portfolio_tracker.jobs.daily_values
 
     # custom window
@@ -44,7 +44,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import SessionLocal
-from portfolio_tracker.models import HoldingSnapshot, PortfolioValueDaily
+from portfolio_tracker.models import PortfolioValueDaily
+from portfolio_tracker.services.market_day import current_market_day
 from portfolio_tracker.services.performance import (
     _complete_account_valuations_by_date,  # pyright: ignore[reportPrivateUsage]
     _daily_portfolio_value_assessment,  # pyright: ignore[reportPrivateUsage]
@@ -73,9 +74,10 @@ def run(
 
     `bootstrap=True` widens the start to the earliest reconstructable date
     (capped at `_BOOTSTRAP_MAX_LOOKBACK_DAYS`). Otherwise defaults to a
-    single-day incremental window ending today.
+    single-day incremental window ending at the current market day: a 05:00
+    run writes the previous day, whose close the morning capture holds.
     """
-    today = date.today()
+    today = current_market_day()
     if end_date is None:
         end_date = today
 
@@ -115,7 +117,7 @@ def _resolve_start(session: Session, start_date: date | None, bootstrap: bool, t
       walk-back uses the earliest snapshot as its anchor and reverses
       transactions from there, so going farther back than the retention
       floor produces no data anyway.
-    * Default (incremental) is just today.
+    * Default (incremental) is just the current market day.
     """
     if start_date is not None:
         return start_date
@@ -127,21 +129,12 @@ def _resolve_start(session: Session, start_date: date | None, bootstrap: bool, t
 def _dates_with_snapshots(session: Session, start_date: date, end_date: date) -> set[date]:
     from portfolio_tracker.services.performance import (
         _complete_snapshot_dates,  # pyright: ignore[reportPrivateUsage]
+        _snapshot_dates,  # pyright: ignore[reportPrivateUsage]
     )
 
-    rows = (
-        session.execute(
-            select(HoldingSnapshot.snapshot_date)
-            .where(HoldingSnapshot.snapshot_date >= start_date)
-            .where(HoldingSnapshot.snapshot_date <= end_date)
-            .distinct()
-        )
-        .scalars()
-        .all()
-    )
-    return set(_complete_snapshot_dates(session, set(rows))) | set(
-        _complete_account_valuations_by_date(session, start_date, end_date)
-    )
+    return set(
+        _complete_snapshot_dates(session, _snapshot_dates(session, start_date, end_date))
+    ) | set(_complete_account_valuations_by_date(session, start_date, end_date))
 
 
 @dataclass(frozen=True)
@@ -258,7 +251,7 @@ if __name__ == "__main__":
         raise SystemExit("--apply requires --rebuild-modeled")
     if args.rebuild_modeled:
         with SessionLocal() as preview_session:
-            preview_today = date.today()
+            preview_today = current_market_day()
             preview_end = args.end or preview_today
             preview_start = _resolve_start(
                 preview_session,
@@ -283,7 +276,7 @@ if __name__ == "__main__":
         rebuild_modeled=args.rebuild_modeled,
         apply_rebuild=args.apply,
     )
-    span = (args.start, args.end or date.today())
+    span = (args.start, args.end or current_market_day())
     # Plain ASCII so the message survives the Windows cp1252 console.
     print(
         f"daily_values complete: {written} rows written for {span[0] or 'auto-start'} -> {span[1]}"

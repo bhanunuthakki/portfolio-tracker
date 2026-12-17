@@ -46,10 +46,10 @@ State-changing work goes through the governed operations in
 | `GET /api/v1/data-quality` | Machine-readable findings (category, severity, recommended action) under the envelope |
 | `GET /api/v1/valuation-observations/{observation_key}` | Resolve a performance receipt key to sanitized valuation-source metadata; raw provider account locators and balance values are intentionally omitted |
 | `GET /api/v1/analytics/positioning` | Positioning cuts (asset type / sector / region / account type, concentration, correlations) + equity fraction |
-| `GET /api/v1/analytics/benchmark-estimate` | Benchmark comparison estimate (`benchmark_comparison.estimate` v1): for each `lookback_days` (default 180, 365, 730) and each `benchmarks` ticker (default VOO, QQQ), the portfolio and matched-flow benchmark returns, percentage-point gap and dollar gap as `{central, low, high}` bands, with opening/ending value bases, matched internal share transfers, unresolved flow-issue count, and the Canonical portfolio return status for the same window. Each benchmark states one `return_basis` (`total_return_adjusted`, else `raw_price_fallback`) for the whole window and never mixes them; a non-positive Modified-Dietz denominator returns `tier=unavailable` |
-| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over the canonical whole-portfolio flow ledger (`performance.modified_dietz` v2); `calculation_status=unavailable` suppresses derived fields unless exact requested opening/ending valuations, approved source evidence for every valued account over `(start, end]`, priceable external flows, and exact same-day or immediately previous U.S.-market closes are all available |
-| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals (`position_alpha.split_normalized_price_trade_modified_dietz` v3); derived fields are null with stable reason codes when share movements or price provenance cannot be reconciled. An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote. When a connection did not refresh on the ending snapshot date, the whole result, and the risk, beta and sector attribution built on it, is unavailable with `partial_snapshot_end_date` |
-| `GET /api/v1/analytics/risk` | Beta/alpha/R², Sharpe/Sortino, tracking error + max drawdown/recovery together (`risk.beta_drawdown` v2); drawdown fails closed with the performance reason codes when its return index is unavailable |
+| `GET /api/v1/analytics/benchmark-estimate` | Benchmark comparison estimate (`benchmark_comparison.estimate` v2): for each `lookback_days` (default 180, 365, 730) and each `benchmarks` ticker (default VOO, QQQ), the portfolio and matched-flow benchmark returns, percentage-point gap and dollar gap as `{central, low, high}` bands, with opening/ending value bases, matched internal share transfers, unresolved flow-issue count, and the Canonical portfolio return status for the same window. Each benchmark states one `return_basis` (`total_return_adjusted`, else `raw_price_fallback`) for the whole window and never mixes them; a non-positive Modified-Dietz denominator returns `tier=unavailable` |
+| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over the canonical whole-portfolio flow ledger (`performance.modified_dietz` v3); `calculation_status=unavailable` suppresses derived fields unless exact requested opening/ending valuations, approved source evidence for every valued account over `(start, end]`, priceable external flows, and exact same-day or immediately previous U.S.-market closes are all available |
+| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals (`position_alpha.split_normalized_price_trade_modified_dietz` v4); derived fields are null with stable reason codes when share movements or price provenance cannot be reconciled. An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote. When a connection did not refresh for the ending market day, the whole result, and the risk, beta and sector attribution built on it, is unavailable with `partial_snapshot_end_date`. When a ticker's end quantity differs from its start quantity plus the window's ledger quantity by more than 0.1% of the Dietz denominator in value (end price, else start price), or a residual has no price, the result is unavailable with `unexplained_quantity_change` |
+| `GET /api/v1/analytics/risk` | Beta/alpha/R², Sharpe/Sortino, tracking error + max drawdown/recovery together (`risk.beta_drawdown` v3); drawdown fails closed with the performance reason codes when its return index is unavailable |
 | `GET /api/v1/analytics/beta` | The regression half of `risk` alone — for consumers that don't need drawdown |
 | `GET /api/v1/analytics/drawdown` | The loss-shaped half of `risk` alone — max drawdown, underwater curve, recovery, Calmar, and structural availability |
 | `GET /api/v1/analytics/exit-quality` | Sell-side quality: regret vs holding, exit alpha vs SPY (`exit_quality.repricing` v1) |
@@ -58,6 +58,20 @@ State-changing work goes through the governed operations in
 | `GET /api/v1/settings/benchmark-policy` | Read-only benchmark policy weights used by the policy counterfactual (`benchmark_policy.weights` v1); replacement stays on operator `PUT /api/policy` |
 
 Wealthplan normally needs exactly one `portfolio-snapshot` read per refresh.
+
+Every analytics calculation dates a value by its market day (see `DEFINITIONS.md`,
+Market Day): the 05:00 Pacific capture labelled Tuesday holds Monday's close, so
+analytics `meta.as_of`, performance and risk points, weekly values, and the
+benchmark estimate use Monday. Raw `position-snapshots` and `portfolio-snapshot`
+rows keep the stored label. Performance values both boundaries from complete
+holdings when it can, each holding marked at its market day's close; it falls back
+to complete account totals, then to a transaction walk-back, and never mixes bases.
+A SnapTrade account's cash is the `cash_value` of the capture that wrote its
+holdings, in place of its cash-equivalent rows; without it, the account is missing
+for that day (`partial_snapshot_start_date` or `partial_snapshot_end_date`). Plaid accounts keep their cash rows, because
+Plaid's `cash_value` is buying power. The `marked_positions` weekly basis and the
+transaction walk-back's anchor use the same cash.
+A non-USD holding makes its market day incomplete with `non_usd_holding_snapshot`.
 
 An available performance result includes `series.equation_receipt`, the atomic
 whole-portfolio bridge used for the headline: opening value, dated net external
@@ -103,14 +117,18 @@ per-account, and per-attestation archive status/ranges separately from provider
 delivery completeness. Unavailable results set the receipt and all derived point fields to null and
 return stable reason codes such as `portfolio_start_value_unavailable`,
 `portfolio_end_value_unavailable`, `spy_benchmark_price_unavailable`,
-`qqq_benchmark_price_unavailable`, `policy_benchmark_price_unavailable`, and
-`unpriceable_holding_snapshot`. Certified modeled boundaries are recomputed
+`qqq_benchmark_price_unavailable`, `policy_benchmark_price_unavailable`,
+`unpriceable_holding_snapshot`, and `non_usd_holding_snapshot`. Certified modeled boundaries are recomputed
 from current transactions, overrides, prices, and the complete observed anchor;
 unversioned `portfolio_values_daily` backfill cache rows are not consumed.
 
 Provider synchronization remains insert-only for existing transaction IDs.
 If a provider reuses an ID with changed normalized economics, synchronization
-fails closed and exposes a private correction plan to the local operator. A
+keeps the stored row, gives that account no attestation for the capture, and
+exposes a private correction plan to the local operator. The new rows of the
+same Plaid Item or SnapTrade sync and the other accounts' attestations still
+commit, and the run still reports the conflict as a failure. Every other
+provider error rolls back the whole Plaid Item or SnapTrade sync. A
 separate owner-approved service path can apply that exact preview only after
 verifying a restorable SQLite backup; it writes an append-only correction
 receipt. There is deliberately no public HTTP endpoint that can silently
@@ -125,6 +143,28 @@ that moves dates writes one `provider_settlement_date_rule` row to `operation_ru
 with both dates and payload hashes. One conflict outside the rule leaves the whole
 account capture unchanged.
 
+Plaid can also withdraw a row it delivered earlier. The daily capture asks for
+about 35 days, so after it the daily refresh requests each Plaid Item's full
+730-day retention range and compares record IDs. A withdrawn row is a stored
+`origin='broker'` row of a delivered account, dated from 5 days after the range
+start to its end, that a complete delivery no longer contains. The check never
+writes or deletes a transaction, and its failure does not affect the capture.
+When an Item's set differs from its latest record, it writes one
+`plaid_withdrawn_transactions` row to `operation_runs` with the Item, account,
+and record IDs and no amounts. Data quality reports one
+`provider_withdrawn_transactions` warning per account for rows that still exist
+and are not excluded; its key changes when the set changes.
+
+Data quality also reports `unexplained_share_change` when the daily change in
+`holdings_snapshots` for an account and ticker differs from its recorded
+transactions. A trade dated D counts in the account's first snapshot after D.
+Changes less than 7 days apart are judged by their net, and only once the last is
+7 days old. A day without rows for an account is missing data, the first snapshot
+is a baseline, two security records of one ticker are one position, cash
+equivalents are excluded, quantities are split-normalized, and an option may be
+counted in contracts on one side and in shares on the other. A net change worth
+less than $100 at the snapshot's own unit value is ignored.
+
 A provider description may change without changing accounting. Ordinary sync
 retains the stored description only when every other normalized field and all
 description-derived accounting rules still match, including decision lineage,
@@ -135,10 +175,12 @@ records. `source_reference` records this normalization policy. SnapTrade reports
 the count as `descriptions_preserved`, including on an idempotent retry.
 
 SnapTrade records `last_successful_sync_at` only after all investment accounts
-on the connection have available holdings and the full sync commits. Transaction
-conflicts roll back the sync and return HTTP 409 with a stable
+on the connection have available holdings and the full sync commits. A transaction
+conflict with a correction plan keeps the stored row and leaves that account
+unattested, commits the rest of the sync, and then returns HTTP 409 with a stable
 `PROVIDER_TRANSACTION_CONFLICT` code, affected account, count, and changed field
-names. Response details omit transaction identifiers, descriptions, and values.
+names. A conflict without a plan rolls back the sync and returns the same code.
+Response details omit transaction identifiers, descriptions, and values.
 
 **Deferred:** `GET/POST /api/v1/sync-runs` requires a run-log schema migration
 on the live database and ships with the Phase 3 migration batch (backup +
@@ -150,15 +192,17 @@ each account's `last_successful_sync_at`.
 `GET /api/v1/weekly-values` accepts optional inclusive `start_date` and
 `end_date` parameters. It exposes value levels independently of the
 performance calculation. Each point gives the start of its ISO week, the
-actual observation date, the value, and its basis. Each basis keeps its latest
+observation's market day, the value, and its basis. Each basis keeps its latest
 available point within the week. Weeks can be absent and the endpoint does
 not carry values forward or add balances observed on different dates.
 
-- `whole_account` uses verified account totals for the same date across the
-  requested account universe. Its observation keys resolve to source details.
+- `whole_account` uses verified account totals for the same market day across
+  the requested account universe. Its observation keys resolve to source details.
 - `marked_positions` sums retained USD position marks for covered accounts.
-  The position basis includes only cash represented in holdings and does not
-  establish net account value. An account with an unmarked nonzero position,
+  A SnapTrade account's cash is its capture's `cash_value` in place of its
+  cash-equivalent rows; a day without it leaves the account uncovered. For
+  other accounts the basis includes only cash represented in holdings and does
+  not establish net account value. An account with an unmarked nonzero position,
   non-USD holding, or manual snapshot is omitted from that day's subtotal.
   Compare each point's `covered_account_ids` with `expected_account_ids`.
 - `legacy_cached_snapshot` and `legacy_cached_model` expose the cache's

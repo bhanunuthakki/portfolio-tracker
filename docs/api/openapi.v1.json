@@ -541,8 +541,8 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "1",
-            "default": "1",
+            "const": "2",
+            "default": "2",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -722,7 +722,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "2",
+            "const": "3",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -2293,7 +2293,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "2",
+            "const": "3",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -3850,7 +3850,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "2",
+            "const": "3",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -4250,7 +4250,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "3",
+            "const": "4",
             "title": "Methodology Version",
             "type": "string"
           },

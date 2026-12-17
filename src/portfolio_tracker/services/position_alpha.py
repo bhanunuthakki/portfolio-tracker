@@ -47,6 +47,7 @@ from portfolio_tracker.services import external_flow_ledger
 from portfolio_tracker.services._price_series import SortedPriceSeries
 from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.active_items import active_account_ids, unrefreshed_account_ids
+from portfolio_tracker.services.market_day import labels_by_market_day, snapshot_market_days
 from portfolio_tracker.services.option_contracts import option_from_occ
 from portfolio_tracker.services.performance import (
     _PARTIAL_SNAPSHOT_END_DATE,  # pyright: ignore[reportPrivateUsage]
@@ -90,6 +91,11 @@ _SHARE_MOVEMENT_UNCLASSIFIED = "share_movement_unclassified"
 _TRADE_SECURITY_MISSING = "trade_security_missing"
 _TRADE_TICKER_MISSING = "trade_ticker_missing"
 _TRADE_NOTIONAL_UNAVAILABLE = "trade_notional_unavailable"
+_UNEXPLAINED_QUANTITY_CHANGE = "unexplained_quantity_change"
+# Profit is exact only when end = start + ledger quantity for every ticker. A
+# residual worth more than this share of the Dietz denominator withholds the
+# result, so this cause moves a published return by at most ~0.1 points.
+_MAX_UNEXPLAINED_QUANTITY_SHARE = Decimal("0.001")
 _MAX_ASOF_PRICE_AGE_DAYS = 14
 
 # These broker security types are denominated in directly priced shares or
@@ -230,7 +236,7 @@ class PositionAlphaExclusion(BaseModel):
 
 class PositionAlphaResult(BaseModel):
     methodology: Literal["position_alpha.split_normalized_price_trade_modified_dietz"]
-    methodology_version: Literal["3"]
+    methodology_version: Literal["4"]
     start_date: date
     end_date: date
     calculation_status: CalculationStatus
@@ -292,7 +298,7 @@ def compute_position_alpha(
     ) -> PositionAlphaResult:
         return PositionAlphaResult(
             methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-            methodology_version="3",
+            methodology_version="4",
             excluded_positions=excluded_positions or [],
             start_date=start_date,
             end_date=end_date,
@@ -316,7 +322,14 @@ def compute_position_alpha(
     # A missing connection would read as an exit at zero from every position it
     # holds, and so as a loss of their full value.
     end_snapshot = _snapshot_on_or_before(session, end_date, accts)
-    if end_snapshot is not None and unrefreshed_account_ids(session, end_snapshot):
+    if end_snapshot is not None and unrefreshed_account_ids(
+        session,
+        # The first label that can carry this market day.
+        end_snapshot + timedelta(days=1),
+        reported=frozenset(
+            account_id for account_id, _, _ in _snapshot_rows_at(session, end_snapshot, accts)
+        ),
+    ):
         return unavailable([_PARTIAL_SNAPSHOT_END_DATE])
 
     # 1. Quantities per ticker at start_date and end_date (walk-back if needed)
@@ -484,16 +497,21 @@ def compute_position_alpha(
         Decimal(0),
     )
     daily_position_cashflow = {point.date: point.position_cashflow for point in series}
-    if (
-        not calculation_reason_codes
-        and _matched_return_denominator(
-            start_date=start_date,
-            end_date=end_date,
-            v_start=opening_capital,
-            daily_cashflow=daily_position_cashflow,
-        )
-        is None
+    denominator = _matched_return_denominator(
+        start_date=start_date,
+        end_date=end_date,
+        v_start=opening_capital,
+        daily_cashflow=daily_position_cashflow,
+    )
+    unexplained_value = _unexplained_quantity_value(
+        by_ticker, qty_at_start, qty_at_end, ledger.events, prices_start, prices_end
+    )
+    if denominator is not None and (
+        unexplained_value is None
+        or unexplained_value > denominator * _MAX_UNEXPLAINED_QUANTITY_SHARE
     ):
+        calculation_reason_codes.append(_UNEXPLAINED_QUANTITY_CHANGE)
+    if not calculation_reason_codes and denominator is None:
         calculation_reason_codes.append(_NO_INVESTED_POSITION_CAPITAL)
     elif not calculation_reason_codes and not _fast_dietz_denominators_are_positive(
         [point.date for point in series], daily_position_cashflow, opening_capital
@@ -516,7 +534,7 @@ def compute_position_alpha(
     if not include_counterfactuals:
         return PositionAlphaResult(
             methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-            methodology_version="3",
+            methodology_version="4",
             excluded_positions=excluded_positions,
             start_date=start_date,
             end_date=end_date,
@@ -667,7 +685,7 @@ def compute_position_alpha(
 
     return PositionAlphaResult(
         methodology="position_alpha.split_normalized_price_trade_modified_dietz",
-        methodology_version="3",
+        methodology_version="4",
         excluded_positions=excluded_positions,
         start_date=start_date,
         end_date=end_date,
@@ -733,6 +751,34 @@ def _matched_return_summary(
         alpha_vs_qqq_pct=pct(actual_pl - qqq_pl) if qqq_pl is not None else None,
         alpha_vs_policy_pct=pct(actual_pl - policy_pl) if policy_pl is not None else None,
     )
+
+
+def _unexplained_quantity_value(
+    tickers: dict[str, _TickerAgg],
+    qty_at_start: dict[str, Decimal],
+    qty_at_end: dict[str, Decimal],
+    events: tuple[_PositionEvent, ...],
+    prices_start: dict[str, Decimal],
+    prices_end: dict[str, Decimal],
+) -> Decimal | None:
+    """Value of every quantity the ledger does not explain, or None if one has no price."""
+    ledger_quantity: defaultdict[str, Decimal] = defaultdict(Decimal)
+    for event in events:
+        ledger_quantity[event.ticker] += event.quantity_delta
+    total = Decimal(0)
+    for ticker in tickers:
+        residual = (
+            qty_at_end.get(ticker, Decimal(0))
+            - qty_at_start.get(ticker, Decimal(0))
+            - ledger_quantity[ticker]
+        )
+        if residual == 0:
+            continue
+        price = prices_end.get(ticker, prices_start.get(ticker))
+        if price is None:
+            return None
+        total += abs(residual) * price
+    return total
 
 
 def _matched_return_denominator(
@@ -1540,36 +1586,50 @@ def _compute_alpha_series(
 def _snapshot_on_or_before(
     session: Session, target_date: date, accts: frozenset[int]
 ) -> date | None:
-    return session.scalar(
-        select(func.max(HoldingSnapshot.snapshot_date))
-        .where(HoldingSnapshot.snapshot_date <= target_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
+    """Latest market day on or before ``target_date`` that a snapshot carries."""
+    return max(snapshot_market_days(session, accts, date.min, target_date).values(), default=None)
+
+
+def _snapshot_rows_at(
+    session: Session, market_day: date, accts: frozenset[int]
+) -> list[tuple[int, int, Decimal]]:
+    """``(account_id, security_id, quantity)`` rows carrying ``market_day``."""
+    labels = labels_by_market_day(snapshot_market_days(session, accts, market_day, market_day)).get(
+        market_day, {}
     )
+    if not labels:
+        return []
+    return [
+        (account_id, security_id, Decimal(quantity))
+        for account_id, label, security_id, quantity in session.execute(
+            select(
+                HoldingSnapshot.account_id,
+                HoldingSnapshot.snapshot_date,
+                HoldingSnapshot.security_id,
+                HoldingSnapshot.quantity,
+            )
+            .where(HoldingSnapshot.account_id.in_(labels))
+            .where(HoldingSnapshot.snapshot_date.in_(set(labels.values())))
+        )
+        if labels.get(account_id) == label
+    ]
 
 
 def _qty_per_ticker_at_date(
     session: Session, target_date: date, accts: frozenset[int]
 ) -> dict[str, Decimal]:
-    """Return {ticker: total_qty} held on `target_date` across active accounts.
+    """Return {ticker: total_qty} held at the end of `target_date` across active accounts.
 
-    Uses the most recent snapshot on-or-before target_date when one exists.
-    Otherwise walks transactions backward from the EARLIEST snapshot to
-    `target_date`, reversing each transaction's quantity effect.
+    A snapshot holds the end of its market day. Uses the latest one on or
+    before target_date and replays later trades forward. Otherwise walks
+    transactions backward from the EARLIEST snapshot to `target_date`.
     """
-    # Try snapshot first
     snap_date = _snapshot_on_or_before(session, target_date, accts)
 
     if snap_date is not None:
-        # Use snapshot directly; walk-FORWARD if target_date > snap_date with tx
         return _qty_from_snapshot_forward(session, snap_date, target_date, accts)
 
-    # No snapshot on-or-before; walk back from earliest snapshot
-    earliest_snap = session.execute(
-        select(HoldingSnapshot.snapshot_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-        .order_by(HoldingSnapshot.snapshot_date.asc())
-        .limit(1)
-    ).scalar_one_or_none()
+    earliest_snap = min(snapshot_market_days(session, accts).values(), default=None)
     if earliest_snap is None:
         return {}
     return _qty_walk_back(session, earliest_snap, target_date, accts)
@@ -1578,18 +1638,14 @@ def _qty_per_ticker_at_date(
 def _qty_from_snapshot_forward(
     session: Session, snap_date: date, target_date: date, accts: frozenset[int]
 ) -> dict[str, Decimal]:
-    """Start from snapshot at snap_date, replay transactions forward to target_date.
+    """Start from the snapshot of market day snap_date, replay later trades to target_date.
 
     Quantities are normalized to today's split-adjusted units (the units the
     `prices` series uses) by scaling each snapshot/transaction quantity by the
     product of split ratios after its own date — so a split between snap_date
     and now doesn't doubled/halve the reconstructed quantity.
     """
-    snap_rows = session.execute(
-        select(HoldingSnapshot.security_id, HoldingSnapshot.quantity)
-        .where(HoldingSnapshot.snapshot_date == snap_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
+    snap_rows = _snapshot_rows_at(session, snap_date, accts)
     forward_tx: list[InvestmentTransaction] = []
     if target_date > snap_date:
         forward_tx = list(
@@ -1603,14 +1659,13 @@ def _qty_from_snapshot_forward(
             .scalars()
             .all()
         )
-    sids = {sid for sid, _ in snap_rows if sid is not None}
+    sids = {sid for _, sid, _ in snap_rows}
     sids |= {tx.security_id for tx in forward_tx if tx.security_id is not None}
     factors = load_split_factors(session, sids)
 
     qty: dict[int, Decimal] = defaultdict(lambda: Decimal(0))
-    for sid, q in snap_rows:
-        if sid is not None and q is not None:
-            qty[sid] += Decimal(q) * factors.factor_after(sid, snap_date)
+    for _, sid, q in snap_rows:
+        qty[sid] += q * factors.factor_after(sid, snap_date)
     superseded = superseded_share_transfer_ids(forward_tx)
     for tx in forward_tx:
         if tx.security_id is None or tx.plaid_investment_transaction_id in superseded:
@@ -1624,27 +1679,22 @@ def _qty_from_snapshot_forward(
 def _qty_walk_back(
     session: Session, anchor_date: date, target_date: date, accts: frozenset[int]
 ) -> dict[str, Decimal]:
-    """Walk backward from anchor snapshot, reversing each tx, to target_date.
+    """Walk backward from the anchor snapshot's market day, reversing each tx, to target_date.
+
+    Both ends are end of day: trades on the anchor day are reversed, trades on
+    target_date are kept.
 
     Tracks qty per (account_id, security_id) so the ACATS-in adjustment
     below can zero out the right rows without losing precision across
     accounts. Without per-account tracking, a multi-account ticker would
     see all its qty wiped when one account has an ACATS-in override.
     """
-    anchor_rows = session.execute(
-        select(
-            HoldingSnapshot.account_id,
-            HoldingSnapshot.security_id,
-            HoldingSnapshot.quantity,
-        )
-        .where(HoldingSnapshot.snapshot_date == anchor_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
+    anchor_rows = _snapshot_rows_at(session, anchor_date, accts)
     backward_tx = list(
         session.execute(
             select(InvestmentTransaction)
             .where(InvestmentTransaction.account_id.in_(accts))
-            .where(InvestmentTransaction.date < anchor_date)
+            .where(InvestmentTransaction.date <= anchor_date)
             .where(InvestmentTransaction.date > target_date)
             .order_by(InvestmentTransaction.date.desc())
         )
@@ -1655,14 +1705,13 @@ def _qty_walk_back(
     # `prices` series): scale anchor and each reversed tx by the split product
     # after its own date, so a split between the tx/anchor and now isn't
     # mis-counted.
-    sids = {sid for _, sid, _ in anchor_rows if sid is not None}
+    sids = {sid for _, sid, _ in anchor_rows}
     sids |= {tx.security_id for tx in backward_tx if tx.security_id is not None}
     factors = load_split_factors(session, sids)
 
     qty_per_acct_sec: dict[tuple[int, int], Decimal] = defaultdict(lambda: Decimal(0))
     for acct_id, sid, q in anchor_rows:
-        if acct_id is not None and sid is not None and q is not None:
-            qty_per_acct_sec[(acct_id, sid)] += Decimal(q) * factors.factor_after(sid, anchor_date)
+        qty_per_acct_sec[(acct_id, sid)] += q * factors.factor_after(sid, anchor_date)
     superseded = superseded_share_transfer_ids(backward_tx)
     for tx in backward_tx:
         if tx.security_id is None or tx.plaid_investment_transaction_id in superseded:

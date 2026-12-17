@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker import plaid_client
@@ -19,6 +19,9 @@ from portfolio_tracker.models import (
     Account,
     Base,
     CashFlowReconciliationDecision,
+    CashFlowSourceAttestation,
+    CashFlowSourceAttestationEventLink,
+    CashFlowSourceEvent,
     InvestmentTransaction,
     Item,
     OperationRun,
@@ -134,9 +137,19 @@ def _assert_refused(
     *stored: InvestmentTransaction,
 ) -> None:
     before = [corrections._stored_payload(row) for row in stored]
+    evidence = (
+        CashFlowSourceAttestation,
+        CashFlowSourceEvent,
+        CashFlowSourceAttestationEventLink,
+        CashFlowReconciliationDecision,
+    )
+    counts = [session.scalar(select(func.count()).select_from(table)) for table in evidence]
     with pytest.raises(ProviderTransactionConflictError) as error:
         persist_provider_account_attestation(session, capture)
     assert error.value.correction_plan is not None
+    # Nothing half-written: the backfill commits the rest of the Item after this.
+    assert not session.new and not session.dirty and not session.deleted
+    assert [session.scalar(select(func.count()).select_from(table)) for table in evidence] == counts
     session.flush()
     for row in stored:
         session.refresh(row)

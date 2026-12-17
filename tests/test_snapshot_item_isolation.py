@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from factories import benchmark_rows, yfinance_split_adjusted_price
+from factories import benchmark_rows, morning_capture, yfinance_split_adjusted_price
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import sessionmaker
 
@@ -35,8 +35,12 @@ from portfolio_tracker.services.position_alpha import compute_position_alpha
 from portfolio_tracker.services.positioning import compute_positioning
 from portfolio_tracker.services.v1_snapshot import build_portfolio_snapshot, build_positions
 
+# Snapshot labels. A 05:00 Pacific capture on a label holds the previous
+# market day, which is what calculations and the value cache use.
 TODAY = date.today()
 YESTERDAY = TODAY - timedelta(days=1)
+TODAY_CLOSE = TODAY - timedelta(days=1)
+YESTERDAY_CLOSE = YESTERDAY - timedelta(days=1)
 LOGIN_REQUIRED = RuntimeError("ITEM_LOGIN_REQUIRED")
 
 
@@ -86,6 +90,11 @@ class Book:
             def today(cls) -> date:
                 return book.day
 
+        class CaptureClock(datetime):
+            @classmethod
+            def now(cls, tz=None) -> datetime:  # pyright: ignore[reportIncompatibleMethodOverride]
+                return morning_capture(book.day - timedelta(days=1))
+
         def provider(token: str) -> HoldingsResponse:
             outcome = book.outcomes[token]
             if isinstance(outcome, Exception):
@@ -95,6 +104,10 @@ class Book:
         monkeypatch.setattr(snapshot, "SessionLocal", self.factory)
         monkeypatch.setattr(daily_values, "SessionLocal", self.factory)
         monkeypatch.setattr(snapshot, "date", Clock)
+        monkeypatch.setattr(snapshot, "datetime", CaptureClock)
+        monkeypatch.setattr(
+            daily_values, "current_market_day", lambda: book.day - timedelta(days=1)
+        )
         monkeypatch.setattr(snapshot, "decrypt_token", lambda value: value)
         monkeypatch.setattr(plaid_client, "get_holdings", provider)
         with self.factory() as session:
@@ -150,7 +163,7 @@ _COMPLETE = (Decimal(300), "snapshot")
 def test_run_without_failures_writes_every_item_and_the_total(book):
     assert snapshot.run() == 3
     assert book.values(TODAY) == dict.fromkeys("abc", Decimal(100))
-    assert book.cached() == {TODAY: _COMPLETE}
+    assert book.cached() == {TODAY_CLOSE: _COMPLETE}
 
 
 @pytest.mark.parametrize(
@@ -167,8 +180,8 @@ def test_failed_items_roll_back_alone_and_leave_no_total(book, failed, item_ids)
     assert error.rows_written == 3 - len(failed)
     assert set(book.values(TODAY)) == set("abc") - set(failed)
     # The later `daily_values cache` step and the SnapTrade sync make this same call.
-    assert daily_values.run(start_date=TODAY, end_date=TODAY) == 0
-    assert book.cached() == {YESTERDAY: _COMPLETE}
+    assert daily_values.run() == 0
+    assert book.cached() == {YESTERDAY_CLOSE: _COMPLETE}
 
 
 def test_failure_of_the_only_item(book):
@@ -206,7 +219,7 @@ def test_failure_after_the_item_started_to_write_rolls_it_back(book, monkeypatch
 
     assert book.values(TODAY) == {"a": Decimal(110), "b": Decimal(100), "c": Decimal(110)}
     # Every account still has a row from today, so the total omits nothing.
-    assert book.cached() == {TODAY: (Decimal(320), "snapshot")}
+    assert book.cached() == {TODAY_CLOSE: (Decimal(320), "snapshot")}
 
 
 def test_new_connection_without_any_snapshot_blocks_the_total(book):
@@ -231,7 +244,7 @@ def test_failed_inactive_item_does_not_block_the_total(book):
 
     book.fail("c")
 
-    assert book.cached()[TODAY] == (Decimal(200), "snapshot")
+    assert book.cached()[TODAY_CLOSE] == (Decimal(200), "snapshot")
     with book.factory() as session:
         assert unrefreshed_account_ids(session, TODAY) == frozenset()
 
@@ -247,7 +260,7 @@ def _marked_incomplete(notes: list[str]) -> bool:
 def test_readers_do_not_present_a_partial_day_as_the_whole_book(book):
     book.complete_yesterday()
     with book.factory() as session:
-        days = [TODAY - timedelta(days=offset) for offset in range(2)]
+        days = [TODAY_CLOSE - timedelta(days=offset) for offset in range(2)]
         session.add_all(
             yfinance_split_adjusted_price(security, day, 100)
             for security in session.scalars(select(Security))
@@ -258,19 +271,21 @@ def test_readers_do_not_present_a_partial_day_as_the_whole_book(book):
     book.fail("b")
 
     with book.factory() as session:
-        series = compute_performance_series(session, YESTERDAY, TODAY)
+        series = compute_performance_series(session, YESTERDAY_CLOSE, TODAY_CLOSE)
         assert series.calculation_status == "unavailable"
         assert "partial_snapshot_end_date" in series.calculation_reason_codes
-        assert [(p.date, p.portfolio_value) for p in series.points] == [(YESTERDAY, Decimal(300))]
+        assert [(p.date, p.portfolio_value) for p in series.points] == [
+            (YESTERDAY_CLOSE, Decimal(300))
+        ]
 
         # Without the gate, the missing position reads as a 100 loss.
-        alpha = compute_position_alpha(session, YESTERDAY, TODAY)
+        alpha = compute_position_alpha(session, YESTERDAY_CLOSE, TODAY_CLOSE)
         assert alpha.calculation_status == "unavailable"
         assert alpha.calculation_reason_codes == ["partial_snapshot_end_date"]
         assert alpha.total_actual_pl is None
         assert (
             compute_position_alpha(
-                session, YESTERDAY - timedelta(days=1), YESTERDAY
+                session, YESTERDAY_CLOSE - timedelta(days=1), YESTERDAY_CLOSE
             ).calculation_reason_codes
             != alpha.calculation_reason_codes
         )
@@ -284,7 +299,7 @@ def test_readers_do_not_present_a_partial_day_as_the_whole_book(book):
     book.outcomes["b"] = _response("b")
     assert snapshot.run() == 3
     with book.factory() as session:
-        assert compute_position_alpha(session, YESTERDAY, TODAY).total_actual_pl == 0
+        assert compute_position_alpha(session, YESTERDAY_CLOSE, TODAY_CLOSE).total_actual_pl == 0
         assert not _positioning_notes(session)[0].startswith("INCOMPLETE")
         assert not build_positions(session).notes[0].startswith("INCOMPLETE")
         assert not build_portfolio_snapshot(session).meta.is_partial

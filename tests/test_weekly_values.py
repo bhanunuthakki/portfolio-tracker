@@ -1,5 +1,7 @@
-from datetime import UTC, date, datetime
+from datetime import date
 from decimal import Decimal
+
+from factories import label_carrying, morning_capture
 
 from portfolio_tracker.models import (
     Account,
@@ -38,7 +40,7 @@ def test_weekly_values_keep_actual_dates_and_separate_coverage(client, session):
     ]:
         session.add(
             HoldingSnapshot(
-                snapshot_date=day,
+                snapshot_date=label_carrying(day),
                 account_id=owner.account_id,
                 security_id=security.security_id,
                 quantity=Decimal(1),
@@ -62,7 +64,7 @@ def test_weekly_values_keep_actual_dates_and_separate_coverage(client, session):
                 source_provider=owner.item.source,
                 source_reference="test",
                 source_record_id=f"{owner.account_id}:{day}",
-                fetched_at=datetime(2026, 5, 16, tzinfo=UTC),
+                fetched_at=morning_capture(day),
                 is_complete=True,
                 is_empty=False,
             ),

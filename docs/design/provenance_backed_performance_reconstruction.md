@@ -196,8 +196,9 @@ must be recreated. Downgrading to 0030 retains them because they logically
 belong to revision 0023.
 
 An existing provider record ID with changed economics is never overwritten by
-ordinary synchronization. The conflict produces an exact private correction
-plan containing the provider record ID, changed field names, complete before
+ordinary synchronization. The stored row stays, the account gets no attestation
+for that capture, and the capture's new rows still commit. The conflict produces
+an exact private correction plan containing the provider record ID, changed field names, complete before
 and after payloads, and hashes. Applying that plan requires an owner-approved
 plan digest plus a byte-verified, integrity-checked SQLite backup and immutable
 preview. The database mutation and an append-only

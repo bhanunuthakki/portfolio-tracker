@@ -17,7 +17,7 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -351,6 +351,14 @@ def apply_settlement_date_rule(
             for correction, reported, settled in moves
         ],
     }
+    record_operation_run(session, _SETTLEMENT_DATE_RULE, plan.plan_digest, receipt)
+    return len(moves)
+
+
+def record_operation_run(
+    session: Session, operation: str, plan_digest: str, receipt: Mapping[str, object]
+) -> str:
+    """Append one succeeded run to `operation_runs` in the caller's transaction."""
     run_id = uuid.uuid4().hex
     # Text SQL keeps the timestamp format that `services/operations.py` writes and reads.
     session.execute(
@@ -361,14 +369,14 @@ def apply_settlement_date_rule(
         ),
         {
             "run_id": run_id,
-            "operation": _SETTLEMENT_DATE_RULE,
-            "idempotency_key": f"{_SETTLEMENT_DATE_RULE}:{run_id}",
-            "plan_digest": plan.plan_digest,
+            "operation": operation,
+            "idempotency_key": f"{operation}:{run_id}",
+            "plan_digest": plan_digest,
             "at": datetime.now(UTC).isoformat(),
             "receipt_json": json.dumps(receipt, sort_keys=True),
         },
     )
-    return len(moves)
+    return run_id
 
 
 def write_provider_transaction_correction_preview(
