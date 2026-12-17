@@ -752,9 +752,9 @@ def superseded_share_transfer_ids(
 ) -> frozenset[str]:
     """Provider rows that duplicate an explicit ACATS row for the same move.
 
-    * A sending broker can report an outgoing share transfer as a bare
-      ``transfer`` row. When an ACATS (``external_asset_transfer_in/out``) row
-      records the same account, security, date and share count, the ACATS row
+    * A sending or receiving broker can report an ACATS share move a second
+      time as a bare ``transfer`` row (same day or within five days of the
+      explicit ACATS row). The ACATS (``external_asset_transfer_in/out``) row
       owns the movement.
     * A receiving broker can report an incoming ACATS a second time as a
       ``fee`` row that carries the security, the share count and the full
@@ -765,34 +765,53 @@ def superseded_share_transfer_ids(
     Share walks, cash walks and the flow ledger skip these rows so one move
     counts once. Stored provider rows are unchanged.
     """
-    acats_rows = [
-        tx
-        for tx in transactions
-        if tx.type == InvestmentTransactionType.CASH.value
-        and tx.security_id is not None
-        and (tx.subtype or "").lower().strip() in _SHARE_TRANSFER_SUBTYPES
-    ]
+    acats_rows = sorted(
+        (
+            tx
+            for tx in transactions
+            if tx.type == InvestmentTransactionType.CASH.value
+            and tx.security_id is not None
+            and (tx.subtype or "").lower().strip() in _SHARE_TRANSFER_SUBTYPES
+        ),
+        key=lambda t: (t.date, t.plaid_investment_transaction_id),
+    )
     if not acats_rows:
         return frozenset()
-    exact_keys = {
-        (tx.account_id, tx.security_id, tx.date, abs(Decimal(tx.quantity or 0)))
-        for tx in acats_rows
-    }
-    by_position: dict[tuple[int, int, Decimal], list[date]] = defaultdict(list)
+    by_account_security: dict[tuple[int, int], list[tuple[date, Decimal]]] = defaultdict(list)
     for tx in acats_rows:
         assert tx.security_id is not None
-        by_position[(tx.account_id, tx.security_id, abs(Decimal(tx.quantity or 0)))].append(tx.date)
+        by_account_security[(tx.account_id, tx.security_id)].append(
+            (tx.date, abs(Decimal(tx.quantity or 0)))
+        )
+
+    qty_tolerance = Decimal("0.0001")
     superseded: set[str] = set()
-    for tx in transactions:
+    used_transfer_matches: set[tuple[int, int, int]] = set()
+    for tx in sorted(transactions, key=lambda t: (t.date, t.plaid_investment_transaction_id)):
         if tx.security_id is None or not tx.quantity:
             continue
         quantity = abs(Decimal(tx.quantity))
+        candidates = by_account_security.get((tx.account_id, tx.security_id), ())
+        if not candidates:
+            continue
         if tx.type == InvestmentTransactionType.TRANSFER.value:
-            if (tx.account_id, tx.security_id, tx.date, quantity) in exact_keys:
+            best_idx: int | None = None
+            best_gap = 6
+            for idx, (acats_date, acats_qty) in enumerate(candidates):
+                if (tx.account_id, tx.security_id, idx) in used_transfer_matches:
+                    continue
+                gap = abs((acats_date - tx.date).days)
+                if gap > 5 or abs(acats_qty - quantity) > qty_tolerance:
+                    continue
+                if gap < best_gap:
+                    best_gap = gap
+                    best_idx = idx
+            if best_idx is not None:
+                used_transfer_matches.add((tx.account_id, tx.security_id, best_idx))
                 superseded.add(tx.plaid_investment_transaction_id)
         elif tx.type == InvestmentTransactionType.FEE.value and any(
-            abs((acats_date - tx.date).days) <= 5
-            for acats_date in by_position.get((tx.account_id, tx.security_id, quantity), ())
+            abs((acats_date - tx.date).days) <= 5 and abs(acats_qty - quantity) <= qty_tolerance
+            for acats_date, acats_qty in candidates
         ):
             superseded.add(tx.plaid_investment_transaction_id)
     return frozenset(superseded)
@@ -1501,20 +1520,35 @@ def _synthesized_share_transfer_entries(
     security_ids = frozenset(
         component.security_id for group in grouped.values() for component in group
     )
+    tickers = {
+        component.ticker.strip().upper()
+        for group in grouped.values()
+        for component in group
+        if component.ticker and component.ticker.strip()
+    }
+    sibling_sids: dict[str, set[int]] = defaultdict(set)
+    if tickers:
+        for sid, raw_ticker in session.execute(
+            select(Security.security_id, Security.ticker).where(Security.ticker.is_not(None))
+        ).all():
+            norm = (raw_ticker or "").strip().upper()
+            if norm in tickers:
+                sibling_sids[norm].add(sid)
+    all_price_sids = set(security_ids) | {sid for sids in sibling_sids.values() for sid in sids}
     earliest = min(flow_date for flow_date, _ in grouped) - timedelta(days=14)
-    price_rows = session.execute(
+    eligible_price_rows = session.execute(
         select(Price.security_id, Price.date, Price.close)
-        .where(Price.security_id.in_(security_ids))
+        .where(Price.security_id.in_(all_price_sids))
         .where(Price.position_price_trade_eligibility_clause())
         .where(Price.close > 0)
         .where(Price.date >= earliest)
         .where(Price.date <= end_date)
     ).all()
-    prices_raw: dict[int, dict[date, Decimal]] = defaultdict(dict)
-    for security_id, price_date, close in price_rows:
-        prices_raw[security_id][price_date] = Decimal(close)
+    eligible_raw: dict[int, dict[date, Decimal]] = defaultdict(dict)
+    for security_id, price_date, close in eligible_price_rows:
+        eligible_raw[security_id][price_date] = Decimal(close)
     prices: dict[int, SortedPriceSeries] = {
-        sid: SortedPriceSeries.from_mapping(series) for sid, series in prices_raw.items()
+        sid: SortedPriceSeries.from_mapping(series) for sid, series in eligible_raw.items()
     }
 
     split_factors = load_split_factors(session, security_ids)
@@ -1565,13 +1599,21 @@ def _synthesized_share_transfer_entries(
             continue
 
         price_candidates: list[tuple[date, int, Decimal]] = []
-        for security_id in {component.security_id for component in group}:
-            sorted_series = prices.get(security_id)
-            if sorted_series is None:
-                continue
-            entry = sorted_series.last_known_entry_on_or_before(flow_date)
-            if entry is not None and (flow_date - entry[0]).days <= 14:
-                price_candidates.append((entry[0], security_id, entry[1]))
+        direct_sids = {component.security_id for component in group}
+        ticker_sids = sibling_sids.get(security_key, set())
+        for sid_pool, series_map in (
+            (direct_sids, prices),
+            (ticker_sids, prices),
+        ):
+            for security_id in sid_pool:
+                sorted_series = series_map.get(security_id)
+                if sorted_series is None:
+                    continue
+                entry = sorted_series.last_known_entry_on_or_before(flow_date)
+                if entry is not None and (flow_date - entry[0]).days <= 14:
+                    price_candidates.append((entry[0], security_id, entry[1]))
+            if price_candidates:
+                break
         if not price_candidates:
             component_ids = tuple(sorted(component.transaction_id for component in group))
             issues.append(

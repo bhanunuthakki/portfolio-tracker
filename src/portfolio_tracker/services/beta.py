@@ -64,7 +64,7 @@ _DEFAULT_RISK_FREE_ANNUAL = 0.04
 
 class BetaResult(BaseModel):
     methodology: Literal["risk.beta_drawdown"]
-    methodology_version: Literal["3"]
+    methodology_version: Literal["4"]
     calculation_status: Literal["available", "unavailable"]
     calculation_reason_codes: list[str]
     benchmark: str
@@ -273,7 +273,7 @@ def compute_beta(
 
     return BetaResult(
         methodology="risk.beta_drawdown",
-        methodology_version="3",
+        methodology_version="4",
         calculation_status="available",
         calculation_reason_codes=[],
         benchmark=benchmark_symbol,
@@ -310,7 +310,7 @@ def _empty_result(
 ) -> BetaResult:
     return BetaResult(
         methodology="risk.beta_drawdown",
-        methodology_version="3",
+        methodology_version="4",
         calculation_status="unavailable",
         calculation_reason_codes=sorted(set(reason_codes)),
         benchmark=benchmark,

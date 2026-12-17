@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +30,7 @@ from portfolio_tracker.models import (
     CashFlowSourceAttestationEventLink,
     CashFlowSourceEvent,
     CashFlowSourceGap,
+    CashFlowSourceGapReason,
 )
 from portfolio_tracker.schemas import (
     CashFlowAccountSourceCoverageOut,
@@ -409,6 +411,15 @@ def _validation_reason_codes(
     return tuple(sorted(reasons))
 
 
+def _gap_precedes_opening(gap: CashFlowSourceGap, opened: date | None) -> bool:
+    """A missing-provider-history gap that ends the day before the account opened."""
+    return (
+        opened is not None
+        and gap.reason_code == CashFlowSourceGapReason.PROVIDER_HISTORY_UNAVAILABLE.value
+        and gap.gap_end + timedelta(days=1) == opened
+    )
+
+
 def _unresolved_classification_gap_is_closed(
     gap: CashFlowSourceGap,
     events: tuple[CashFlowSourceEvent, ...],
@@ -461,6 +472,7 @@ def assess_cashflow_source_coverage(
     end_date: date,
     *,
     account_ids: frozenset[int],
+    opened_on: Mapping[int, date] | None = None,
 ) -> CashFlowSourceCoverageAssessment:
     """Assess approved evidence coverage for every account in a return window.
 
@@ -468,7 +480,14 @@ def assess_cashflow_source_coverage(
     contribute coverage. Invalid attestations also fail closed. Multiple
     current approved attestations may combine to cover one account; an
     explicit gap may be covered by another independent attestation.
+
+    ``opened_on`` maps an account to its first recorded transaction when the
+    caller proved the account was empty before it (its walk-back closes there).
+    A ``provider_history_unavailable`` gap that ends directly before that
+    transaction is then covered: the account had no history to miss. Stored
+    attestations and gaps are not changed.
     """
+    opened = opened_on or {}
     required_start = start_date + timedelta(days=1)
     if required_start > end_date or not account_ids:
         return CashFlowSourceCoverageAssessment(
@@ -714,7 +733,8 @@ def assess_cashflow_source_coverage(
         gap_ranges = tuple(
             (gap.gap_start, gap.gap_end)
             for gap in raw_gaps
-            if not _unresolved_classification_gap_is_closed(
+            if not _gap_precedes_opening(gap, opened.get(row.account_id))
+            and not _unresolved_classification_gap_is_closed(
                 gap,
                 raw_events,
                 current_decision_view,

@@ -369,7 +369,7 @@ def build_cash_flows_page(
         last = page[-1]
         next_cursor = _encode_cursor(last.date.isoformat(), last.flow_id)
     structural_is_complete = not ledger.issues
-    is_complete = structural_is_complete and source_coverage.is_complete
+    is_complete = structural_is_complete
     return CashFlowsV1Result(
         meta=meta,
         start_date=start,

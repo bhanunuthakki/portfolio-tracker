@@ -722,7 +722,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "3",
+            "const": "4",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -2293,7 +2293,7 @@
             "type": "string"
           },
           "methodology_version": {
-            "const": "3",
+            "const": "4",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -3768,6 +3768,51 @@
         "title": "PerformancePoint",
         "type": "object"
       },
+      "PerformanceRebuiltAccount": {
+        "description": "One account whose boundary value came from carry, rebuild, or statement.",
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "integer"
+          },
+          "boundary": {
+            "enum": [
+              "opening",
+              "ending"
+            ],
+            "title": "Boundary",
+            "type": "string"
+          },
+          "error_usd": {
+            "default": "0",
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Error Usd",
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "carried",
+              "rebuilt",
+              "statement"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "value": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "boundary",
+          "method",
+          "value"
+        ],
+        "title": "PerformanceRebuiltAccount",
+        "type": "object"
+      },
       "PerformanceSeries": {
         "properties": {
           "backfill_start_unreliable": {
@@ -3844,13 +3889,31 @@
               }
             ]
           },
+          "error_pct_of_assets": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Pct Of Assets"
+          },
+          "error_usd": {
+            "default": "0",
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Error Usd",
+            "type": "string"
+          },
           "methodology": {
             "const": "performance.modified_dietz",
             "title": "Methodology",
             "type": "string"
           },
           "methodology_version": {
-            "const": "3",
+            "const": "4",
             "title": "Methodology Version",
             "type": "string"
           },
@@ -3865,6 +3928,13 @@
               }
             ],
             "title": "Net External Cashflow In"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
           },
           "opening_valuation_observation_keys": {
             "items": {
@@ -3894,6 +3964,13 @@
               "$ref": "#/components/schemas/PerformancePoint"
             },
             "title": "Points",
+            "type": "array"
+          },
+          "rebuilt_accounts": {
+            "items": {
+              "$ref": "#/components/schemas/PerformanceRebuiltAccount"
+            },
+            "title": "Rebuilt Accounts",
             "type": "array"
           },
           "reconstruction_certification": {
@@ -4170,7 +4247,6 @@
         "type": "object"
       },
       "PositionAlphaExclusion": {
-        "description": "A position left out of the whole calculation, with its footnote.",
         "properties": {
           "name": {
             "anyOf": [
@@ -4228,6 +4304,24 @@
             "title": "End Date",
             "type": "string"
           },
+          "error_pct_of_assets": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Pct Of Assets"
+          },
+          "error_usd": {
+            "default": "0",
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Error Usd",
+            "type": "string"
+          },
           "excluded_positions": {
             "default": [],
             "items": {
@@ -4253,6 +4347,13 @@
             "const": "4",
             "title": "Methodology Version",
             "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
           },
           "rows": {
             "items": {
@@ -4536,7 +4637,6 @@
         "type": "object"
       },
       "PositionAlphaTimePoint": {
-        "description": "One day on the dashboard chart.\n\n`portfolio_value` is the aggregate position dollar value at day d.\nThe benchmark `*_counterfactual_value` fields apply the same starting-\ncapital + dollar-matched-cashflow methodology to each benchmark.\n\n`position_cashflow` is the net $ that moved INTO active positions on\nday d (buys minus sells). Used by the risk-metrics regression to\nsubtract trade-driven V changes from daily returns so the regression\ncaptures only market-driven moves.",
         "properties": {
           "date": {
             "format": "date",
@@ -4867,7 +4967,6 @@
         "type": "object"
       },
       "PositionMatchedReturns": {
-        "description": "Invested-position price/trade returns on the position-alpha basis.\n\nThese figures exclude cash-equivalent positions and do not add cash\ndividends, interest, or account fees. Position prices and quantities share\na split-normalized basis; benchmark legs use non-dividend-adjusted closes.\nCallers must not present this as whole-account total return.",
         "properties": {
           "alpha_vs_policy_pct": {
             "anyOf": [

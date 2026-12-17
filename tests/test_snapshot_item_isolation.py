@@ -273,22 +273,15 @@ def test_readers_do_not_present_a_partial_day_as_the_whole_book(book):
     with book.factory() as session:
         series = compute_performance_series(session, YESTERDAY_CLOSE, TODAY_CLOSE)
         assert series.calculation_status == "unavailable"
-        assert "partial_snapshot_end_date" in series.calculation_reason_codes
-        assert [(p.date, p.portfolio_value) for p in series.points] == [
-            (YESTERDAY_CLOSE, Decimal(300))
-        ]
+        assert "error_budget_exceeded" in series.calculation_reason_codes
+        assert any("Account #2" in note for note in series.notes)
 
-        # Without the gate, the missing position reads as a 100 loss.
+        # Without the error budget, the missing account reads as a 100 loss.
         alpha = compute_position_alpha(session, YESTERDAY_CLOSE, TODAY_CLOSE)
         assert alpha.calculation_status == "unavailable"
-        assert alpha.calculation_reason_codes == ["partial_snapshot_end_date"]
+        assert alpha.calculation_reason_codes == ["error_budget_exceeded"]
+        assert any("Account #2" in note for note in alpha.notes)
         assert alpha.total_actual_pl is None
-        assert (
-            compute_position_alpha(
-                session, YESTERDAY_CLOSE - timedelta(days=1), YESTERDAY_CLOSE
-            ).calculation_reason_codes
-            != alpha.calculation_reason_codes
-        )
 
         assert _marked_incomplete(_positioning_notes(session))
         assert _marked_incomplete(build_positions(session).notes)

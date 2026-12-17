@@ -152,24 +152,22 @@ def performance_meta(
     today: date | None = None,
     generated_at: datetime | None = None,
 ) -> V1Meta:
-    warnings = (
-        [
+    warnings: list[V1Warning] = []
+    if series is not None and series.calculation_status == "unavailable":
+        detail = (
+            "; ".join(series.notes) if series.notes else ", ".join(series.calculation_reason_codes)
+        )
+        warnings.append(
             V1Warning(
                 code=W_CALCULATION_UNAVAILABLE,
-                message=(
-                    "Whole-portfolio performance is unavailable: "
-                    + ", ".join(series.calculation_reason_codes)
-                ),
+                message=f"Whole-portfolio performance is unavailable: {detail}",
                 scope="performance",
             )
-        ]
-        if series is not None and series.calculation_status == "unavailable"
-        else []
-    )
+        )
     return _analytics_meta(
         session,
         methodology="performance.modified_dietz",
-        methodology_version="3",
+        methodology_version="4",
         links={
             "position_performance": "/api/v1/analytics/position-performance",
             "risk": "/api/v1/analytics/risk",
@@ -248,20 +246,18 @@ def position_performance_meta(
     today: date | None = None,
     generated_at: datetime | None = None,
 ) -> V1Meta:
-    warnings = (
-        [
+    warnings: list[V1Warning] = []
+    if result is not None and result.calculation_status == "unavailable":
+        detail = (
+            "; ".join(result.notes) if result.notes else ", ".join(result.calculation_reason_codes)
+        )
+        warnings.append(
             V1Warning(
                 code=W_CALCULATION_UNAVAILABLE,
-                message=(
-                    "Position performance is unavailable: "
-                    + ", ".join(result.calculation_reason_codes)
-                ),
+                message=f"Position performance is unavailable: {detail}",
                 scope="position_performance",
             )
-        ]
-        if result is not None and result.calculation_status == "unavailable"
-        else []
-    )
+        )
     return _analytics_meta(
         session,
         methodology="position_alpha.split_normalized_price_trade_modified_dietz",
@@ -306,7 +302,7 @@ def risk_meta(
     return _analytics_meta(
         session,
         methodology="risk.beta_drawdown",
-        methodology_version="3",
+        methodology_version="4",
         links={
             "performance": "/api/v1/analytics/performance",
             "positioning": "/api/v1/analytics/positioning",

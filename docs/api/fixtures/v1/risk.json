@@ -13,7 +13,7 @@
     "end_date": "2026-07-22",
     "information_ratio": -1.0039920318408906,
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "3",
+    "methodology_version": "4",
     "notes": [
       "Risk-free rate defaulted to 4.0%/yr \u2014 no 13-week T-bill (^IRX) data for the window; run jobs.benchmarks."
     ],
@@ -27,20 +27,20 @@
     "tracking_error_annualized": 0.03368231332627504
   },
   "drawdown": {
-    "annualized_return_pct": "4.50",
+    "annualized_return_pct": "4.35",
     "calculation_reason_codes": [],
     "calculation_status": "available",
-    "calmar": null,
-    "current_drawdown_pct": "0.00",
-    "days_to_recovery": 1,
+    "calmar": "61.8233",
+    "current_drawdown_pct": "-0.07",
+    "days_to_recovery": null,
     "end_date": "2026-07-22",
-    "max_drawdown_pct": "0.00",
+    "max_drawdown_pct": "-0.07",
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "3",
-    "peak_date": "2025-07-23",
-    "recovery_date": "2025-07-24",
+    "methodology_version": "4",
+    "peak_date": "2026-07-15",
+    "recovery_date": null,
     "start_date": "2025-07-23",
-    "trough_date": "2025-07-23",
+    "trough_date": "2026-07-17",
     "underwater": [
       {
         "date": "2025-07-23",
@@ -1480,27 +1480,27 @@
       },
       {
         "date": "2026-07-17",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       },
       {
         "date": "2026-07-18",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       },
       {
         "date": "2026-07-19",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       },
       {
         "date": "2026-07-20",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       },
       {
         "date": "2026-07-21",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       },
       {
         "date": "2026-07-22",
-        "drawdown_pct": "0.00"
+        "drawdown_pct": "-0.07"
       }
     ]
   },
@@ -1527,7 +1527,7 @@
       "positioning": "/api/v1/analytics/positioning"
     },
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "3",
+    "methodology_version": "4",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",

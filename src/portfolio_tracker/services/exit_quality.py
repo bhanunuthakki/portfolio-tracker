@@ -33,13 +33,13 @@ from portfolio_tracker.models import (
     InvestmentTransactionType,
     Security,
 )
+from portfolio_tracker.services.account_ledger import build_account_ledger
 from portfolio_tracker.services.active_items import active_account_ids
 from portfolio_tracker.services.position_alpha import (
     _CASH_EQUIV_TICKERS,  # pyright: ignore[reportPrivateUsage]
-    _benchmark_closes_with_lookback,  # pyright: ignore[reportPrivateUsage]
+    _benchmarks_closes_with_lookback,  # pyright: ignore[reportPrivateUsage]
     _last_known_price,  # pyright: ignore[reportPrivateUsage]
     _price_per_ticker_at_date,  # pyright: ignore[reportPrivateUsage]
-    _qty_per_ticker_at_date,  # pyright: ignore[reportPrivateUsage]
 )
 from portfolio_tracker.services.splits import load_split_factors
 
@@ -120,9 +120,13 @@ def compute_exit_quality(session: Session, start_date: date, end_date: date) -> 
 
     tickers = list(by_ticker.keys())
     price_now = _price_per_ticker_at_date(session, tickers, end_date)
-    spy_closes = _benchmark_closes_with_lookback(session, "SPY", start_date, end_date)
+    spy_closes = _benchmarks_closes_with_lookback(session, {"SPY"}, start_date, end_date).get(
+        "SPY", {}
+    )
     spy_today = _last_known_price(spy_closes, end_date)
-    qty_at_end = _qty_per_ticker_at_date(session, end_date, accts)
+    qty_at_end, _ = build_account_ledger(
+        session, end_date, end_date, account_ids=accts
+    ).daily_positions(end_date)
     sids = {sid for sells in by_ticker.values() for _, _, _, sid in sells}
     factors = load_split_factors(session, sids)
 
@@ -157,7 +161,7 @@ def compute_exit_quality(session: Session, start_date: date, end_date: date) -> 
                 regret_vs_hold=(value_if_held - sold_proceeds).quantize(Decimal("0.01")),
                 spy_value_if_reinvested=spy_value.quantize(Decimal("0.01")),
                 exit_alpha_vs_spy=(spy_value - value_if_held).quantize(Decimal("0.01")),
-                still_held=qty_at_end.get(t_up, Decimal(0)) != 0,
+                still_held=qty_at_end.get(t_up, Decimal(0)) > 0,
                 incomplete=pnow is None,
             )
         )

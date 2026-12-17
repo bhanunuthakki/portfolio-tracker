@@ -37,8 +37,13 @@ from portfolio_tracker.models import (
     TickerOverride,
 )
 from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+from portfolio_tracker.services.account_ledger import (
+    assess_portfolio_window,
+    transaction_quantity_delta,
+)
 from portfolio_tracker.services.account_tax import contradicted_tax_choices
 from portfolio_tracker.services.active_items import active_account_ids
+from portfolio_tracker.services.external_flow_ledger import superseded_share_transfer_ids
 from portfolio_tracker.services.market_day import snapshot_market_days
 from portfolio_tracker.services.option_contracts import option_from_occ
 from portfolio_tracker.services.option_direction import Verdict, examine_option_rows
@@ -49,9 +54,6 @@ from portfolio_tracker.services.owner_rulings import (
 from portfolio_tracker.services.performance import (
     _ABNORMAL_DAILY_RETURN,  # pyright: ignore[reportPrivateUsage]
     _daily_external_cashflows,  # pyright: ignore[reportPrivateUsage]
-    _daily_portfolio_value,  # pyright: ignore[reportPrivateUsage]
-    superseded_share_transfer_ids,
-    transaction_quantity_delta,
 )
 from portfolio_tracker.services.provider_withdrawals import latest_withdrawn_record_ids
 from portfolio_tracker.services.splits import load_split_factors
@@ -362,7 +364,7 @@ def _find_anomalous_backfill_days(session: Session, end_date: date) -> list[Data
     window can be pinned for reproducible reports.
     """
     start_date = end_date - timedelta(days=730)
-    daily_value = _daily_portfolio_value(session, start_date, end_date)
+    daily_value = assess_portfolio_window(session, start_date, end_date).daily_values
     if len(daily_value) < 2:
         return []
     daily_cf = _daily_external_cashflows(session, start_date, end_date)
@@ -530,13 +532,6 @@ def _latest_position_fingerprints(
                 ((ticker or f"security:{security_id}").strip().upper(), f"{Decimal(quantity):.6f}")
             )
     return {aid: frozenset(items) for aid, items in grouped.items()}
-
-
-def _latest_position_fingerprint(  # pyright: ignore[reportUnusedFunction]
-    session: Session, account_id: int
-) -> frozenset[tuple[str, str]]:
-    """Non-zero positions on the account's latest snapshot, as (security, quantity)."""
-    return _latest_position_fingerprints(session, [account_id]).get(account_id, frozenset())
 
 
 def _find_overlapping_broker_connections(

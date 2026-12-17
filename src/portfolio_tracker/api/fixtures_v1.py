@@ -243,11 +243,12 @@ def _seed(
         qty: str = "0",
         price: str | None = None,
         fees: str | None = None,
+        account: Account | None = None,
     ) -> None:
         session.add(
             InvestmentTransaction(
                 plaid_investment_transaction_id=txid,
-                account_id=brokerage.account_id,
+                account_id=(account or brokerage).account_id,
                 security_id=security.security_id if security is not None else None,
                 date=d,
                 name=name,
@@ -262,6 +263,19 @@ def _seed(
         )
 
     tx("fx-t4", holdings_date, "cash", "deposit", "1000", "ACH deposit")
+    # Each account's recorded history starts before the one-year analytics
+    # window, so a rebuilt opening stays inside recorded activity.
+    history_start = FIXTURE_TODAY - timedelta(days=400)
+    for index, account in enumerate((roth, hsa, brokerage)):
+        tx(
+            f"fx-t0-{index}",
+            history_start,
+            "cash",
+            "deposit",
+            "100",
+            "Opening deposit",
+            account=account,
+        )
     tx("fx-t3", holdings_date - timedelta(days=3), "cash", "withdrawal", "250", "ACH withdrawal")
     tx(
         "fx-t2",

@@ -363,7 +363,7 @@ def test_analytics_wrappers_enveloped(client, session):
     _seed(session)
     perf = client.get("/api/v1/analytics/performance").json()
     assert perf["meta"]["methodology"] == "performance.modified_dietz"
-    assert perf["meta"]["methodology_version"] == "3"
+    assert perf["meta"]["methodology_version"] == "4"
     assert perf["series"]["methodology"] == perf["meta"]["methodology"]
     assert perf["series"]["methodology_version"] == perf["meta"]["methodology_version"]
     assert perf["meta"]["as_of"] == _FRESH.isoformat()  # holdings date, not query end
@@ -379,7 +379,7 @@ def test_analytics_wrappers_enveloped(client, session):
 
     risk = client.get("/api/v1/analytics/risk").json()
     assert risk["meta"]["methodology"] == "risk.beta_drawdown"
-    assert risk["meta"]["methodology_version"] == "3"
+    assert risk["meta"]["methodology_version"] == "4"
     assert "beta" in risk and "drawdown" in risk
     for raw_result in (risk["beta"], risk["drawdown"]):
         assert raw_result["methodology"] == risk["meta"]["methodology"]
@@ -404,7 +404,7 @@ def test_risk_split_resources_match_the_combined_read(client, session):
     for payload in (beta_only, drawdown_only):
         assert payload["meta"]["schema_version"] == "1.4.0"
         assert payload["meta"]["methodology"] == "risk.beta_drawdown"
-        assert payload["meta"]["methodology_version"] == "3"
+        assert payload["meta"]["methodology_version"] == "4"
     # Each half returns only its own half — that is the point of the split.
     assert "drawdown" not in beta_only
     assert "beta" not in drawdown_only
@@ -418,14 +418,14 @@ def test_analytics_results_embed_methodology_markers(client, session):
     }
     # path -> (result key inside the v1 envelope, methodology, version)
     expected = {
-        "/api/v1/analytics/performance": ("series", "performance.modified_dietz", "3"),
+        "/api/v1/analytics/performance": ("series", "performance.modified_dietz", "4"),
         "/api/v1/analytics/position-performance": (
             "result",
             "position_alpha.split_normalized_price_trade_modified_dietz",
             "4",
         ),
-        "/api/v1/analytics/beta": ("beta", "risk.beta_drawdown", "3"),
-        "/api/v1/analytics/drawdown": ("drawdown", "risk.beta_drawdown", "3"),
+        "/api/v1/analytics/beta": ("beta", "risk.beta_drawdown", "4"),
+        "/api/v1/analytics/drawdown": ("drawdown", "risk.beta_drawdown", "4"),
     }
 
     for path, (key, methodology, version) in expected.items():

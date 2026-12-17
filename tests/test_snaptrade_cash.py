@@ -16,7 +16,7 @@ from factories import holding, label_carrying, morning_capture, transaction
 from factories import yfinance_split_adjusted_price as price
 
 from portfolio_tracker.models import Account, AccountValuationSourceKind, Item, Security
-from portfolio_tracker.services import performance as performance_service
+from portfolio_tracker.services.account_ledger import build_account_ledger
 from portfolio_tracker.services.account_valuations import (
     NewAccountValuationObservation,
     record_account_valuation_observation,
@@ -89,9 +89,14 @@ def _prices(session, security: Security, closes: dict[date, int]) -> None:
 
 
 def _values(session, *accounts: Account) -> dict[date, Decimal]:
-    return performance_service._forward_values_from_snapshots(  # pyright: ignore[reportPrivateUsage]
-        session, START, END, account_ids=frozenset(a.account_id for a in accounts)
-    )
+    accts = frozenset(a.account_id for a in accounts)
+    ledger = build_account_ledger(session, START, END, account_ids=accts)
+    out: dict[date, Decimal] = {}
+    for day in (START, END):
+        days = [ledger.day(aid, day) for aid in accts]
+        if all(d is not None and d.method == "snapshot" and not d.unbounded for d in days):
+            out[day] = sum((d.value for d in days if d is not None), Decimal(0))
+    return out
 
 
 def test_a_sale_with_the_cash_left_idle_is_not_a_loss(session) -> None:
@@ -212,9 +217,11 @@ def test_a_snaptrade_day_without_an_observation_is_not_complete(session) -> None
     accounts = frozenset({account.account_id})
 
     assert _values(session, account) == {START: Decimal(1200)}
-    assert performance_service.partial_snapshot_dates(
-        session, {START, END}, account_ids=accounts
-    ) == {END: accounts}
+    ledger = build_account_ledger(session, START, END, account_ids=accounts)
+    end_day = ledger.day(account.account_id, END)
+    assert end_day is not None
+    assert end_day.method == "carried"
+    assert end_day.value == Decimal(1200)
 
 
 def test_a_snaptrade_account_holding_only_cash_is_reported_at_its_cash(session) -> None:
@@ -227,8 +234,14 @@ def test_a_snaptrade_account_holding_only_cash_is_reported_at_its_cash(session) 
     _capture(session, held, morning_capture(END), total=3000, cash=100)
     session.commit()
 
+    # A SnapTrade account with holdings rows missing reports a total-only observation
+    # when it has no holding snapshots, so cash_only alone is 5000 on both days.
     assert _values(session, cash_only) == {START: Decimal(5000), END: Decimal(5000)}
-    assert _values(session, cash_only, held) == {}
+    held_ledger = build_account_ledger(
+        session, START, END, account_ids=frozenset({cash_only.account_id, held.account_id})
+    )
+    assert held_ledger.day(held.account_id, START) is not None
+    assert held_ledger.day(held.account_id, START).method == "rebuilt"
 
 
 def test_cash_comes_from_the_capture_that_wrote_the_label(session) -> None:
@@ -305,12 +318,12 @@ def test_the_reconstruction_anchor_uses_snaptrade_cash(session) -> None:
     _capture(session, account, morning_capture(START), total=1500, cash=500)
     session.commit()
 
-    values = performance_service._backfill_values_from_transactions(  # pyright: ignore[reportPrivateUsage]
+    ledger = build_account_ledger(
         session, before, before, account_ids=frozenset({account.account_id})
     )
 
     # Sunday: 5 shares x 100 + 500 + the 500 not yet spent.
-    assert values == {before: Decimal(1500)}
+    assert ledger.portfolio_value(before) == Decimal(1500)
 
 
 def test_weekly_marked_positions_use_snaptrade_cash(session) -> None:

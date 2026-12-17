@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from decimal import Decimal
 
-from factories import holding, transaction, yfinance_split_adjusted_price
+from factories import holding, label_carrying, transaction, yfinance_split_adjusted_price
 
 from portfolio_tracker.models import (
     Account,
@@ -63,7 +63,7 @@ def _seed(session) -> None:
         current += timedelta(days=7)
 
     def snap(sec: Security, d: date, value: str) -> HoldingSnapshot:
-        return holding(acct, sec, d, 10, institution_value=value)
+        return holding(acct, sec, label_carrying(d), 10, institution_value=value)
 
     # NVDA 1000 -> 1300 (+30%); JPM 1000 -> 1050 (+5%).
     session.add_all(
@@ -183,7 +183,7 @@ def test_brinson_propagates_unmatched_share_movement_unavailable(client, session
     ]
 
     assert data["calculation_status"] == "unavailable"
-    assert "share_movement_unmatched" in data["calculation_reason_codes"]
+    assert "error_budget_exceeded" in data["calculation_reason_codes"]
     assert data["portfolio_return_pct"] is None
     assert data["total_active_return_pct"] is None
     assert data["sectors"] == []

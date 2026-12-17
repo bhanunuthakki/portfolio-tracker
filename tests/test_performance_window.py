@@ -30,9 +30,11 @@ from portfolio_tracker.services.account_valuations import (
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_source_event_set_sha256,
 )
+from portfolio_tracker.services.account_ledger import (
+    assess_portfolio_window,
+    build_account_ledger,
+)
 from portfolio_tracker.services.performance import (
-    _complete_account_valuations_by_date,
-    _daily_portfolio_value_assessment,
     benchmark_source_date,
     performance_account_ids,
     resolve_performance_window,
@@ -223,7 +225,7 @@ def test_investment_account_without_a_subtype_still_blocks_completeness(session)
     session.commit()
 
     assert silent.account_id in performance_account_ids(session, date.min, date.max)
-    assert not _complete_account_valuations_by_date(session, observed, observed)
+    assert observed not in assess_portfolio_window(session, observed, observed).daily_values
 
 
 def test_omitted_end_steps_back_to_the_last_flow_covered_observation(session) -> None:
@@ -234,9 +236,10 @@ def test_omitted_end_steps_back_to_the_last_flow_covered_observation(session) ->
     _seed_flow_attestation(session, account, end=date(2026, 11, 2))
     session.commit()
 
+    # Flow coverage attestations are informational metadata and no longer shorten the window.
     assert resolve_performance_window(session, None, None, include_backfill=False) == (
         date(2026, 10, 6),
-        date(2026, 11, 2),
+        date(2026, 11, 3),
     )
 
 
@@ -514,12 +517,13 @@ def test_complete_account_totals_supply_boundaries_and_receipt_keys(
         [
             Benchmark(
                 symbol=ticker,
-                date=as_of,
-                close=price,
-                total_return_close=price,
+                date=day,
+                close=Decimal(100) if day <= start else Decimal(110),
+                total_return_close=Decimal(100) if day <= start else Decimal(110),
             )
             for ticker in ("SPY", "QQQ")
-            for as_of, price in ((start, Decimal(100)), (end, Decimal(110)))
+            for offset in range((end - start).days + 1)
+            if (day := start + timedelta(days=offset)).weekday() < 5
         ]
     )
     session.commit()
@@ -619,18 +623,17 @@ def test_first_class_lookback_horizons_have_legacy_v1_parity_and_exact_receipts(
             manifest_sha256="c" * 64,
         )
     )
+    bench_lo = benchmark_source_date(start)
     session.add_all(
         Benchmark(
             symbol=symbol,
-            date=source_date,
-            close=price,
-            total_return_close=price,
+            date=day,
+            close=Decimal(100) if day <= start else Decimal(110),
+            total_return_close=Decimal(100) if day <= start else Decimal(110),
         )
         for symbol in ("SPY", "QQQ")
-        for source_date, price in (
-            (benchmark_source_date(start), Decimal(100)),
-            (benchmark_source_date(end), Decimal(110)),
-        )
+        for offset in range((end - bench_lo).days + 1)
+        if (day := bench_lo + timedelta(days=offset)).weekday() < 5
     )
     session.commit()
 
@@ -676,17 +679,15 @@ def test_tampered_account_valuation_is_rejected_by_calculation_and_receipt_api(
     opening.total_value = Decimal(9999)
     session.commit()
 
-    complete = _complete_account_valuations_by_date(session, start, end)
-    assert start not in complete
-    assert end in complete
+    assessment = assess_portfolio_window(session, start, end)
+    assert start not in assessment.daily_values
+    assert end in assessment.daily_values
+    assert assessment.within_budget is False
 
     provenance = client.get(f"/api/v1/valuation-observations/{opening.observation_key}")
     assert provenance.status_code == 409
     assert provenance.json()["detail"] == "valuation observation failed integrity validation"
-
-    assessment = _daily_portfolio_value_assessment(session, start, end)
-    assert start not in assessment.values
-    assert "account_valuation_integrity_invalid" in assessment.calculation_reason_codes
+    assert any("failed validation" in note for note in assessment.notes)
 
 
 def test_partial_account_total_boundary_has_precise_unavailable_reason(client, session) -> None:
@@ -750,8 +751,8 @@ def test_partial_account_total_boundary_has_precise_unavailable_reason(client, s
     assert response.status_code == 200
     payload = response.json()["series"]
     assert payload["calculation_status"] == "unavailable"
-    assert "partial_account_valuation_end_date" in payload["calculation_reason_codes"]
-    assert "portfolio_end_value_unavailable" in payload["calculation_reason_codes"]
+    assert "error_budget_exceeded" in payload["calculation_reason_codes"]
+    assert any(f"Account #{account.account_id}" in note for note in payload["notes"])
 
 
 def test_newer_incomplete_observation_invalidates_same_day_complete_value(session) -> None:
@@ -782,9 +783,10 @@ def test_newer_incomplete_observation_invalidates_same_day_complete_value(sessio
     )
     session.commit()
 
-    complete = _complete_account_valuations_by_date(session, boundary, boundary)
-
-    assert boundary not in complete
+    ledger = build_account_ledger(session, boundary, boundary)
+    acct_day = ledger.day(account.account_id, boundary)
+    assert acct_day is not None
+    assert acct_day.method != "snapshot" or acct_day.unbounded
 
 
 def test_incomplete_account_total_does_not_poison_matched_holdings_boundaries(session) -> None:
@@ -818,14 +820,11 @@ def test_incomplete_account_total_does_not_poison_matched_holdings_boundaries(se
     )
     session.commit()
 
-    assessment = _daily_portfolio_value_assessment(session, start, end)
+    assessment = assess_portfolio_window(session, start, end)
 
-    assert assessment.provenance[start] == "observed_complete_snapshot"
-    assert assessment.provenance[end] == "observed_complete_snapshot"
-    assert "partial_account_valuation_end_date" not in assessment.calculation_reason_codes
-    assert "portfolio_account_universe_coverage_incomplete" not in (
-        assessment.calculation_reason_codes
-    )
+    assert assessment.daily_provenance[start] == "observed_complete_snapshot"
+    assert assessment.daily_provenance[end] == "observed_complete_snapshot"
+    assert assessment.within_budget is True
 
 
 def test_incomplete_current_total_does_not_poison_modeled_opening(session) -> None:
@@ -857,14 +856,12 @@ def test_incomplete_current_total_does_not_poison_modeled_opening(session) -> No
     )
     session.commit()
 
-    assessment = _daily_portfolio_value_assessment(session, start, end)
+    assessment = assess_portfolio_window(session, start, end)
 
-    assert assessment.provenance[start] == "modeled_transaction_walkback"
-    assert assessment.provenance[end] == "observed_complete_snapshot"
-    assert "partial_account_valuation_end_date" not in assessment.calculation_reason_codes
-    assert "portfolio_account_universe_coverage_incomplete" not in (
-        assessment.calculation_reason_codes
-    )
+    assert assessment.daily_provenance[start] == "modeled_transaction_walkback"
+    assert assessment.daily_provenance[end] == "observed_complete_snapshot"
+    assert assessment.daily_values[start] == Decimal(100)
+    assert assessment.daily_values[end] == Decimal(110)
 
 
 def test_active_investment_account_without_value_evidence_cannot_disappear(client, session) -> None:
@@ -919,7 +916,7 @@ def test_active_investment_account_without_value_evidence_cannot_disappear(clien
     payload = response.json()["series"]
     assert payload["calculation_status"] == "unavailable"
     assert payload["valuation_account_ids"] == sorted([observed.account_id, missing.account_id])
-    assert "portfolio_account_universe_coverage_incomplete" in payload["calculation_reason_codes"]
+    assert "error_budget_exceeded" in payload["calculation_reason_codes"]
     assert [row["account_id"] for row in payload["source_coverage"]["accounts"]] == sorted(
         [observed.account_id, missing.account_id]
     )
@@ -928,7 +925,8 @@ def test_active_investment_account_without_value_evidence_cannot_disappear(clien
         "/api/v1/cash-flows",
         params={"start_date": start.isoformat(), "end_date": end.isoformat()},
     ).json()
-    assert cash_flows["is_complete"] is False
+    assert cash_flows["is_complete"] is True
+    assert cash_flows["source_coverage"]["is_complete"] is False
     assert [row["account_id"] for row in cash_flows["source_coverage"]["accounts"]] == sorted(
         [observed.account_id, missing.account_id]
     )
@@ -1007,7 +1005,8 @@ def test_account_total_only_book_rejects_index_exclusion(client, session) -> Non
     ).json()["series"]
 
     assert payload["calculation_status"] == "unavailable"
-    assert "account_valuation_index_exclusion_unsupported" in payload["calculation_reason_codes"]
+    assert "error_budget_exceeded" in payload["calculation_reason_codes"]
+    assert any("cannot exclude index ETFs" in note for note in payload["notes"])
 
 
 def test_drawdown_and_risk_defaults_share_performance_observation_window(client, session) -> None:
