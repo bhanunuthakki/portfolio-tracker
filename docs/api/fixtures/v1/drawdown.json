@@ -1,6 +1,6 @@
 {
   "drawdown": {
-    "annualized_return_pct": "18.04",
+    "annualized_return_pct": "4.50",
     "calculation_reason_codes": [],
     "calculation_status": "available",
     "calmar": null,
@@ -9,7 +9,7 @@
     "end_date": "2026-07-22",
     "max_drawdown_pct": "0.00",
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "peak_date": "2025-07-23",
     "recovery_date": "2025-07-24",
     "start_date": "2025-07-23",
@@ -1500,7 +1500,7 @@
       "positioning": "/api/v1/analytics/positioning"
     },
     "methodology": "risk.beta_drawdown",
-    "methodology_version": "2",
+    "methodology_version": "3",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",

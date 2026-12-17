@@ -41,7 +41,7 @@
       "origin": "broker",
       "quantity": "100.0000000000",
       "security_id": 1,
-      "snapshot_date": "2026-07-22",
+      "snapshot_date": "2026-07-23",
       "ticker": "AAAA"
     },
     {
@@ -53,7 +53,7 @@
       "origin": "broker",
       "quantity": "10.0000000000",
       "security_id": 1,
-      "snapshot_date": "2026-07-22",
+      "snapshot_date": "2026-07-23",
       "ticker": "AAAA"
     },
     {
@@ -65,7 +65,7 @@
       "origin": "broker",
       "quantity": "50.0000000000",
       "security_id": 2,
-      "snapshot_date": "2026-07-22",
+      "snapshot_date": "2026-07-23",
       "ticker": "BBBB"
     },
     {
@@ -77,7 +77,7 @@
       "origin": "broker",
       "quantity": "1000.0000000000",
       "security_id": 3,
-      "snapshot_date": "2026-07-22",
+      "snapshot_date": "2026-07-23",
       "ticker": "CCCC"
     }
   ],

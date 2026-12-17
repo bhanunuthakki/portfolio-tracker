@@ -170,13 +170,19 @@ def sync(
     try:
         return sync_with_transaction_correction_approvals(session, profile, lookback_days)
     except ProviderTransactionConflictError as exc:
+        # Without a plan nothing committed. With one, only that account is unattested.
         session.rollback()
         plan = exc.correction_plan
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             detail={
                 "code": "PROVIDER_TRANSACTION_CONFLICT",
-                "message": "Transaction evidence changed. The sync was rolled back.",
+                "message": (
+                    "Transaction evidence changed. The stored transaction was kept and its "
+                    "account was not attested; the rest of the sync was saved."
+                    if plan is not None
+                    else "Transaction evidence changed. The sync was rolled back."
+                ),
                 "account_id": plan.account_id if plan is not None else None,
                 "conflicting_transaction_count": len(plan.corrections)
                 if plan is not None
@@ -262,6 +268,7 @@ def sync_with_transaction_correction_approvals(
     holdings_written = 0
     transactions_written = 0
     descriptions_preserved = 0
+    conflicts: list[ProviderTransactionConflictError] = []
 
     for auth_sync in prefetched_auths:
         auth = auth_sync.auth
@@ -433,26 +440,33 @@ def sync_with_transaction_correction_approvals(
                 session.add_all(new_txs)
                 transactions_written += len(new_txs)
             assert activities.delivery is not None
-            attestation_result = persist_provider_account_attestation_with_correction_approvals(
-                session,
-                ProviderAccountTransactionCapture(
-                    account_id=account.account_id,
-                    provider_account_id=snaptrade_account_id,
-                    coverage_start=backfill_start,
-                    coverage_end=today,
-                    delivery=activities.delivery,
-                    transactions=tuple(activities.transactions),
-                    security_ids_by_provider_id=snaptrade_security_to_id,
-                    captured_at=activities_captured_at,
-                    provider_history_gaps=_transaction_history_gaps(
-                        auth,
-                        plaid_shaped_account,
+            try:
+                attestation_result = persist_provider_account_attestation_with_correction_approvals(
+                    session,
+                    ProviderAccountTransactionCapture(
+                        account_id=account.account_id,
+                        provider_account_id=snaptrade_account_id,
                         coverage_start=backfill_start,
                         coverage_end=today,
+                        delivery=activities.delivery,
+                        transactions=tuple(activities.transactions),
+                        security_ids_by_provider_id=snaptrade_security_to_id,
+                        captured_at=activities_captured_at,
+                        provider_history_gaps=_transaction_history_gaps(
+                            auth,
+                            plaid_shaped_account,
+                            coverage_start=backfill_start,
+                            coverage_end=today,
+                        ),
                     ),
-                ),
-                transaction_correction_approvals,
-            )
+                    transaction_correction_approvals,
+                )
+            except ProviderTransactionConflictError as error:
+                # A plan is raised before the writer changes anything for this account.
+                if error.correction_plan is None:
+                    raise
+                conflicts.append(error)
+                continue
             descriptions_preserved += attestation_result.preserved_description_count
 
         if item_has_investment_accounts and item_holdings_available:
@@ -460,14 +474,15 @@ def sync_with_transaction_correction_approvals(
 
     session.commit()
 
-    # Refresh today's row in the daily-value cache. SnapTrade is the source
+    # Refresh the current market day's row in the daily-value cache. SnapTrade is the source
     # of truth for Fidelity (and any other broker only on the SnapTrade
     # side), so without this the chart would lag a day until the next
     # daily-values cron tick.
     from portfolio_tracker.jobs import daily_values
 
-    today = date.today()
-    daily_values.run(start_date=today, end_date=today)
+    daily_values.run()
+    if conflicts:
+        raise conflicts[0]
 
     return SyncResultOut(
         profile=profile,

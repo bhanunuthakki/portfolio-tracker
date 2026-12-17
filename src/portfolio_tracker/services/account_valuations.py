@@ -24,6 +24,11 @@ from portfolio_tracker.models import (
 )
 from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.evidence import canonical_sha256, optional_decimal_text
+from portfolio_tracker.services.market_day import (
+    observation_market_day,
+    observation_preference,
+    observations_carrying_clause,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
@@ -343,33 +348,27 @@ def latest_complete_account_valuations_on_or_before(
     if not requested_accounts:
         return {}
 
+    floor = earliest_date if earliest_date is not None else date.min
     statement = (
         select(AccountValuationObservation)
         .where(AccountValuationObservation.account_id.in_(requested_accounts))
-        .where(AccountValuationObservation.as_of_date <= boundary_date)
+        .where(observations_carrying_clause(floor, boundary_date))
     )
-    if earliest_date is not None:
-        statement = statement.where(AccountValuationObservation.as_of_date >= earliest_date)
     if currency is not None:
         statement = statement.where(AccountValuationObservation.currency == currency)
     if source_kind_values is not None:
         statement = statement.where(AccountValuationObservation.source_kind.in_(source_kind_values))
-    statement = statement.order_by(
-        AccountValuationObservation.account_id,
-        AccountValuationObservation.as_of_date.desc(),
-        AccountValuationObservation.fetched_at.desc(),
-        AccountValuationObservation.valuation_observation_id.desc(),
-    )
     verified_obs: set[tuple[object, ...]] = get_session_cache(session).setdefault(
         ("account_valuations", "verified_observations"), set()
     )
-    selected: dict[int, AccountValuationObservation] = {}
     invalid_accounts: set[int] = set()
-    # Track the winning (latest) observation per (account_id, as_of_date) so a
-    # newer incomplete observation on a date never falls back to a superseded
-    # older complete observation for that same (account_id, as_of_date).
-    seen_account_dates: set[tuple[int, date]] = set()
+    # One observation per account and market day: a newer incomplete one never
+    # falls back to an older complete one of the same day.
+    chosen: dict[tuple[int, date], AccountValuationObservation] = {}
     for observation in session.scalars(statement):
+        day = observation_market_day(observation)
+        if not floor <= day <= boundary_date:
+            continue
         obs_sig = (
             observation.valuation_observation_id,
             observation.observation_key,
@@ -384,18 +383,18 @@ def latest_complete_account_valuations_on_or_before(
                 stored_account_valuation_observation_payload(observation)
             except (TypeError, ValueError):
                 invalid_accounts.add(observation.account_id)
-                selected.pop(observation.account_id, None)
                 continue
             verified_obs.add(obs_sig)
-        if observation.account_id in invalid_accounts:
-            continue
-        date_key = (observation.account_id, observation.as_of_date)
-        if date_key in seen_account_dates:
-            continue
-        seen_account_dates.add(date_key)
-        if not observation.is_complete:
-            continue
-        selected.setdefault(observation.account_id, observation)
+        key = (observation.account_id, day)
+        current = chosen.get(key)
+        if current is None or observation_preference(observation) > observation_preference(current):
+            chosen[key] = observation
+    selected: dict[int, AccountValuationObservation] = {}
+    for (account_id, _day), observation in sorted(
+        chosen.items(), key=lambda item: item[0][1], reverse=True
+    ):
+        if account_id not in invalid_accounts and observation.is_complete:
+            selected.setdefault(account_id, observation)
     return selected
 
 

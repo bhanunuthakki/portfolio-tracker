@@ -33,7 +33,7 @@ class UnderwaterPoint(BaseModel):
 
 class DrawdownResult(BaseModel):
     methodology: Literal["risk.beta_drawdown"]
-    methodology_version: Literal["2"]
+    methodology_version: Literal["3"]
     calculation_status: Literal["available", "unavailable"]
     calculation_reason_codes: list[str]
     start_date: date
@@ -57,7 +57,7 @@ def _empty(
 ) -> DrawdownResult:
     return DrawdownResult(
         methodology="risk.beta_drawdown",
-        methodology_version="2",
+        methodology_version="3",
         calculation_status="unavailable",
         calculation_reason_codes=sorted(set(reason_codes)),
         start_date=start_date,
@@ -167,7 +167,7 @@ def drawdown_from_index(
 
     return DrawdownResult(
         methodology="risk.beta_drawdown",
-        methodology_version="2",
+        methodology_version="3",
         calculation_status="available",
         calculation_reason_codes=[],
         start_date=start_date,

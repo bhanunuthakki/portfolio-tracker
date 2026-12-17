@@ -433,7 +433,7 @@ class PerformanceEquationReceipt(BaseModel):
 
 class PerformanceSeries(BaseModel):
     methodology: Literal["performance.modified_dietz"]
-    methodology_version: Literal["2"]
+    methodology_version: Literal["3"]
     calculation_status: Literal["available", "unavailable"]
     reconstruction_certification: Literal[
         "observed_certified", "source_provisional", "modeled_provisional", "unavailable"

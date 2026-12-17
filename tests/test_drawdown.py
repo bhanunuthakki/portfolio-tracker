@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from factories import benchmark_rows, holding, transaction
+from factories import benchmark_rows, holding, label_carrying, transaction
 
 from portfolio_tracker.models import (
     Account,
@@ -78,8 +78,8 @@ def test_drawdown_propagates_unpriceable_external_share_transfer(session):
     session.flush()
     session.add_all(
         [
-            holding(account, security, _START, 0, institution_value=0),
-            holding(account, security, _END, 10, institution_value=1000),
+            holding(account, security, label_carrying(_START), 0, institution_value=0),
+            holding(account, security, label_carrying(_END), 10, institution_value=1000),
             transaction(
                 "transfer-1",
                 account,

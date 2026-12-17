@@ -11,9 +11,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.models import Account, HoldingSnapshot, Item, PortfolioValueDaily
+from portfolio_tracker.models import Account, HoldingSnapshot, Item, PortfolioValueDaily, Security
+from portfolio_tracker.services.market_day import snapshot_market_days
 from portfolio_tracker.services.performance import (
     _complete_account_valuations_by_date,  # pyright: ignore[reportPrivateUsage]
+    _snaptrade_cash_by_market_day,  # pyright: ignore[reportPrivateUsage]
     performance_account_ids,
 )
 
@@ -39,7 +41,7 @@ class WeeklyValueHistory(BaseModel):
 
 
 class DailyValuePoint(BaseModel):
-    """One retained value on its actual observation date and basis."""
+    """One retained value on its market day and basis."""
 
     as_of: date
     basis: ValueBasis
@@ -74,16 +76,34 @@ def build_daily_value_points(
     marks: dict[date, dict[int, Decimal]] = defaultdict(dict)
     providers: dict[int, str] = {}
     unusable: set[tuple[date, int]] = set()
-    for holding, provider in session.execute(
-        select(HoldingSnapshot, Item.source)
+    carried = snapshot_market_days(session, account_ids, start_date, end_date)
+    # SnapTrade cash comes from the capture, as in performance: its
+    # cash-equivalent rows are left out and a day without known cash is unusable.
+    snaptrade = _snaptrade_cash_by_market_day(session, start_date, end_date, account_ids)
+    for day, cash in snaptrade.cash.items():
+        for account_id, amount in cash.items():
+            providers[account_id] = "snaptrade"
+            marks[day][account_id] = amount
+    for (account_id, _label), day in carried.items():
+        if account_id in snaptrade.account_ids and account_id not in snaptrade.cash.get(day, {}):
+            unusable.add((day, account_id))
+    labels = [label for _, label in carried]
+    for holding, provider, is_cash_equivalent in session.execute(
+        select(HoldingSnapshot, Item.source, Security.is_cash_equivalent)
         .join(Account, Account.account_id == HoldingSnapshot.account_id)
         .join(Item, Item.item_id == Account.item_id)
+        .join(Security, Security.security_id == HoldingSnapshot.security_id)
         .where(
             HoldingSnapshot.account_id.in_(account_ids),
-            HoldingSnapshot.snapshot_date.between(start_date, end_date),
+            HoldingSnapshot.snapshot_date.between(
+                min(labels, default=start_date), max(labels, default=start_date)
+            ),
         )
     ):
-        day, account_id = holding.snapshot_date, holding.account_id
+        account_id = holding.account_id
+        day = carried.get((account_id, holding.snapshot_date))
+        if day is None or (account_id in snaptrade.account_ids and is_cash_equivalent):
+            continue
         if (
             holding.origin != "broker"
             or holding.currency != "USD"

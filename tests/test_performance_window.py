@@ -6,7 +6,13 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from factories import holding, transaction, yfinance_split_adjusted_price
+from factories import (
+    holding,
+    label_carrying,
+    morning_capture,
+    transaction,
+    yfinance_split_adjusted_price,
+)
 
 from portfolio_tracker.models import (
     Account,
@@ -109,10 +115,10 @@ def test_omitted_end_uses_latest_complete_portfolio_observation(session) -> None
     second = _seed_snapshot_account(session, account_key="second")
     session.add_all(
         [
-            holding(account, security, complete_date, 1, institution_value=100)
+            holding(account, security, label_carrying(complete_date), 1, institution_value=100)
             for account in (first, second)
         ]
-        + [holding(first, security, partial_later_date, 1, institution_value=101)]
+        + [holding(first, security, label_carrying(partial_later_date), 1, institution_value=101)]
     )
     session.commit()
 
@@ -131,7 +137,7 @@ def _seed_valuation(session, account: Account, *, as_of_date: date) -> None:
             source_provider="plaid",
             source_reference="investments/holdings/get.accounts[].balances",
             source_record_id=f"record-{account.account_id}-{as_of_date}",
-            fetched_at=datetime(2026, 10, 20, tzinfo=UTC),
+            fetched_at=morning_capture(as_of_date),
         )
     )
 
@@ -263,7 +269,7 @@ def test_single_observation_returns_unavailable_instead_of_crashing(client, sess
     account = _seed_snapshot_account(session, account_key="single-window")
     session.add(security)
     session.flush()
-    session.add(holding(account, security, observed, 1, institution_value=100))
+    session.add(holding(account, security, label_carrying(observed), 1, institution_value=100))
     session.commit()
 
     response = client.get("/api/v1/analytics/performance")
@@ -283,7 +289,7 @@ def test_include_backfill_preserves_two_year_transaction_walkback_default(sessio
     session.flush()
     session.add_all(
         [
-            holding(account, security, observed, 1, institution_value=100),
+            holding(account, security, label_carrying(observed), 1, institution_value=100),
             transaction(
                 "backfill-window-transaction",
                 account,
@@ -314,7 +320,7 @@ def test_omitted_window_selects_one_matched_observation_basis(session) -> None:
     session.flush()
     session.add_all(
         [
-            holding(account, security, as_of, 1, institution_value=value)
+            holding(account, security, label_carrying(as_of), 1, institution_value=value)
             for as_of, value in (
                 (snapshot_start, Decimal(100)),
                 (snapshot_end, Decimal(110)),
@@ -332,7 +338,7 @@ def test_omitted_window_selects_one_matched_observation_basis(session) -> None:
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="matched-window",
-                fetched_at=datetime(2026, 9, 1, 20, tzinfo=UTC),
+                fetched_at=morning_capture(total_date),
                 is_complete=True,
                 is_empty=False,
             )
@@ -355,7 +361,7 @@ def test_modeled_explicit_start_uses_latest_holdings_end_not_newer_total(session
     session.flush()
     session.add_all(
         [
-            holding(account, security, snapshot_end, 1, institution_value=110),
+            holding(account, security, label_carrying(snapshot_end), 1, institution_value=110),
             AccountValuationObservation(
                 observation_key="e" * 64,
                 account_id=account.account_id,
@@ -367,7 +373,7 @@ def test_modeled_explicit_start_uses_latest_holdings_end_not_newer_total(session
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="modeled-end",
-                fetched_at=datetime(2026, 9, 1, 20, tzinfo=UTC),
+                fetched_at=morning_capture(total_date),
                 is_complete=True,
                 is_empty=False,
             ),
@@ -388,7 +394,7 @@ def test_performance_end_remains_exact_when_caller_supplies_it(client, session) 
     session.add(security)
     session.flush()
     account = _seed_snapshot_account(session, account_key="explicit")
-    session.add(holding(account, security, observed, 1, institution_value=100))
+    session.add(holding(account, security, label_carrying(observed), 1, institution_value=100))
     session.commit()
 
     params = {
@@ -407,7 +413,7 @@ def test_v1_default_performance_window_ends_at_latest_observation(client, sessio
     session.add(security)
     session.flush()
     account = _seed_snapshot_account(session, account_key="parity")
-    session.add(holding(account, security, observed, 1, institution_value=100))
+    session.add(holding(account, security, label_carrying(observed), 1, institution_value=100))
     session.commit()
 
     versioned = client.get("/api/v1/analytics/performance")
@@ -461,7 +467,7 @@ def test_complete_account_totals_supply_boundaries_and_receipt_keys(
             else "account.balance.total"
         ),
         source_record_id=f"balance-{start.isoformat()}",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(start),
         as_of_at=None if capture_date_basis else datetime(2026, 8, 3, 20, tzinfo=UTC),
     )
     closing = _valuation_row(
@@ -475,7 +481,7 @@ def test_complete_account_totals_supply_boundaries_and_receipt_keys(
             else "account.balance.total"
         ),
         source_record_id=f"balance-{end.isoformat()}",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(end),
         as_of_at=None if capture_date_basis else datetime(2026, 8, 28, 20, tzinfo=UTC),
     )
     session.add_all([opening, closing])
@@ -574,7 +580,7 @@ def test_first_class_lookback_horizons_have_legacy_v1_parity_and_exact_receipts(
         source_provider="snaptrade",
         source_reference="account.balance.total",
         source_record_id=f"horizon-{lookback_days}-start",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(start),
         as_of_at=datetime(start.year, start.month, start.day, 20, tzinfo=UTC),
     )
     closing = _valuation_row(
@@ -584,7 +590,7 @@ def test_first_class_lookback_horizons_have_legacy_v1_parity_and_exact_receipts(
         source_provider="snaptrade",
         source_reference="account.balance.total",
         source_record_id=f"horizon-{lookback_days}-end",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(end),
         as_of_at=datetime(end.year, end.month, end.day, 20, tzinfo=UTC),
     )
     session.add_all([opening, closing])
@@ -654,7 +660,7 @@ def test_tampered_account_valuation_is_rejected_by_calculation_and_receipt_api(
         source_provider="plaid",
         source_reference="accounts[].balances.current",
         source_record_id="tampered-total-start",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(start),
     )
     closing = _valuation_row(
         account_id=account.account_id,
@@ -663,7 +669,7 @@ def test_tampered_account_valuation_is_rejected_by_calculation_and_receipt_api(
         source_provider="plaid",
         source_reference="accounts[].balances.current",
         source_record_id="tampered-total-end",
-        fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+        fetched_at=morning_capture(end),
     )
     session.add_all([opening, closing])
     session.commit()
@@ -713,7 +719,7 @@ def test_partial_account_total_boundary_has_precise_unavailable_reason(client, s
                 source_provider="snaptrade",
                 source_reference="account.balance.total",
                 source_record_id="complete-start",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(start),
                 is_complete=True,
                 is_empty=False,
             ),
@@ -728,7 +734,7 @@ def test_partial_account_total_boundary_has_precise_unavailable_reason(client, s
                 source_provider="snaptrade",
                 source_reference="account.balance.total",
                 source_record_id="partial-end",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(end),
                 is_complete=False,
                 is_empty=False,
             ),
@@ -794,7 +800,7 @@ def test_incomplete_account_total_does_not_poison_matched_holdings_boundaries(se
     session.flush()
     session.add_all(
         [
-            holding(account, security, as_of, 1, institution_value=value)
+            holding(account, security, label_carrying(as_of), 1, institution_value=value)
             for as_of, value in ((start, Decimal(100)), (end, Decimal(110)))
         ]
         + [
@@ -805,7 +811,7 @@ def test_incomplete_account_total_does_not_poison_matched_holdings_boundaries(se
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="partial-optional-total",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(end),
                 is_complete=False,
             )
         ]
@@ -835,7 +841,7 @@ def test_incomplete_current_total_does_not_poison_modeled_opening(session) -> No
     session.flush()
     session.add_all(
         [
-            holding(account, security, end, 1, institution_value=110),
+            holding(account, security, label_carrying(end), 1, institution_value=110),
             yfinance_split_adjusted_price(security, start, 100),
             _valuation_row(
                 account_id=account.account_id,
@@ -844,7 +850,7 @@ def test_incomplete_current_total_does_not_poison_modeled_opening(session) -> No
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="partial-current-total",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(end),
                 is_complete=False,
             ),
         ]
@@ -879,7 +885,7 @@ def test_active_investment_account_without_value_evidence_cannot_disappear(clien
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="observed-account",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(as_of),
                 is_complete=True,
                 is_empty=False,
             )
@@ -937,7 +943,7 @@ def test_account_total_on_only_one_boundary_keeps_matched_holdings_basis(client,
     session.flush()
     session.add_all(
         [
-            holding(account, security, as_of, 1, institution_value=value)
+            holding(account, security, label_carrying(as_of), 1, institution_value=value)
             for as_of, value in ((start, Decimal(900)), (end, Decimal(1100)))
         ]
         + [
@@ -952,7 +958,7 @@ def test_account_total_on_only_one_boundary_keeps_matched_holdings_basis(client,
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="basis-account",
-                fetched_at=datetime(2026, 8, 4, tzinfo=UTC),
+                fetched_at=morning_capture(start),
                 is_complete=True,
                 is_empty=False,
             )
@@ -984,7 +990,7 @@ def test_account_total_only_book_rejects_index_exclusion(client, session) -> Non
                 source_provider="plaid",
                 source_reference="accounts[].balances.current",
                 source_record_id="total-only-index",
-                fetched_at=datetime(2026, 8, 29, tzinfo=UTC),
+                fetched_at=morning_capture(as_of),
             )
             for as_of, value in ((start, Decimal(1000)), (end, Decimal(1100)))
         ]
@@ -1010,7 +1016,7 @@ def test_drawdown_and_risk_defaults_share_performance_observation_window(client,
     account = _seed_snapshot_account(session, account_key="risk-window")
     session.add(security)
     session.flush()
-    session.add(holding(account, security, observed, 1, institution_value=100))
+    session.add(holding(account, security, label_carrying(observed), 1, institution_value=100))
     session.commit()
 
     combined = client.get("/api/v1/analytics/risk").json()

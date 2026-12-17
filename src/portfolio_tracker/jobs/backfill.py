@@ -10,7 +10,15 @@ inline by the SnapTrade sync flow (`/api/snaptrade/sync`), which uses
 SnapTrade's own `get_account_activities` (often longer history than Plaid).
 
 Each Item is one transaction. A failed Item rolls back alone, the other Items
-commit, and the run then raises `BackfillIncompleteError`.
+commit, and the run then raises `BackfillIncompleteError`. One exception: when a
+stored row differs from its delivered row (a conflict with a correction plan),
+the stored row stays unchanged and that account gets no attestation, but the
+Item's new rows and its other accounts' attestations commit. The run still
+reports the conflict as a failed Item.
+
+`check_withdrawn_transactions` is separate and read-only for transactions: it
+asks for each Item's full retention range and records stored rows that Plaid no
+longer delivers (`services/provider_withdrawals.py`).
 
 Run manually:
     python -m portfolio_tracker.jobs.backfill
@@ -53,7 +61,12 @@ from portfolio_tracker.services.provider_transaction_corrections import (
 )
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderAccountTransactionCapture,
+    ProviderTransactionConflictError,
     persist_provider_account_attestation_with_correction_approvals,
+)
+from portfolio_tracker.services.provider_withdrawals import (
+    record_withdrawn_record_ids,
+    withdrawn_record_ids,
 )
 
 PLAID_INVESTMENT_TX_RETENTION_DAYS = 730  # 24 months
@@ -139,6 +152,8 @@ class BackfillItemDeliveryReceipt:
     delivery: ProviderDeliveryMetadata
     accounts: tuple[BackfillAccountDeliveryReceipt, ...]
     settlement_dates_moved: int = 0
+    # Accounts left unattested because a stored row differs. Each plan is private.
+    conflicts: tuple[ProviderTransactionConflictError, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,6 +206,15 @@ def run_with_delivery_receipts(
     receipts = tuple(receipt for receipt in delivered if receipt is not None)
     result = BackfillRunResult(
         rows_written=sum(receipt.rows_written for receipt in receipts), item_receipts=receipts
+    )
+    failures = tuple(
+        sorted(
+            (
+                *failures,
+                *(ItemFailure(r.item_id, error) for r in receipts for error in r.conflicts),
+            ),
+            key=lambda failure: failure.item_id,
+        )
     )
     if failures:
         raise BackfillIncompleteError(result, failures) from failures[0].error
@@ -278,23 +302,31 @@ def _backfill_item_with_delivery_receipt(
     # inserting FK-dependent Source events and decisions. This is required in
     # production because SessionLocal has autoflush disabled.
     account_receipts: list[BackfillAccountDeliveryReceipt] = []
+    conflicts: list[ProviderTransactionConflictError] = []
     settlement_dates_moved = 0
     for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
         account_transactions = txs_by_provider_account[provider_account_id]
-        written = persist_provider_account_attestation_with_correction_approvals(
-            session,
-            ProviderAccountTransactionCapture(
-                account_id=account_id,
-                provider_account_id=provider_account_id,
-                coverage_start=start_date,
-                coverage_end=end_date,
-                delivery=response.delivery,
-                transactions=tuple(account_transactions),
-                security_ids_by_provider_id=plaid_security_to_id,
-                captured_at=captured_at,
-            ),
-            transaction_correction_approvals,
-        )
+        try:
+            written = persist_provider_account_attestation_with_correction_approvals(
+                session,
+                ProviderAccountTransactionCapture(
+                    account_id=account_id,
+                    provider_account_id=provider_account_id,
+                    coverage_start=start_date,
+                    coverage_end=end_date,
+                    delivery=response.delivery,
+                    transactions=tuple(account_transactions),
+                    security_ids_by_provider_id=plaid_security_to_id,
+                    captured_at=captured_at,
+                ),
+                transaction_correction_approvals,
+            )
+        except ProviderTransactionConflictError as error:
+            # A plan is raised before the writer changes anything for this account.
+            if error.correction_plan is None:
+                raise
+            conflicts.append(error)
+            continue
         settlement_dates_moved += written.settlement_date_move_count
         account_receipts.append(
             BackfillAccountDeliveryReceipt(
@@ -311,6 +343,43 @@ def _backfill_item_with_delivery_receipt(
         delivery=response.delivery,
         accounts=tuple(account_receipts),
         settlement_dates_moved=settlement_dates_moved,
+        conflicts=tuple(conflicts),
+    )
+
+
+@dataclass(frozen=True)
+class WithdrawalCheckResult:
+    items_checked: int
+    withdrawn_rows: int
+    items_changed: int
+
+
+def check_withdrawn_transactions(end_date: date) -> WithdrawalCheckResult:
+    """Compare stored rows with each Item's full retention range. Writes no transaction.
+
+    Raises `ItemsIncompleteError` after the last Item when any Item failed.
+    """
+    start_date = end_date - timedelta(days=PLAID_INVESTMENT_TX_RETENTION_DAYS)
+
+    def check(session: Session, item: Item) -> tuple[int, bool] | None:
+        if item.plaid_access_token_encrypted is None:
+            return None
+        response = plaid_client.get_investment_transactions(
+            decrypt_token(item.plaid_access_token_encrypted), start_date, end_date
+        )
+        withdrawn = withdrawn_record_ids(session, item.item_id, response)
+        changed = record_withdrawn_record_ids(session, item.item_id, withdrawn)
+        return sum(len(ids) for ids in withdrawn.values()), changed
+
+    with SessionLocal() as session:
+        checked, failures = run_each_plaid_item(session, lambda item: check(session, item))
+    if failures:
+        raise ItemsIncompleteError("withdrawal check", failures) from failures[0].error
+    results = [result for result in checked if result is not None]
+    return WithdrawalCheckResult(
+        items_checked=len(results),
+        withdrawn_rows=sum(rows for rows, _ in results),
+        items_changed=sum(changed for _, changed in results),
     )
 
 

@@ -22,11 +22,13 @@ headline comparison; position-level results are supporting attribution.
 
 Two-stage construction:
 
-  1. **Daily portfolio value** uses one matched basis per calculation. Complete
-     whole-account totals are used only when both exact boundaries cover the
-     same full account universe. Otherwise complete `holdings_snapshots` are
-     used, with earlier dates reconstructed by walking
-     `investment_transactions` backward against historical `prices`.
+  1. **Daily portfolio value** uses one matched basis per calculation, dated
+     by market day (`services.market_day`). Complete `holdings_snapshots` are
+     used when both boundaries have them, each holding marked at its market
+     day's close. Otherwise complete whole-account totals are used when both
+     boundaries cover the same full account universe. Otherwise earlier dates
+     are reconstructed by walking `investment_transactions` backward against
+     historical `prices`.
 
   2. **Modified Dietz** is evaluated per date over the window via the formula
      above; the result is rebased to an index for the chart.
@@ -41,11 +43,11 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from functools import cache, lru_cache
+from functools import cache
 from hashlib import sha256
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -54,10 +56,12 @@ from portfolio_tracker.models import (
     INVESTMENT_ACCOUNT_TYPES,
     Account,
     AccountValuationObservation,
+    AccountValuationSourceKind,
     Benchmark,
     HoldingSnapshot,
     InvestmentTransaction,
     InvestmentTransactionType,
+    Item,
     Price,
     Security,
     is_non_investment_subtype,
@@ -81,6 +85,17 @@ from portfolio_tracker.services.active_items import active_account_ids, valued_a
 from portfolio_tracker.services.cashflow_source_coverage import (
     assess_cashflow_source_coverage,
     source_coverage_out,
+)
+from portfolio_tracker.services.market_day import (
+    benchmark_source_date,
+    observation_market_day,
+    observation_preference,
+    observations_carrying_clause,
+    snapshot_captures,
+    snapshot_market_days,
+)
+from portfolio_tracker.services.market_day import (
+    is_us_market_session as _is_us_market_session,
 )
 from portfolio_tracker.services.option_contracts import occ_has_adjusted_root, option_from_occ
 from portfolio_tracker.services.owner_rulings import (
@@ -117,6 +132,15 @@ _ACCOUNT_VALUATION_INDEX_EXCLUSION_UNSUPPORTED = "account_valuation_index_exclus
 _PROVIDER_VALUATION_AS_OF_UNASSERTED = "provider_valuation_as_of_unasserted"
 _PERFORMANCE_WINDOW_TOO_SHORT = "performance_window_too_short"
 _FLOW_COVERAGE_TAIL_DAYS = 7
+_NON_USD_HOLDING_SNAPSHOT = "non_usd_holding_snapshot"
+# A close-based holding value this far from the broker's own value is a wrong
+# security mapping or unit, not a price move; the broker's value is kept.
+_MIN_MARK_TO_BROKER = Decimal("0.67")
+_MAX_MARK_TO_BROKER = Decimal("1.5")
+# A SnapTrade account without holdings rows counts as cash-only only when its
+# total is its cash, within the larger of $1 and 1%.
+_CASH_ONLY_TOLERANCE = Decimal(1)
+_CASH_ONLY_SHARE = Decimal("0.01")
 
 _ValueProvenance = Literal[
     "observed_complete_snapshot",
@@ -440,7 +464,7 @@ def compute_performance_series(
     ) -> PerformanceSeries:
         return PerformanceSeries(
             methodology="performance.modified_dietz",
-            methodology_version="2",
+            methodology_version="3",
             calculation_status=calculation_status,
             reconstruction_certification=reconstruction_certification,
             calculation_reason_codes=calculation_reason_codes,
@@ -1049,27 +1073,13 @@ def _forward_subset_values(
     security_ids: frozenset[int],
 ) -> dict[date, Decimal]:
     accts = valued_account_ids(session)
-    if not accts:
-        return {}
-    rows = session.execute(
-        select(
-            HoldingSnapshot.snapshot_date,
-            HoldingSnapshot.institution_value,
-            HoldingSnapshot.quantity,
-            HoldingSnapshot.institution_price,
-        )
-        .where(HoldingSnapshot.snapshot_date >= start_date)
-        .where(HoldingSnapshot.snapshot_date <= end_date)
-        .where(HoldingSnapshot.security_id.in_(security_ids))
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
-    totals: dict[date, Decimal] = defaultdict(lambda: Decimal(0))
-    for snap_date, value, quantity, price in rows:
-        if value is not None:
-            totals[snap_date] += Decimal(value)
-        elif price is not None:
-            totals[snap_date] += Decimal(quantity) * Decimal(price)
-    return dict(totals)
+    rows_by_day = {
+        day: [row for row in rows if row.security_id in security_ids]
+        for day, rows in _snapshot_rows_by_market_day(session, start_date, end_date, accts).items()
+    }
+    return _marked_snapshot_values(
+        session, {day: rows for day, rows in rows_by_day.items() if rows}
+    )
 
 
 def _backfill_subset_values(
@@ -1085,33 +1095,24 @@ def _backfill_subset_values(
     "value of the index-ETF portion."
     """
     accts = valued_account_ids(session)
-    if not accts:
+    carried = snapshot_market_days(session, accts)
+    if not carried:
         return {}
-    anchor_date = session.execute(
-        select(HoldingSnapshot.snapshot_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-        .order_by(HoldingSnapshot.snapshot_date.asc())
-        .limit(1)
-    ).scalar_one_or_none()
-    if anchor_date is None:
-        return {}
+    anchor_date = min(carried.values())
 
-    rows = session.execute(
-        select(HoldingSnapshot.security_id, HoldingSnapshot.quantity)
-        .where(HoldingSnapshot.snapshot_date == anchor_date)
-        .where(HoldingSnapshot.security_id.in_(security_ids))
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
     rolling: dict[int, Decimal] = defaultdict(lambda: Decimal(0))
-    for sid, qty in rows:
-        rolling[sid] += Decimal(qty)
+    for row in _snapshot_rows_by_market_day(session, anchor_date, anchor_date, accts).get(
+        anchor_date, ()
+    ):
+        if row.security_id in security_ids:
+            rolling[row.security_id] += Decimal(row.quantity)
 
     backward_tx = (
         session.execute(
             select(InvestmentTransaction)
             .where(InvestmentTransaction.security_id.in_(security_ids))
             .where(InvestmentTransaction.account_id.in_(accts))
-            .where(InvestmentTransaction.date < anchor_date)
+            .where(InvestmentTransaction.date <= anchor_date)
             .where(InvestmentTransaction.date >= start_date)
             .order_by(InvestmentTransaction.date.desc())
         )
@@ -1119,10 +1120,11 @@ def _backfill_subset_values(
         .all()
     )
 
+    # The anchor is end of its market day: reverse that day's activity before
+    # recording the day before it.
     superseded = superseded_share_transfer_ids(backward_tx)
     daily_quantities: dict[date, dict[int, Decimal]] = {}
-    cursor_date = anchor_date - timedelta(days=1)
-    daily_quantities[cursor_date] = dict(rolling)
+    cursor_date = anchor_date
     for tx in backward_tx:
         while cursor_date > tx.date:
             cursor_date -= timedelta(days=1)
@@ -1607,14 +1609,14 @@ def _daily_external_cashflows(  # pyright: ignore[reportUnusedFunction]
 def _daily_portfolio_value(  # pyright: ignore[reportUnusedFunction]
     session: Session, start_date: date, end_date: date
 ) -> dict[date, Decimal]:
-    """Daily total portfolio value across three certified sources:
+    """Daily total portfolio value by market day, from one of three bases:
 
-    1. **Whole-account observations** — immutable broker totals, including
-       cash and explicitly empty accounts. Accepted only as an exact-date,
-       complete set across the account universe.
-    2. **`holdings_snapshots`** (forward) — real broker data for the date.
-       Used when no complete whole-account set exists for the date. Includes
-       the day's late-arriving SnapTrade pulls if the daily-refresh cron ran.
+    1. **`holdings_snapshots`** (forward) — used when both boundaries have a
+       complete set. Each holding is valued at split-normalized quantity x its
+       market day's close, within 0.67-1.5x of the broker's value.
+    2. **Whole-account observations** — immutable broker totals, including
+       cash and explicitly empty accounts, used when both boundaries have a
+       complete set across the account universe and holdings do not.
     3. **Transaction walk-back** — reconstructs anything still missing
        before the earliest snapshot, with cash adjustment so V_start
        doesn't collapse on net deployment.
@@ -1663,41 +1665,42 @@ def performance_account_ids(session: Session, start_date: date, end_date: date) 
     return investment_accounts | transaction_accounts
 
 
-def _complete_account_valuations_by_date(
-    session: Session,
-    start_date: date,
-    end_date: date,
-    *,
-    account_ids: frozenset[int] | None = None,
-) -> dict[date, tuple[AccountValuationObservation, ...]]:
-    """Same-date account totals only when the entire universe is present."""
-    if account_ids is None:
-        account_ids = performance_account_ids(session, start_date, end_date)
-    if not account_ids:
-        return {}
+@dataclass(frozen=True)
+class _MarketDayValuations:
+    """One selected USD observation per account and market day."""
+
+    selected: dict[date, dict[int, AccountValuationObservation]]
+    invalid: dict[date, frozenset[int]]
+    observed: dict[date, frozenset[int]]
+    # Every verified USD observation, by account and capture time.
+    by_capture: dict[tuple[int, datetime], AccountValuationObservation]
+
+
+def _account_valuations_by_market_day(
+    session: Session, start_date: date, end_date: date, account_ids: frozenset[int]
+) -> _MarketDayValuations:
+    """Select each account's observation per market day; a tampered one poisons its day."""
     cache = get_session_cache(session)
-    cache_key = ("performance", "complete_account_valuations", start_date, end_date, account_ids)
+    cache_key = ("performance", "market_day_valuations", start_date, end_date, account_ids)
     if cache_key in cache:
-        return cast("dict[date, tuple[AccountValuationObservation, ...]]", cache[cache_key])
+        return cast("_MarketDayValuations", cache[cache_key])
     verified_obs: set[tuple[object, ...]] = cache.setdefault(
         ("account_valuations", "verified_observations"), set()
     )
-    observations = session.scalars(
+    selected: dict[date, dict[int, AccountValuationObservation]] = defaultdict(dict)
+    invalid: dict[date, set[int]] = defaultdict(set)
+    observed: dict[date, set[int]] = defaultdict(set)
+    by_capture: dict[tuple[int, datetime], AccountValuationObservation] = {}
+    for observation in session.scalars(
         select(AccountValuationObservation)
         .where(AccountValuationObservation.account_id.in_(account_ids))
-        .where(AccountValuationObservation.as_of_date >= start_date)
-        .where(AccountValuationObservation.as_of_date <= end_date)
-        .where(AccountValuationObservation.currency == "USD")
-        .order_by(
-            AccountValuationObservation.as_of_date,
-            AccountValuationObservation.account_id,
-            AccountValuationObservation.fetched_at.desc(),
-            AccountValuationObservation.valuation_observation_id.desc(),
-        )
-    )
-    selected_by_date: dict[date, dict[int, AccountValuationObservation]] = defaultdict(dict)
-    invalid_by_date: dict[date, set[int]] = defaultdict(set)
-    for observation in observations:
+        .where(observations_carrying_clause(start_date, end_date))
+    ):
+        day = observation_market_day(observation)
+        if not start_date <= day <= end_date:
+            continue
+        account_id = observation.account_id
+        observed[day].add(account_id)
         obs_sig = (
             observation.valuation_observation_id,
             observation.observation_key,
@@ -1711,24 +1714,140 @@ def _complete_account_valuations_by_date(
             try:
                 stored_account_valuation_observation_payload(observation)
             except (TypeError, ValueError):
-                invalid_by_date[observation.as_of_date].add(observation.account_id)
-                selected_by_date[observation.as_of_date].pop(observation.account_id, None)
+                invalid[day].add(account_id)
                 continue
             verified_obs.add(obs_sig)
-        if observation.account_id in invalid_by_date[observation.as_of_date]:
+        if observation.currency != "USD":
             continue
-        selected_by_date[observation.as_of_date].setdefault(observation.account_id, observation)
+        by_capture[(account_id, _as_utc(observation.fetched_at))] = observation
+        current = selected[day].get(account_id)
+        if current is None or observation_preference(observation) > observation_preference(current):
+            selected[day][account_id] = observation
+    for day, accounts in invalid.items():
+        for account_id in accounts:
+            selected[day].pop(account_id, None)
+    result = _MarketDayValuations(
+        selected=dict(selected),
+        invalid={day: frozenset(accounts) for day, accounts in invalid.items()},
+        observed={day: frozenset(accounts) for day, accounts in observed.items()},
+        by_capture=by_capture,
+    )
+    cache[cache_key] = result
+    return result
+
+
+def _as_utc(value: datetime) -> datetime:
+    # SQLite returns the stored UTC wall time without tzinfo.
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def _snaptrade_account_ids(session: Session, account_ids: frozenset[int]) -> frozenset[int]:
+    if not account_ids:
+        return frozenset()
+    return frozenset(
+        session.scalars(
+            select(Account.account_id)
+            .join(Item, Item.item_id == Account.item_id)
+            .where(Account.account_id.in_(account_ids), Item.source == "snaptrade")
+        )
+    )
+
+
+def _usable_snaptrade_cash(observation: AccountValuationObservation | None) -> Decimal | None:
+    if (
+        observation is None
+        or observation.source_kind != AccountValuationSourceKind.PROVIDER_API.value
+        or observation.source_provider != "snaptrade"
+        or observation.currency != "USD"
+        or not observation.is_complete
+        or observation.cash_value is None
+    ):
+        return None
+    return Decimal(observation.cash_value)
+
+
+def _holds_only_cash(observation: AccountValuationObservation, cash: Decimal) -> bool:
+    total = Decimal(observation.total_value)
+    return abs(total - cash) <= max(_CASH_ONLY_TOLERANCE, abs(total) * _CASH_ONLY_SHARE)
+
+
+@dataclass(frozen=True)
+class _SnapTradeCash:
+    """Cash of SnapTrade accounts by market day.
+
+    SnapTrade holdings omit cash (Robinhood, Schwab) or carry a money-market
+    row that moves only at settlement (Fidelity). The same capture's
+    ``cash_value`` is right in both cases, so it replaces every
+    cash-equivalent row of these accounts. An account and day without it has
+    unknown cash and does not count as reported. Plaid's ``cash_value`` is
+    buying power, so Plaid accounts keep their cash rows.
+    """
+
+    account_ids: frozenset[int]
+    cash: dict[date, dict[int, Decimal]]
+
+
+def _snaptrade_cash_by_market_day(
+    session: Session, start_date: date, end_date: date, account_ids: frozenset[int]
+) -> _SnapTradeCash:
+    cache = get_session_cache(session)
+    cache_key = ("performance", "snaptrade_cash", start_date, end_date, account_ids)
+    if cache_key in cache:
+        return cast("_SnapTradeCash", cache[cache_key])
+    snaptrade = _snaptrade_account_ids(session, account_ids)
+    cash: dict[date, dict[int, Decimal]] = defaultdict(dict)
+    if snaptrade:
+        valuations = _account_valuations_by_market_day(session, start_date, end_date, snaptrade)
+        labelled: set[tuple[int, date]] = set()
+        carried = snapshot_market_days(session, snaptrade, start_date, end_date)
+        # Cash comes from the capture that wrote the label's rows, never from
+        # another capture of the same market day.
+        for (account_id, label), captured in snapshot_captures(
+            session, snaptrade, start_date, end_date
+        ).items():
+            day = carried[(account_id, label)]
+            labelled.add((account_id, day))
+            if captured is None or account_id in valuations.invalid.get(day, frozenset()):
+                continue
+            value = _usable_snaptrade_cash(valuations.by_capture.get((account_id, captured)))
+            if value is not None:
+                cash[day][account_id] = value
+        # An account that holds only cash has no rows at all.
+        for day, selected in valuations.selected.items():
+            for account_id, observation in selected.items():
+                if (account_id, day) in labelled:
+                    continue
+                value = _usable_snaptrade_cash(observation)
+                if value is not None and _holds_only_cash(observation, value):
+                    cash[day][account_id] = value
+    result = _SnapTradeCash(account_ids=snaptrade, cash=dict(cash))
+    cache[cache_key] = result
+    return result
+
+
+def _complete_account_valuations_by_date(
+    session: Session,
+    start_date: date,
+    end_date: date,
+    *,
+    account_ids: frozenset[int] | None = None,
+) -> dict[date, tuple[AccountValuationObservation, ...]]:
+    """Same-market-day account totals only when the entire universe is present."""
+    if account_ids is None:
+        account_ids = performance_account_ids(session, start_date, end_date)
+    if not account_ids:
+        return {}
+    valuations = _account_valuations_by_market_day(session, start_date, end_date, account_ids)
     date_rules = build_zero_value_date_rules(session, end_date)
     complete: dict[date, tuple[AccountValuationObservation, ...]] = {}
-    for candidate, selected in selected_by_date.items():
-        if invalid_by_date[candidate] & account_ids:
+    for candidate, selected in valuations.selected.items():
+        if valuations.invalid.get(candidate, frozenset()) & account_ids:
             continue
         required = date_rules.required_on(account_ids, candidate)
         if not required:
             continue
         if required <= set(selected) and all(selected[aid].is_complete for aid in required):
             complete[candidate] = tuple(selected[account_id] for account_id in sorted(required))
-    cache[cache_key] = complete
     return complete
 
 
@@ -1756,31 +1875,19 @@ def _has_account_valuation_on_date(
     )
     if not resolved_accounts:
         return False
-    return (
-        session.scalar(
-            select(AccountValuationObservation.valuation_observation_id)
-            .where(AccountValuationObservation.account_id.in_(resolved_accounts))
-            .where(AccountValuationObservation.as_of_date == boundary_date)
-            .limit(1)
-        )
-        is not None
+    valuations = _account_valuations_by_market_day(
+        session, boundary_date, boundary_date, resolved_accounts
     )
+    return bool(valuations.observed.get(boundary_date, frozenset()) & resolved_accounts)
 
 
 def _has_invalid_account_valuation_on_date(
     session: Session, boundary_date: date, account_ids: frozenset[int]
 ) -> bool:
-    observations = session.scalars(
-        select(AccountValuationObservation)
-        .where(AccountValuationObservation.account_id.in_(account_ids))
-        .where(AccountValuationObservation.as_of_date == boundary_date)
+    valuations = _account_valuations_by_market_day(
+        session, boundary_date, boundary_date, account_ids
     )
-    for observation in observations:
-        try:
-            stored_account_valuation_observation_payload(observation)
-        except (TypeError, ValueError):
-            return True
-    return False
+    return bool(valuations.invalid.get(boundary_date, frozenset()) & account_ids)
 
 
 def _has_option_reconstruction_evidence(
@@ -1796,7 +1903,9 @@ def _has_option_reconstruction_evidence(
     holdings = select(HoldingSnapshot.security_id).where(
         HoldingSnapshot.account_id.in_(account_ids),
         HoldingSnapshot.snapshot_date >= start_date,
-        HoldingSnapshot.snapshot_date <= end_date,
+        # A label carries its own day or the day before.
+        HoldingSnapshot.snapshot_date
+        <= min(end_date, date.max - timedelta(days=1)) + timedelta(days=1),
     )
     transactions = select(InvestmentTransaction.security_id).where(
         InvestmentTransaction.account_id.in_(account_ids),
@@ -1862,9 +1971,9 @@ def _daily_portfolio_value_assessment(
     has_total_start = start_date in complete_account_valuations
     has_total_end = end_date in complete_account_valuations
     has_holding_boundaries = start_date in forward and end_date in forward
-    use_account_total_basis = (
-        has_total_start and has_total_end and not (exclude_index_etfs and has_holding_boundaries)
-    )
+    # Snapshot rows valued at closes track the market day better than broker
+    # totals, some of which arrive a full market day late.
+    use_account_total_basis = has_total_start and has_total_end and not has_holding_boundaries
     reasons: set[str] = set()
 
     if use_account_total_basis:
@@ -1903,9 +2012,13 @@ def _daily_portfolio_value_assessment(
     unpriceable: set[date] = unpriceable_snapshot_dates(
         session, snapshot_candidates, account_ids=flow_accounts
     )
+    non_usd: set[date] = non_usd_snapshot_dates(
+        session, snapshot_candidates, account_ids=flow_accounts
+    )
     if use_account_total_basis:
         partial = {}
         unpriceable = set()
+        non_usd = set()
     # `forward` already omits partial and unpriceable dates: it filters on
     # `_complete_snapshot_dates` over these same candidates, accounts, and
     # rulings end, so no observed value needs removing here.
@@ -1918,6 +2031,8 @@ def _daily_portfolio_value_assessment(
         reasons.add(_PARTIAL_SNAPSHOT_END_DATE)
     if any(day not in complete_account_valuations for day in unpriceable):
         reasons.add(_UNPRICEABLE_HOLDING_SNAPSHOT)
+    if any(day not in complete_account_valuations for day in non_usd):
+        reasons.add(_NON_USD_HOLDING_SNAPSHOT)
     if not use_account_total_basis and (
         snapshot_candidates
         and start_date < min(snapshot_candidates)
@@ -2003,6 +2118,57 @@ def _daily_portfolio_value_assessment(
     )
 
 
+class _SnapshotRow(NamedTuple):
+    account_id: int
+    security_id: int
+    quantity: Decimal
+    institution_value: Decimal | None
+    institution_price: Decimal | None
+    currency: str
+
+
+def _snapshot_rows_by_market_day(
+    session: Session, start_date: date, end_date: date, account_ids: frozenset[int]
+) -> dict[date, list[_SnapshotRow]]:
+    """Holdings rows per market day, read from the label that carries each day."""
+    if not account_ids:
+        return {}
+    cache = get_session_cache(session)
+    cache_key = ("performance", "snapshot_rows", start_date, end_date, account_ids)
+    if cache_key in cache:
+        return cast("dict[date, list[_SnapshotRow]]", cache[cache_key])
+    carried = snapshot_market_days(session, account_ids, start_date, end_date)
+    rows_by_day: dict[date, list[_SnapshotRow]] = defaultdict(list)
+    if carried:
+        labels = [label for _, label in carried]
+        for account_id, label, *values in session.execute(
+            select(
+                HoldingSnapshot.account_id,
+                HoldingSnapshot.snapshot_date,
+                HoldingSnapshot.security_id,
+                HoldingSnapshot.quantity,
+                HoldingSnapshot.institution_value,
+                HoldingSnapshot.institution_price,
+                HoldingSnapshot.currency,
+            )
+            .where(HoldingSnapshot.account_id.in_(account_ids))
+            .where(HoldingSnapshot.snapshot_date.between(min(labels), max(labels)))
+        ):
+            day = carried.get((account_id, label))
+            if day is not None:
+                rows_by_day[day].append(_SnapshotRow(account_id, *values))
+    result = dict(rows_by_day)
+    cache[cache_key] = result
+    return result
+
+
+def _candidate_rows(
+    session: Session, candidates: set[date], account_ids: frozenset[int]
+) -> dict[date, list[_SnapshotRow]]:
+    rows = _snapshot_rows_by_market_day(session, min(candidates), max(candidates), account_ids)
+    return {day: rows[day] for day in candidates if day in rows}
+
+
 def _snapshot_dates(
     session: Session,
     start_date: date,
@@ -2010,19 +2176,13 @@ def _snapshot_dates(
     *,
     account_ids: frozenset[int] | None = None,
 ) -> set[date]:
+    """Market days in the window that some valued account's snapshot carries.
+
+    A day on which a SnapTrade account holding only cash reports counts too.
+    """
     accts = account_ids if account_ids is not None else valued_account_ids(session)
-    if not accts:
-        return set()
-    return set(
-        session.execute(
-            select(HoldingSnapshot.snapshot_date)
-            .where(HoldingSnapshot.snapshot_date >= start_date)
-            .where(HoldingSnapshot.snapshot_date <= end_date)
-            .where(HoldingSnapshot.account_id.in_(accts))
-            .distinct()
-        )
-        .scalars()
-        .all()
+    return set(snapshot_market_days(session, accts, start_date, end_date).values()) | set(
+        _snaptrade_cash_by_market_day(session, start_date, end_date, accts).cash
     )
 
 
@@ -2033,21 +2193,33 @@ def partial_snapshot_dates(
     account_ids: frozenset[int] | None = None,
     rulings_end_date: date | None = None,
 ) -> dict[date, frozenset[int]]:
-    """Return snapshot dates missing one or more valued accounts."""
+    """Return snapshot market days missing one or more valued accounts.
+
+    An account that holds nothing has no rows. It counts as reported on a day
+    for which its selected observation is a complete total of zero. A
+    SnapTrade account counts as reported only on a day with known cash (see
+    `_SnapTradeCash`).
+    """
     if not candidates:
         return {}
     accts = account_ids if account_ids is not None else valued_account_ids(session)
+    first, last = min(candidates), max(candidates)
+    snaptrade = _snaptrade_cash_by_market_day(session, first, last, accts)
     reported: dict[date, set[int]] = defaultdict(set)
-    for on_date, account_id in session.execute(
-        select(HoldingSnapshot.snapshot_date, HoldingSnapshot.account_id)
-        .where(HoldingSnapshot.snapshot_date.in_(candidates))
-        .where(HoldingSnapshot.account_id.in_(accts))
-        .distinct()
-    ).all():
-        reported[on_date].add(account_id)
-    check_end = (
-        max(candidates) if rulings_end_date is None else max(max(candidates), rulings_end_date)
-    )
+    for (account_id, _label), day in snapshot_market_days(session, accts, first, last).items():
+        if account_id not in snaptrade.account_ids:
+            reported[day].add(account_id)
+    for day, cash in snaptrade.cash.items():
+        reported[day].update(cash)
+    for day, selected in _account_valuations_by_market_day(
+        session, first, last, accts
+    ).selected.items():
+        reported[day].update(
+            account_id
+            for account_id, observation in selected.items()
+            if observation.is_complete and observation.total_value == 0
+        )
+    check_end = last if rulings_end_date is None else max(last, rulings_end_date)
     date_rules = build_zero_value_date_rules(session, check_end)
     return {
         on_date: frozenset(date_rules.required_on(accts, on_date) - reported.get(on_date, set()))
@@ -2081,6 +2253,7 @@ def _complete_snapshot_dates(
             )
         )
         - unpriceable_snapshot_dates(session, candidates, account_ids=accts)
+        - non_usd_snapshot_dates(session, candidates, account_ids=accts)
     )
 
 
@@ -2090,31 +2263,41 @@ def unpriceable_snapshot_dates(
     *,
     account_ids: frozenset[int] | None = None,
 ) -> set[date]:
-    """Dates containing a nonzero holding with no usable broker valuation."""
+    """Market days containing a nonzero holding with no usable broker valuation."""
     if not candidates:
         return set()
     accts = account_ids if account_ids is not None else valued_account_ids(session)
-    if not accts:
-        return set()
-    return set(
-        session.execute(
-            select(HoldingSnapshot.snapshot_date)
-            .where(HoldingSnapshot.snapshot_date.in_(candidates))
-            .where(HoldingSnapshot.account_id.in_(accts))
-            .where(HoldingSnapshot.quantity != 0)
-            .where(HoldingSnapshot.institution_value.is_(None))
-            .where(HoldingSnapshot.institution_price.is_(None))
-            .distinct()
+    return {
+        day
+        for day, rows in _candidate_rows(session, candidates, accts).items()
+        if any(
+            row.quantity != 0 and row.institution_value is None and row.institution_price is None
+            for row in rows
         )
-        .scalars()
-        .all()
-    )
+    }
+
+
+def non_usd_snapshot_dates(
+    session: Session,
+    candidates: set[date],
+    *,
+    account_ids: frozenset[int] | None = None,
+) -> set[date]:
+    """Market days containing a nonzero holding that is not denominated in USD."""
+    if not candidates:
+        return set()
+    accts = account_ids if account_ids is not None else valued_account_ids(session)
+    return {
+        day
+        for day, rows in _candidate_rows(session, candidates, accts).items()
+        if any(row.currency != "USD" and row.quantity != 0 for row in rows)
+    }
 
 
 def _reconstruction_anchor_date(
     session: Session, *, account_ids: frozenset[int] | None = None
 ) -> date | None:
-    """Earliest snapshot date covering the complete valued-account universe."""
+    """Earliest snapshot market day covering the complete valued-account universe."""
     accts = account_ids if account_ids is not None else valued_account_ids(session)
     cache = get_session_cache(session)
     cache_key = ("performance", "reconstruction_anchor_date", accts)
@@ -2127,6 +2310,91 @@ def _reconstruction_anchor_date(
     return result
 
 
+def _is_option(security: Security) -> bool:
+    ticker = security.ticker or ""
+    return (
+        security.type in ("option", "derivative")
+        or security.option_contract_json is not None
+        or option_from_occ(ticker) is not None
+        or occ_has_adjusted_root(ticker)
+    )
+
+
+def _marked_snapshot_values(
+    session: Session,
+    rows_by_day: dict[date, list[_SnapshotRow]],
+    snaptrade_cash: _SnapTradeCash | None = None,
+) -> dict[date, Decimal]:
+    """Value each day's rows at split-normalized quantity x that market day's close.
+
+    The broker's value stays for cash equivalents, options, a security without
+    an eligible close, and a close-based value outside 0.67-1.5x the broker's.
+    With ``snaptrade_cash``, a SnapTrade account's cash-equivalent rows are
+    replaced by its known cash for the day.
+    """
+    snaptrade_ids: frozenset[int] = (
+        snaptrade_cash.account_ids if snaptrade_cash is not None else frozenset()
+    )
+    cash_by_day = {
+        day: sum(
+            (
+                amount
+                for account_id, amount in snaptrade_cash.cash.get(day, {}).items()
+                if account_id in snaptrade_ids
+            ),
+            Decimal(0),
+        )
+        if snaptrade_cash is not None
+        else Decimal(0)
+        for day in rows_by_day
+    }
+    security_ids = {row.security_id for rows in rows_by_day.values() for row in rows}
+    if not security_ids:
+        return cash_by_day
+    securities = list(
+        session.scalars(select(Security).where(Security.security_id.in_(security_ids)))
+    )
+    cash_ids = {security.security_id for security in securities if security.is_cash_equivalent}
+    marked_ids = {
+        security.security_id
+        for security in securities
+        if not security.is_cash_equivalent and not _is_option(security)
+    }
+    split_factors = load_split_factors(session, marked_ids)
+    source_dates = {day: benchmark_source_date(day) for day in rows_by_day}
+    closes: dict[tuple[int, date], Decimal] = {}
+    if marked_ids:
+        for security_id, close_date, close in session.execute(
+            select(Price.security_id, Price.date, Price.close)
+            .where(Price.security_id.in_(marked_ids))
+            .where(Price.position_price_trade_eligibility_clause())
+            .where(Price.date.between(min(source_dates.values()), max(source_dates.values())))
+        ):
+            closes[(security_id, close_date)] = Decimal(close)
+    totals: dict[date, Decimal] = {}
+    for day, rows in rows_by_day.items():
+        total = cash_by_day[day]
+        for row in rows:
+            if row.account_id in snaptrade_ids and row.security_id in cash_ids:
+                continue
+            if row.institution_value is not None:
+                broker = Decimal(row.institution_value)
+            elif row.institution_price is not None:
+                broker = Decimal(row.quantity) * Decimal(row.institution_price)
+            else:
+                continue
+            close = closes.get((row.security_id, source_dates[day]))
+            if close is not None and broker != 0:
+                marked = (
+                    Decimal(row.quantity) * split_factors.factor_after(row.security_id, day) * close
+                )
+                if _MIN_MARK_TO_BROKER <= marked / broker <= _MAX_MARK_TO_BROKER:
+                    broker = marked
+            total += broker
+        totals[day] = total
+    return totals
+
+
 def _forward_values_from_snapshots(
     session: Session,
     start_date: date,
@@ -2135,37 +2403,17 @@ def _forward_values_from_snapshots(
     account_ids: frozenset[int] | None = None,
 ) -> dict[date, Decimal]:
     accts = account_ids if account_ids is not None else valued_account_ids(session)
-    if not accts:
+    rows_by_day = _snapshot_rows_by_market_day(session, start_date, end_date, accts)
+    snaptrade_cash = _snaptrade_cash_by_market_day(session, start_date, end_date, accts)
+    days = set(rows_by_day) | set(snaptrade_cash.cash)
+    if not days:
         return {}
-    rows = session.execute(
-        select(
-            HoldingSnapshot.snapshot_date,
-            HoldingSnapshot.institution_value,
-            HoldingSnapshot.quantity,
-            HoldingSnapshot.institution_price,
-            HoldingSnapshot.account_id,
-        )
-        .where(HoldingSnapshot.snapshot_date >= start_date)
-        .where(HoldingSnapshot.snapshot_date <= end_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
-
-    complete = _complete_snapshot_dates(
+    complete = _complete_snapshot_dates(session, days, account_ids=accts, rulings_end_date=end_date)
+    return _marked_snapshot_values(
         session,
-        {d for d, _v, _q, _p, _a in rows},
-        account_ids=accts,
-        rulings_end_date=end_date,
+        {day: rows_by_day.get(day, []) for day in days if day in complete},
+        snaptrade_cash,
     )
-
-    totals: dict[date, Decimal] = defaultdict(lambda: Decimal(0))
-    for snap_date, value, quantity, price, _account_id in rows:
-        if snap_date not in complete:
-            continue
-        if value is not None:
-            totals[snap_date] += Decimal(value)
-        elif price is not None:
-            totals[snap_date] += Decimal(quantity) * Decimal(price)
-    return dict(totals)
 
 
 def _backfill_values_from_transactions(
@@ -2201,11 +2449,19 @@ def _backfill_values_from_transactions(
 
     if _has_option_reconstruction_evidence(session, start_date, anchor_date, accts):
         return {}
-    positions = _anchor_positions(session, anchor_date, account_ids=accts)
     cash_equivalent_security_ids = frozenset(
         session.execute(select(Security.security_id).where(Security.is_cash_equivalent.is_(True)))
         .scalars()
         .all()
+    )
+    # SnapTrade accounts carry their anchor cash as the capture's cash value,
+    # not as cash-equivalent rows (see `_SnapTradeCash`).
+    snaptrade_cash = _snaptrade_cash_by_market_day(session, anchor_date, anchor_date, accts)
+    positions = _anchor_positions(
+        session,
+        anchor_date,
+        account_ids=accts,
+        skip=(snaptrade_cash.account_ids, cash_equivalent_security_ids),
     )
     tx_overrides = external_flow_ledger.load_transaction_overrides(session)
     # Walk EVERY transaction in window — pure-cash ones (no security_id)
@@ -2270,6 +2526,7 @@ def _backfill_values_from_transactions(
     daily_cash_adj: dict[date, Decimal] = {}
     rolling_positions = dict(positions)
     rolling_cash_by_account: dict[int, Decimal] = defaultdict(lambda: Decimal(0))
+    rolling_cash_by_account[-1] = sum(snaptrade_cash.cash.get(anchor_date, {}).values(), Decimal(0))
 
     def _cash_adjustment() -> Decimal:
         # Every reversed transaction changes the prior-day cash state. Do not
@@ -2328,18 +2585,18 @@ def _anchor_positions(
     anchor_date: date,
     *,
     account_ids: frozenset[int] | None = None,
+    skip: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset()),
 ) -> dict[int, Decimal]:
+    """Anchor quantities; ``skip`` names (accounts, securities) whose rows are left out."""
     accts = account_ids if account_ids is not None else valued_account_ids(session)
-    if not accts:
-        return {}
-    rows = session.execute(
-        select(HoldingSnapshot.security_id, HoldingSnapshot.quantity)
-        .where(HoldingSnapshot.snapshot_date == anchor_date)
-        .where(HoldingSnapshot.account_id.in_(accts))
-    ).all()
+    skip_accounts, skip_securities = skip
     positions: dict[int, Decimal] = defaultdict(lambda: Decimal(0))
-    for security_id, quantity in rows:
-        positions[security_id] += Decimal(quantity)
+    for row in _snapshot_rows_by_market_day(session, anchor_date, anchor_date, accts).get(
+        anchor_date, ()
+    ):
+        if row.account_id in skip_accounts and row.security_id in skip_securities:
+            continue
+        positions[row.security_id] += Decimal(row.quantity)
     return dict(positions)
 
 
@@ -2580,103 +2837,6 @@ def _last_known_price(  # pyright: ignore[reportUnusedFunction]
     if not candidates:
         return None
     return series[max(candidates)]
-
-
-def _observed_fixed_holiday(on_date: date) -> date:
-    if on_date.weekday() == 5:  # Saturday -> Friday
-        return on_date - timedelta(days=1)
-    if on_date.weekday() == 6:  # Sunday -> Monday
-        return on_date + timedelta(days=1)
-    return on_date
-
-
-def _nth_weekday(year: int, month: int, weekday: int, occurrence: int) -> date:
-    first = date(year, month, 1)
-    offset = (weekday - first.weekday()) % 7
-    return first + timedelta(days=offset + 7 * (occurrence - 1))
-
-
-def _last_weekday(year: int, month: int, weekday: int) -> date:
-    next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
-    last = next_month - timedelta(days=1)
-    return last - timedelta(days=(last.weekday() - weekday) % 7)
-
-
-def _easter_sunday(year: int) -> date:
-    """Gregorian Easter date, used for the NYSE Good Friday closure."""
-    a = year % 19
-    b = year // 100
-    c = year % 100
-    d = b // 4
-    e = b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i = c // 4
-    k = c % 4
-    ell = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * ell) // 451
-    month = (h + ell - 7 * m + 114) // 31
-    day = ((h + ell - 7 * m + 114) % 31) + 1
-    return date(year, month, day)
-
-
-_SPECIAL_US_MARKET_CLOSURES = frozenset(
-    {
-        date(2001, 9, 11),
-        date(2001, 9, 12),
-        date(2001, 9, 13),
-        date(2001, 9, 14),
-        date(2004, 6, 11),
-        date(2007, 1, 2),
-        date(2012, 10, 29),
-        date(2012, 10, 30),
-        date(2018, 12, 5),
-        date(2025, 1, 9),
-    }
-)
-
-
-@lru_cache(maxsize=64)
-def _us_market_holidays(year: int) -> frozenset[date]:
-    holidays = {
-        _observed_fixed_holiday(date(year, 1, 1)),
-        _nth_weekday(year, 1, 0, 3),  # Martin Luther King Jr. Day
-        _nth_weekday(year, 2, 0, 3),  # Washington's Birthday
-        _easter_sunday(year) - timedelta(days=2),  # Good Friday
-        _last_weekday(year, 5, 0),  # Memorial Day
-        _observed_fixed_holiday(date(year, 7, 4)),
-        _nth_weekday(year, 9, 0, 1),  # Labor Day
-        _nth_weekday(year, 11, 3, 4),  # Thanksgiving
-        _observed_fixed_holiday(date(year, 12, 25)),
-        # When next New Year's Day is Saturday, its observed closure falls in
-        # this calendar year on December 31.
-        _observed_fixed_holiday(date(year + 1, 1, 1)),
-    }
-    if year >= 2022:
-        holidays.add(_observed_fixed_holiday(date(year, 6, 19)))
-    return frozenset(holidays)
-
-
-def _is_us_market_session(on_date: date) -> bool:
-    if on_date.weekday() >= 5:
-        return False
-    return (
-        on_date not in _us_market_holidays(on_date.year)
-        and on_date not in _SPECIAL_US_MARKET_CLOSURES
-    )
-
-
-@lru_cache(maxsize=4096)
-def benchmark_source_date(target_date: date) -> date:
-    """Return the exact market-close date required to value ``target_date``."""
-    source_date = target_date
-    while not _is_us_market_session(source_date):
-        source_date -= timedelta(days=1)
-    return source_date
-
-
-_expected_benchmark_source_date = benchmark_source_date
 
 
 def _benchmark_price_point(

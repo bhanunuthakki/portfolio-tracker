@@ -7,7 +7,7 @@
     "excluded_account_ids": [
       4
     ],
-    "holdings_as_of": "2026-07-22",
+    "holdings_as_of": "2026-07-23",
     "included_account_ids": [
       1,
       2,
@@ -32,7 +32,7 @@
       ],
       "lagging_account_ids": []
     },
-    "as_of": "2026-07-22",
+    "as_of": "2026-07-23",
     "currency": "USD",
     "generated_at": "2026-07-23T06:00:00Z",
     "is_partial": false,
@@ -153,7 +153,7 @@
       "Funds/ETFs are shown as their own 'ETF/Fund' sector bucket (no single GICS sector); cash is excluded from the correlation table.",
       "No policy weights set \u2014 the policy correlation column is empty."
     ],
-    "snapshot_date": "2026-07-22",
+    "snapshot_date": "2026-07-23",
     "start_date": "2025-07-23",
     "total_value": "20000.000000",
     "weighted_avg_correlation_spy": 0.4416048798624138

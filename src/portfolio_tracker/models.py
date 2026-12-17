@@ -1623,7 +1623,8 @@ class OperationRun(Base):
 
     Receipts hold counts, revisions, file names, dates, record IDs, and hashes,
     never balances or holdings. See `services/operations.py`. The settlement-date
-    rule also records its moves here (`apply_settlement_date_rule`).
+    rule also records its moves here (`apply_settlement_date_rule`), and the daily
+    refresh records rows that Plaid withdrew (`services/provider_withdrawals.py`).
     """
 
     __tablename__ = "operation_runs"

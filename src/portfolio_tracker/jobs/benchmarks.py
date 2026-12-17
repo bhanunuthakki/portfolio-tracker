@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker.db import SessionLocal
 from portfolio_tracker.models import Benchmark, PolicyState, PolicyWeight
-from portfolio_tracker.services.performance import benchmark_source_date
+from portfolio_tracker.services.market_day import benchmark_source_date
 
 # The 11 SPDR Select Sector ETFs — one per GICS sector. Stored like benchmarks
 # so the Brinson allocation/selection attribution (`services.brinson`) can value
@@ -381,6 +381,11 @@ def _required_benchmark_source_dates(start_date: date, end_date: date) -> tuple[
     )
 
 
+# Repeated downloads of one adjusted close differ in the last digits.
+_RESCALE_NOISE = Decimal("0.00001")
+_STORED_QUANTUM = Decimal("0.000001")
+
+
 def _extract_benchmark_bars(frame: Any) -> dict[date, tuple[Decimal, Decimal | None]]:
     if frame is None or getattr(frame, "empty", True):
         return {}
@@ -418,6 +423,8 @@ def _write_benchmark_bars(
             .where(Benchmark.date <= max_date)
         )
     }
+    if existing_by_date:
+        _rescale_older_rows(session, symbol, existing_by_date[min(existing_by_date)], bars)
     new_rows: list[Benchmark] = []
     for bar_date, (close_decimal, tr_decimal) in bars.items():
         existing = existing_by_date.get(bar_date)
@@ -436,6 +443,43 @@ def _write_benchmark_bars(
     if new_rows:
         session.add_all(new_rows)
     return len(new_rows)
+
+
+def _scale_change(stored: Decimal | None, refreshed: Decimal | None) -> Decimal | None:
+    if stored is None or refreshed is None or stored <= 0 or refreshed <= 0:
+        return None
+    ratio = refreshed / stored
+    return ratio if abs(ratio - 1) > _RESCALE_NOISE else None
+
+
+def _rescale_older_rows(
+    session: Session,
+    symbol: str,
+    oldest_overlap: Benchmark,
+    bars: dict[date, tuple[Decimal, Decimal | None]],
+) -> None:
+    """Carry a refreshed window's new adjustment scale back to the older stored rows.
+
+    yfinance rescales every adjusted close before a dividend, and every close
+    before a split. A refresh overwrites only its own window, so without this
+    the older rows keep the old scale and the series jumps at the window start.
+    """
+    close, total_return_close = bars[oldest_overlap.date]
+    close_ratio = _scale_change(oldest_overlap.close, close)
+    total_return_ratio = _scale_change(oldest_overlap.total_return_close, total_return_close)
+    if close_ratio is None and total_return_ratio is None:
+        return
+    for row in session.scalars(
+        select(Benchmark).where(Benchmark.symbol == symbol, Benchmark.date < oldest_overlap.date)
+    ):
+        if close_ratio is not None:
+            row.close = _quantize(row.close * close_ratio)
+        if total_return_ratio is not None and row.total_return_close is not None:
+            row.total_return_close = _quantize(row.total_return_close * total_return_ratio)
+
+
+def _quantize(value: Decimal) -> Decimal:
+    return value.quantize(_STORED_QUANTUM)
 
 
 def _fetch_symbols_batch(

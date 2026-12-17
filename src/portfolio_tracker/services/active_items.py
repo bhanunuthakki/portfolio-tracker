@@ -62,11 +62,14 @@ def valued_account_ids(session: Session) -> frozenset[int]:
     return frozenset(rows)
 
 
-def unrefreshed_account_ids(session: Session, snapshot_date: date) -> frozenset[int]:
+def unrefreshed_account_ids(
+    session: Session, snapshot_date: date, *, reported: frozenset[int] | None = None
+) -> frozenset[int]:
     """Valued accounts absent on `snapshot_date` because their Item did not refresh.
 
     Totals over that date's rows omit these accounts. An account that was
     emptied also has no rows, but its Item did refresh, so it is not returned.
+    `reported` replaces the accounts with rows labelled `snapshot_date`.
     """
     day_start = datetime.combine(snapshot_date, time.min).astimezone(UTC)
     unrefreshed = session.scalars(
@@ -74,11 +77,14 @@ def unrefreshed_account_ids(session: Session, snapshot_date: date) -> frozenset[
         .join(Item, Item.item_id == Account.item_id)
         .where(Item.last_refreshed_at < day_start)
     ).all()
-    reported = session.scalars(
-        select(HoldingSnapshot.account_id)
-        .where(HoldingSnapshot.snapshot_date == snapshot_date)
-        .distinct()
-    ).all()
+    if reported is None:
+        reported = frozenset(
+            session.scalars(
+                select(HoldingSnapshot.account_id)
+                .where(HoldingSnapshot.snapshot_date == snapshot_date)
+                .distinct()
+            ).all()
+        )
     return (valued_account_ids(session) & frozenset(unrefreshed)) - frozenset(reported)
 
 

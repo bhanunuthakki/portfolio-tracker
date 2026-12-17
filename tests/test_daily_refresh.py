@@ -27,6 +27,11 @@ def _patch_steps_after_plaid_capture(monkeypatch, calls: list[str]) -> None:
     monkeypatch.setattr(daily_refresh.snapshot, "run", lambda: calls.append("snapshot") or 0)
     monkeypatch.setattr(daily_refresh.daily_values, "run", lambda **_kwargs: 0)
     monkeypatch.setattr(daily_refresh.reconcile_option_direction, "run", lambda *_a: 0)
+    monkeypatch.setattr(
+        backfill,
+        "check_withdrawn_transactions",
+        lambda _end: calls.append("withdrawals") or backfill.WithdrawalCheckResult(2, 1, 1),
+    )
 
     def sync(*_args: object) -> SimpleNamespace:
         calls.append("snaptrade")
@@ -65,11 +70,47 @@ def test_daily_refresh_captures_plaid_activity_before_slow_market_data(
         return backfill.BackfillRunResult(rows_written=3, item_receipts=())
 
     monkeypatch.setattr(backfill, "run_with_delivery_receipts", capture)
+    # The cache values each holding at its market-day close, so it runs after prices.
+    monkeypatch.setattr(
+        daily_refresh.daily_values, "run", lambda **_kwargs: calls.append("daily_values") or 0
+    )
 
     daily_refresh.run()
 
     assert calls.index("snapshot") < calls.index("plaid_transactions") < calls.index("prices")
+    assert calls.index("prices") < calls.index("daily_values")
     assert "plaid transactions: 3 rows written" in capsys.readouterr().out
+
+
+def test_withdrawal_check_runs_after_the_capture_and_fails_alone(monkeypatch, capsys) -> None:
+    calls: list[str] = []
+    _patch_steps_after_plaid_capture(monkeypatch, calls)
+    monkeypatch.setattr(
+        backfill,
+        "run_with_delivery_receipts",
+        lambda **_kwargs: (
+            calls.append("plaid_transactions")
+            or backfill.BackfillRunResult(rows_written=3, item_receipts=())
+        ),
+    )
+    baseline = daily_refresh.run()
+    output = capsys.readouterr().out
+    assert calls.index("plaid_transactions") < calls.index("withdrawals") < calls.index("prices")
+    assert "plaid withdrawals: 2 item(s) checked; 1 withdrawn row(s); 1 change(s) recorded" in (
+        output
+    )
+
+    def broken(_end: date) -> backfill.WithdrawalCheckResult:
+        raise RuntimeError("provider timeout")
+
+    monkeypatch.setattr(backfill, "check_withdrawn_transactions", broken)
+    calls.clear()
+
+    assert daily_refresh.run() == baseline + 1
+    output = capsys.readouterr().out
+    assert "plaid transactions: 3 rows written" in output
+    assert "plaid withdrawals: FAILED" in output
+    assert calls.count("prices") == 1
 
 
 @pytest.mark.parametrize(
@@ -144,6 +185,11 @@ def test_failed_snapshot_items_are_reported_without_blocking_later_steps(
         "run_with_delivery_receipts",
         lambda **_kwargs: backfill.BackfillRunResult(rows_written=0, item_receipts=()),
     )
+    monkeypatch.setattr(
+        backfill,
+        "check_withdrawn_transactions",
+        lambda _end: backfill.WithdrawalCheckResult(0, 0, 0),
+    )
     baseline = daily_refresh.run()
     assert "plaid snapshot: 0 holdings rows written\n" in capsys.readouterr().out
     calls.clear()
@@ -179,6 +225,11 @@ def test_daily_refresh_reports_partial_benchmark_endpoint_coverage(
         backfill,
         "run_with_delivery_receipts",
         lambda **_kwargs: backfill.BackfillRunResult(rows_written=0, item_receipts=()),
+    )
+    monkeypatch.setattr(
+        backfill,
+        "check_withdrawn_transactions",
+        lambda _end: backfill.WithdrawalCheckResult(0, 0, 0),
     )
     monkeypatch.setattr(daily_refresh.daily_values, "run", lambda **_kwargs: 0)
     monkeypatch.setattr(daily_refresh.reconcile_option_direction, "run", lambda *_a: 0)
@@ -507,6 +558,11 @@ def test_daily_refresh_runs_post_refresh_data_quality_transition(
         backfill,
         "run_with_delivery_receipts",
         lambda **_kwargs: backfill.BackfillRunResult(rows_written=0, item_receipts=()),
+    )
+    monkeypatch.setattr(
+        backfill,
+        "check_withdrawn_transactions",
+        lambda _end: backfill.WithdrawalCheckResult(0, 0, 0),
     )
     monkeypatch.setattr(daily_refresh.daily_values, "run", lambda **_kwargs: 0)
     monkeypatch.setattr(daily_refresh.reconcile_option_direction, "run", lambda *_a: 0)

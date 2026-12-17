@@ -21,7 +21,7 @@
       "performance": "/api/v1/analytics/performance"
     },
     "methodology": "position_alpha.split_normalized_price_trade_modified_dietz",
-    "methodology_version": "3",
+    "methodology_version": "4",
     "schema_version": "1.4.0",
     "source_providers": [
       "plaid",
@@ -46,7 +46,7 @@
       "spy_return_pct": "7.9942"
     },
     "methodology": "position_alpha.split_normalized_price_trade_modified_dietz",
-    "methodology_version": "3",
+    "methodology_version": "4",
     "rows": [
       {
         "actual_pl": "0.00",

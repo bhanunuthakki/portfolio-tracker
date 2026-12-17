@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
-from factories import benchmark_rows, holding, price, transaction
+from factories import benchmark_rows, holding, label_carrying, price, transaction
 
 from portfolio_tracker.models import (
     Account,
@@ -246,7 +246,7 @@ def test_qty_walk_back_reverses_buy(session):
     session.flush()
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
-    session.add(holding(account, aapl, anchor, 100))
+    session.add(holding(account, aapl, label_carrying(anchor), 100))
     # A buy of 30 between target and anchor — walking back must undo it.
     session.add(
         transaction(
@@ -319,7 +319,7 @@ def test_qty_walk_back_normalizes_pre_split_quantity(session):
         holding(
             account,
             aapl,
-            anchor,
+            label_carrying(anchor),
             200,  # post-split units
         )
     )
@@ -351,7 +351,7 @@ def test_qty_walk_back_no_split_unchanged(session):
     session.add(aapl)
     session.flush()
     anchor = date(2025, 1, 10)
-    session.add(holding(account, aapl, anchor, 200))
+    session.add(holding(account, aapl, label_carrying(anchor), 200))
     session.add(
         transaction(
             "tx-buy", account, date(2025, 1, 5), "buy", security=aapl, quantity=30, amount=3000
@@ -380,7 +380,7 @@ def test_qty_walk_back_acats_acquired_at(session, acquired_at, expected_quantity
     session.flush()
     anchor = date(2025, 1, 10)
     target = date(2025, 1, 1)
-    session.add(holding(account, aapl, anchor, 100))
+    session.add(holding(account, aapl, label_carrying(anchor), 100))
     session.add(
         CostBasisOverride(
             account_id=account.account_id,
@@ -818,8 +818,8 @@ def test_start_date_trade_is_part_of_opening_value_not_a_second_cashflow(session
     session.flush()
     session.add_all(
         [
-            holding(account, aapl, start, 10, institution_value=1000),
-            holding(account, aapl, end, 10, institution_value=1100),
+            holding(account, aapl, label_carrying(start), 10, institution_value=1000),
+            holding(account, aapl, label_carrying(end), 10, institution_value=1100),
             transaction(
                 "tx-opening-day-buy", account, start, "buy", security=aapl, quantity=10, amount=1000
             ),
@@ -1826,3 +1826,110 @@ def test_quantity_bearing_share_row_without_direction_still_fails_closed(session
     )
 
     assert ledger.calculation_reason_codes == ("share_movement_unclassified",)
+
+
+# ---------------------------------------------------------------------------
+# Quantity identity: end = start + ledger quantity, or the profit is wrong
+# ---------------------------------------------------------------------------
+
+
+def _two_ticker_window(session, end_aapl: Decimal | int | None, *rows: object):
+    """10 AAPL and 10 MSFT at 100 on May 1; AAPL 120 and MSFT 100 on June 1."""
+    start, end = date(2025, 5, 1), date(2025, 6, 1)
+    account = _active_account(session)
+    aapl = Security(plaid_security_id="s-aapl", ticker="AAPL", type="cs")
+    msft = Security(plaid_security_id="s-msft", ticker="MSFT", type="cs")
+    session.add_all([aapl, msft])
+    session.flush()
+    session.add_all(
+        [
+            holding(account, aapl, start, 10, institution_value=1000),
+            holding(account, msft, start, 10, institution_value=1000),
+            holding(account, msft, end, 10, institution_value=1000),
+            *([holding(account, aapl, end, end_aapl)] if end_aapl is not None else []),
+            *(
+                _split_adjusted_price(security.security_id, day, close)
+                for security, day, close in (
+                    (aapl, start, 100),
+                    (aapl, end, 120),
+                    (msft, start, 100),
+                    (msft, end, 100),
+                )
+            ),
+            *_position_price_bridge(aapl.security_id, start, end, 100),
+            *_position_price_bridge(msft.security_id, start, end, 100),
+            *benchmark_rows(("SPY",), {start: 400, end: 440}),
+            *_benchmark_bridge("SPY", start, end, 400),
+        ]
+    )
+    for row in rows:
+        session.add(row(account, aapl) if callable(row) else row)
+    session.commit()
+    return compute_position_alpha(session, start, end)
+
+
+def test_a_sale_missing_from_the_ledger_withholds_the_result(session):
+    # AAPL leaves the end snapshot, but no sale was ever recorded.
+    result = _two_ticker_window(session, None)
+
+    assert result.calculation_status == "unavailable"
+    assert result.calculation_reason_codes == ["unexplained_quantity_change"]
+    assert result.total_actual_pl is None
+    assert result.matched_returns.portfolio_return_pct is None
+
+
+def test_a_recorded_sale_keeps_the_result(session):
+    def sale(account, aapl):
+        return transaction(
+            "tx-sale",
+            account,
+            date(2025, 5, 20),
+            "sell",
+            security=aapl,
+            quantity=-10,
+            amount=-1100,
+            price=110,
+        )
+
+    result = _two_ticker_window(session, None, sale)
+
+    assert result.calculation_status == "available"
+    assert result.total_actual_pl == Decimal("100.00")
+
+
+@pytest.mark.parametrize(
+    ("end_aapl", "status"),
+    [
+        # 0.008 x 120 = 0.96, under 0.1% of the 2,000 denominator.
+        pytest.param(Decimal("10.008"), "available", id="small"),
+        pytest.param(Decimal("10.02"), "unavailable", id="large"),
+    ],
+)
+def test_a_residual_withholds_only_above_a_tenth_of_a_percent(session, end_aapl, status):
+    result = _two_ticker_window(session, end_aapl)
+
+    assert result.calculation_status == status
+    assert result.matched_returns.dietz_denominator == (
+        Decimal("2000.00") if status == "available" else None
+    )
+
+
+def test_a_residual_without_a_price_withholds_the_result(session):
+    def unpriced_buy(account, _aapl):
+        zzz = Security(plaid_security_id="s-zzz", ticker="ZZZ", type="cs")
+        session.add(zzz)
+        session.flush()
+        return transaction(
+            "tx-zzz",
+            account,
+            date(2025, 5, 20),
+            "buy",
+            security=zzz,
+            quantity=5,
+            amount=500,
+            price=100,
+        )
+
+    result = _two_ticker_window(session, 10, unpriced_buy)
+
+    assert "unexplained_quantity_change" in result.calculation_reason_codes

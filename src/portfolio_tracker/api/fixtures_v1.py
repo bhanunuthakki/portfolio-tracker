@@ -181,9 +181,10 @@ def _seed(
     session.flush()
 
     def snap(acct: Account, sec: Security, d: date, qty: str, value: str) -> None:
+        # The 05:00 capture labelled the next day holds the close of `d`.
         session.add(
             HoldingSnapshot(
-                snapshot_date=d,
+                snapshot_date=d + timedelta(days=1),
                 account_id=acct.account_id,
                 security_id=sec.security_id,
                 quantity=Decimal(qty),
@@ -197,6 +198,38 @@ def _seed(
     snap(hsa, stock_a, holdings_date, "10", "1200")
     snap(brokerage, stock_b, holdings_date, "50", "5800")
     snap(brokerage, mmf, holdings_date, "1000", "1000")
+    # The SnapTrade capture that wrote those rows; its cash value replaces the
+    # money-market row in return calculations.
+    from zoneinfo import ZoneInfo
+
+    from portfolio_tracker.models import AccountValuationSourceKind
+    from portfolio_tracker.services.account_valuations import (
+        NewAccountValuationObservation,
+        record_account_valuation_observation,
+    )
+
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=brokerage.account_id,
+            as_of_date=holdings_date + timedelta(days=1),
+            as_of_at=None,
+            total_value=Decimal(6800),
+            cash_value=Decimal(1000),
+            currency="USD",
+            source_kind=AccountValuationSourceKind.PROVIDER_API,
+            source_provider="snaptrade",
+            source_reference="synthetic:fixture-balance",
+            source_record_id="fx-brokerage",
+            fetched_at=datetime.combine(
+                holdings_date + timedelta(days=1),
+                datetime.min.time().replace(hour=5),
+                ZoneInfo("America/Los_Angeles"),
+            ).astimezone(UTC),
+            is_complete=True,
+            is_empty=False,
+        ),
+    )
     snap(retired, stock_b, _ANCIENT, "50", "5500")
 
     def tx(
@@ -266,9 +299,7 @@ def _seed(
             adjustment_basis=PriceAdjustmentBasis.SPLIT_ADJUSTED.value,
         )
 
-    from portfolio_tracker.services.performance import (
-        _is_us_market_session,  # pyright: ignore[reportPrivateUsage]
-    )
+    from portfolio_tracker.services.market_day import is_us_market_session
 
     position_dates = {analytics_start + timedelta(days=offset) for offset in range(0, 366, 7)} | {
         trade_date,
@@ -277,7 +308,7 @@ def _seed(
     benchmark_dates = {
         analytics_start + timedelta(days=offset)
         for offset in range(366)
-        if _is_us_market_session(analytics_start + timedelta(days=offset))
+        if is_us_market_session(analytics_start + timedelta(days=offset))
     }
 
     def stepped_benchmark(symbol: str, d: date) -> Benchmark:
