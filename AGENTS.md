@@ -19,6 +19,13 @@ No check can make these calls, and no eval run could exercise them.
   (`docs/api/operations.md`), never a direct `alembic` run. Run an `additive` plan for work
   the owner asked for after you report its preview; every other plan waits for the owner.
 
+## External source limits
+
+If a limit below, or one you find in a new source, prevents an answer, stop and report it. Never substitute a proxy silently.
+
+- `plaid_client.py` / `snaptrade_client.py` (`provider_delivery.py`): receipts prove provider-response completeness only, not broker history retention; absence of ledger errors is not coverage (`services/cashflow_source_coverage.py`).
+- `jobs/prices.py`: `yfinance` keeps split-adjusted `Close` without dividend reinvestment and skips closed/expired/delisted issues; `Stooq` fallback has `unknown` basis. Neither series alone supports a total-return claim.
+
 ## Interface
 
 - Profile: dense-desktop
