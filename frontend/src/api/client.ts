@@ -1,6 +1,7 @@
 import type {
   AccountTaxOverrideOut,
   ConsolidatedHoldingOut,
+  CostBasisOverrideOut,
   DataQualityReportOut,
   ExchangePublicTokenOut,
   InvestmentTransactionOut,
@@ -110,13 +111,22 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  listCostBasisOverrides: (options?: {
+    signal?: AbortSignal;
+  }): Promise<CostBasisOverrideOut[]> =>
+    request("/api/overrides/cost-basis", { signal: options?.signal }),
+
+  // The server replaces the whole override: a field left out is cleared, except
+  // basis_quantity and as_of_date, which it fills from the latest snapshot.
   setCostBasisOverride: (input: {
     account_id: number;
     security_id: number;
-    total_cost_basis: number;
+    total_cost_basis: string;
     notes?: string | null;
     acquired_at?: string | null;
-  }): Promise<unknown> =>
+    basis_quantity?: string | null;
+    as_of_date?: string | null;
+  }): Promise<CostBasisOverrideOut> =>
     request("/api/overrides/cost-basis", {
       method: "PUT",
       body: JSON.stringify(input),

@@ -103,7 +103,10 @@ function FindingRow({ finding }: { finding: DataQualityFindingOut }): JSX.Elemen
 }
 
 function FindingOverride({ finding }: { finding: DataQualityFindingOut }): JSX.Element {
-  if (finding.category === "missing_cost_basis") {
+  if (
+    finding.category === "missing_cost_basis" ||
+    finding.category === "implausible_cost_basis"
+  ) {
     return <CostBasisOverrideForm finding={finding} />;
   }
   if (finding.category === "untickered_security") {
@@ -111,6 +114,13 @@ function FindingOverride({ finding }: { finding: DataQualityFindingOut }): JSX.E
   }
   if (finding.category === "override_disagrees_with_broker") {
     return <OverrideDisagreementResolver finding={finding} />;
+  }
+  // A closed position has no Holdings row, so this is the only place to delete it.
+  if (
+    finding.category === "stale_cost_basis_override" &&
+    finding.context.reason === "position_closed"
+  ) {
+    return <ClosedPositionOverrideDelete finding={finding} />;
   }
   return <></>;
 }
@@ -174,6 +184,49 @@ function OverrideDisagreementResolver({
   );
 }
 
+function ClosedPositionOverrideDelete({
+  finding,
+}: {
+  finding: DataQualityFindingOut;
+}): JSX.Element {
+  const queryClient = useQueryClient();
+  const accountId = parseInt(finding.context.account_id ?? "0", 10);
+  const securityId = parseInt(finding.context.security_id ?? "0", 10);
+
+  const remove = useMutation({
+    mutationFn: () => api.deleteCostBasisOverride(accountId, securityId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
+      queryClient.invalidateQueries({ queryKey: ["cost-basis-overrides"] });
+    },
+  });
+
+  if (!accountId || !securityId) return <></>;
+
+  const confirmAndDelete = () => {
+    const ok = window.confirm(
+      `Delete the cost-basis override on ${finding.context.ticker ?? "?"}? Its amount, date and note are not kept.`,
+    );
+    if (ok) remove.mutate();
+  };
+
+  return (
+    <div className="mt-2 flex items-center gap-2">
+      <button
+        type="button"
+        onClick={confirmAndDelete}
+        disabled={remove.isPending}
+        className="rounded-md border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+      >
+        {remove.isPending ? "Deleting…" : "Delete override"}
+      </button>
+      {remove.isError && (
+        <span className="text-xs text-red-700">Delete failed. Try again.</span>
+      )}
+    </div>
+  );
+}
+
 function CostBasisOverrideForm({
   finding,
 }: {
@@ -192,7 +245,7 @@ function CostBasisOverrideForm({
   const ticker = finding.context.ticker ?? "?";
 
   const save = useMutation({
-    mutationFn: (totalCost: number) =>
+    mutationFn: (totalCost: string) =>
       api.setCostBasisOverride({
         account_id: accountId,
         security_id: securityId,
@@ -206,6 +259,7 @@ function CostBasisOverrideForm({
       setAcquiredAt("");
       setNotes("");
       queryClient.invalidateQueries({ queryKey: ["data-quality"] });
+      queryClient.invalidateQueries({ queryKey: ["cost-basis-overrides"] });
       queryClient.invalidateQueries({ queryKey: ["holdings"] });
       queryClient.invalidateQueries({ queryKey: ["positioning"] });
     },
@@ -219,7 +273,7 @@ function CostBasisOverrideForm({
       setError("Enter a non-negative dollar amount");
       return;
     }
-    save.mutate(total);
+    save.mutate(value);
   };
 
   const perShareHint =

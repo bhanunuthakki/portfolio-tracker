@@ -24,13 +24,13 @@ from sqlalchemy.orm import Session
 from portfolio_tracker.api.routes.portfolio import (
     _consolidate_holdings,  # pyright: ignore[reportPrivateUsage]
     _latest_holding_rows,  # pyright: ignore[reportPrivateUsage]
-    _load_cost_basis_overrides,  # pyright: ignore[reportPrivateUsage]
 )
 from portfolio_tracker.models import Account, HoldingSnapshot, Security
 from portfolio_tracker.schemas import PositioningOut
 from portfolio_tracker.services import positioning as positioning_service
 from portfolio_tracker.services.account_tax import account_tax_treatments
 from portfolio_tracker.services.active_items import unrefreshed_accounts_note
+from portfolio_tracker.services.cost_basis import load_lots_bases, load_override_bases
 from portfolio_tracker.services.positioning import AssetType, classify_asset_type
 from portfolio_tracker.services.positions_v1 import (
     PositionsV1Result,
@@ -108,7 +108,9 @@ def build_positions(session: Session, rows: _HoldingRows | None = None) -> Posit
     if not rows:
         return build_positions_result(None, [], {})
     snapshot_date = rows[0][0].snapshot_date
-    consolidated = _consolidate_holdings(snapshot_date, rows, _load_cost_basis_overrides(session))
+    consolidated = _consolidate_holdings(
+        snapshot_date, rows, load_override_bases(session), load_lots_bases(session)
+    )
     # account_id → five-way tax treatment, the same value `/api/v1/accounts` reports.
     account_tax = {aid: d.treatment for aid, d in account_tax_treatments(session).items()}
     result = build_positions_result(snapshot_date, consolidated, account_tax)

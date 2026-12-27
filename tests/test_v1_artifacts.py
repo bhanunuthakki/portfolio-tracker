@@ -38,6 +38,7 @@ from portfolio_tracker.services.v1_history import (
     SecuritiesV1Result,
     TransactionsV1Result,
 )
+from portfolio_tracker.services.v1_open_tax_lots import OpenTaxLotsV1Result
 from portfolio_tracker.services.v1_snapshot import PortfolioSnapshotV1, PositioningV1Result
 
 
@@ -120,6 +121,10 @@ def test_fixtures_parse_into_response_models():
     )
     assert after_tax.meta.methodology == "after_tax.realized_1099b"
     assert after_tax.after_tax.lots_count == 2
+    open_tax_lots = OpenTaxLotsV1Result.model_validate(
+        json.loads((FIXTURES_DIR / "open-tax-lots.json").read_text(encoding="utf-8"))
+    )
+    assert [p.status for p in open_tax_lots.positions] == ["matched", "quantity_mismatch"]
 
 
 @pytest.mark.parametrize(

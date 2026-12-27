@@ -32,8 +32,42 @@ and read status, never commit.
 | `benchmarks` | external_call | own CLI | no |
 | `reconcile_cashflow_manifest` | local_write | own CLI (preview, digest, `--commit`) | yes |
 | `import_account_valuation_manifest` | local_write | own CLI (preview, digest, `--commit`) | yes |
+| `import_open_tax_lots` | local_write | own CLI (`preview`, digest, `commit`) | written and verified by the commit |
 
 `provider_transaction_corrections` keeps no HTTP or operations commit path.
+
+## Open tax lots (`import_open_tax_lots`)
+
+Imports one account's open lots from a broker's unrealized gain/loss CSV, so its
+positions use the broker's own lots (`cost_basis_source` = `broker_lots`) ahead of an
+override or the snapshot value.
+
+```bash
+python -m portfolio_tracker.jobs.import_open_tax_lots preview \
+  --account-id 1 --csv lots.csv --as-of 2026-09-03 --preview lots.preview.json
+python -m portfolio_tracker.jobs.import_open_tax_lots commit \
+  --account-id 1 --csv lots.csv --as-of 2026-09-03 \
+  --expected-plan-digest <digest> --idempotency-key <unique key>
+```
+
+- **File.** The canonical columns are `ticker`, `quantity`, `acquisition_date`,
+  `cost_basis`, `adjusted_cost_basis`, `covered`, `wash_sale_disallowed`, `term` and
+  `notes`. Schwab, Fidelity, Robinhood and SoFi exports are detected from their headers;
+  `--format` names one when detection cannot. The broker header sets have not been
+  checked against real exports, so read the first preview of each broker closely.
+- **Refusals.** Totals, cash rows and footers are skipped and counted. Any other row that
+  does not parse refuses the whole file and names the row and column, not the value. A row
+  with no basis is refused, never read as zero. One file holds one account.
+- **Preview.** Prints counts and the plan digest. The lots, the difference from the held
+  quantity, the difference from the current basis, and any unmatched ticker go to the
+  owner-only `--preview` file. An unmatched ticker blocks the commit; a quantity
+  difference does not, but the position is then marked unreliable.
+- **Commit.** Needs the same arguments. It replaces the lots of each position in the file
+  as a set; `--replace-account` also removes the account's lots for positions that are not
+  in the file. A repeated key returns the first receipt.
+
+Both files hold private holdings: keep them outside the repository.
+`GET /api/v1/open-tax-lots` reads the result.
 
 ## Database additions (`schema_migrate`)
 

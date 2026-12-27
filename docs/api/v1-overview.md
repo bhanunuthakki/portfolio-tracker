@@ -43,6 +43,7 @@ State-changing work goes through the governed operations in
 | `GET /api/v1/cash-flows` | Canonical whole-portfolio flow ledger for `(start, end]`: approved provenance decisions first, then legacy aggregator-only owner override → name rule → subtype rule, plus priced unmatched share transfers; reports structural validity separately from approved source-history coverage (`cash_flow.twr_classification` v2) |
 | `GET /api/v1/position-snapshots` | Historical observed holdings rows with `origin` markers (`broker` vs `manual` gap-fill); default window 90 days |
 | `GET /api/v1/securities` | Security master: identifiers, cash-equivalent flag, asset type, sector/region Classification with source |
+| `GET /api/v1/open-tax-lots` | Open tax lots imported by `jobs.import_open_tax_lots`, optionally for one `account_id` or `ticker`; `positions` compares each position's summed lots with the account's latest snapshot (`matched`, `quantity_mismatch`, `not_held`, `no_snapshot`) and `coverage` counts held positions with and without lots |
 | `GET /api/v1/data-quality` | Machine-readable findings (category, severity, recommended action) under the envelope |
 | `GET /api/v1/valuation-observations/{observation_key}` | Resolve a performance receipt key to sanitized valuation-source metadata; raw provider account locators and balance values are intentionally omitted |
 | `GET /api/v1/analytics/positioning` | Positioning cuts (asset type / sector / region / account type, concentration, correlations) + equity fraction |
@@ -337,7 +338,7 @@ Every decision-support response carries a `meta` block:
 
 ```jsonc
 "meta": {
-  "schema_version": "1.4.0",          // semver; MAJOR change ⇒ fail closed
+  "schema_version": "1.5.0",          // semver; MAJOR change ⇒ fail closed
   "generated_at": "2026-07-23T06:00:00Z",
   "as_of": "2026-07-22",              // observation date; null ⇒ no data
   "currency": "USD",

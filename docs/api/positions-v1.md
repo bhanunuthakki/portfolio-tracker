@@ -38,6 +38,8 @@ the active accounts (the same snapshot the Holdings view consolidates).
       "market_value": "10000.000000",
       "cost_basis": "8000.000000",
       "unrealized_pnl": "2000.000000",
+      "cost_basis_unreliable": false,
+      "cost_basis_unreliable_reason": null,
       "percent_of_portfolio": "50.0000", // market_value / total_market_value × 100 (percent)
       "accounts": [
         {
@@ -46,7 +48,9 @@ the active accounts (the same snapshot the Holdings view consolidates).
           "quantity": "60.0000000000",
           "market_value": "6000.000000",
           "cost_basis": "4800.000000",
-          "cost_basis_source": null,     // null | "manual" | "inferred_acats" | "inferred_1099"
+          "cost_basis_source": null,     // null | "broker_lots" | "manual" | "inferred_acats" | "inferred_1099"
+          "cost_basis_unreliable": false,
+          "cost_basis_unreliable_reason": null,
           "tax_treatment": "taxable"
         },
         {
@@ -56,6 +60,8 @@ the active accounts (the same snapshot the Holdings view consolidates).
           "market_value": "4000.000000",
           "cost_basis": "3200.000000",
           "cost_basis_source": null,
+          "cost_basis_unreliable": false,
+          "cost_basis_unreliable_reason": null,
           "tax_treatment": "roth"
         }
       ]
@@ -83,6 +89,25 @@ keeps full precision.
 codebase's `weight_pct` convention. A position with no market value is omitted
 from the book total and reports `null`. When the book total is 0 (no priced
 positions), every position reports `null`.
+
+### `cost_basis_source` and `cost_basis_unreliable`
+
+Each lot uses the first basis present (`services/cost_basis.py`): imported open tax lots
+(`broker_lots`), then an override (`manual`, `inferred_acats`, `inferred_1099`), then the
+broker snapshot (`null`). An unreliable basis is still returned, with the reason:
+
+| Reason | Meaning |
+|---|---|
+| `missing_cost_basis` | No basis on a position worth $1,000 or more, or on a short option |
+| `non_positive_cost_basis` | Zero or negative on a long position |
+| `implausibly_low_cost_basis` | Broker value under 5% of market value on a position worth $1,000 or more |
+| `override_quantity_drift` | The override was recorded for a different quantity than is held |
+| `open_tax_lots_quantity_mismatch` | The imported lots do not add up to the held quantity |
+| `partial_missing_cost_basis` | Position level only: at least one account has no basis |
+
+For `partial_missing_cost_basis`, the position's `cost_basis` covers only the accounts that
+have one and `unrealized_pnl` is `null`; each account's own figures stay valid. Quantities
+differ when the gap is over 0.5% and over 0.0001.
 
 ### `tax_treatment` (detailed five-way, SC-1)
 

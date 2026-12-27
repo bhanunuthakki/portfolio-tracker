@@ -18,21 +18,82 @@ import {
 import { useTableSort } from "@/components/useTableSort";
 import type {
   ConsolidatedHoldingOut,
+  CostBasisOverrideOut,
   CostBasisSource,
+  CostBasisUnreliableReason,
   HoldingByAccountOut,
 } from "@/types";
 
 const SOURCE_LABEL: Record<CostBasisSource, string> = {
+  broker_lots: "broker lots",
   manual: "manual",
   inferred_acats: "ACATS inferred",
   inferred_1099: "1099 inferred",
 };
 
 const SOURCE_CLASS: Record<CostBasisSource, string> = {
+  broker_lots: "bg-emerald-100 text-emerald-800",
   manual: "bg-amber-100 text-amber-800",
   inferred_acats: "bg-sky-100 text-sky-800",
   inferred_1099: "bg-indigo-100 text-indigo-800",
 };
+
+const SOURCE_TITLE: Record<CostBasisSource, string> = {
+  broker_lots: "Sum of the open tax lots imported from the broker's file.",
+  manual: "Entered by hand, not broker-reported.",
+  inferred_acats: "Inferred from an account transfer, not broker-reported.",
+  inferred_1099: "Inferred from a 1099, not broker-reported.",
+};
+
+// Short tags for the consolidated row; the account rows spell the source out.
+const SOURCE_TAG: Record<CostBasisSource, string> = {
+  broker_lots: "LOTS",
+  manual: "MAN",
+  inferred_acats: "INF",
+  inferred_1099: "INF",
+};
+
+const UNRELIABLE_LABEL: Record<CostBasisUnreliableReason, string> = {
+  missing_cost_basis: "no basis",
+  non_positive_cost_basis: "unrel",
+  implausibly_low_cost_basis: "unrel",
+  override_quantity_drift: "shares changed",
+  open_tax_lots_quantity_mismatch: "lots don't match",
+  partial_missing_cost_basis: "partial",
+};
+
+const UNRELIABLE_TITLE: Record<CostBasisUnreliableReason, string> = {
+  missing_cost_basis: "The broker reports no cost basis for this position.",
+  non_positive_cost_basis: "The cost basis is zero or negative on shares that are held.",
+  implausibly_low_cost_basis:
+    "Broker-reported cost basis looks implausibly low vs market value.",
+  override_quantity_drift:
+    "The override was entered for a different number of shares than is held now.",
+  open_tax_lots_quantity_mismatch:
+    "The imported tax lots do not add up to the shares held now.",
+  partial_missing_cost_basis:
+    "At least one account has no cost basis. The total covers only the others, so unrealized P&L is not shown.",
+};
+
+function UnreliableBadge({
+  reason,
+}: {
+  reason: CostBasisUnreliableReason | null;
+}): JSX.Element {
+  return (
+    <span
+      className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-rose-800"
+      title={reason ? UNRELIABLE_TITLE[reason] : undefined}
+    >
+      {reason ? UNRELIABLE_LABEL[reason] : "unrel"}
+    </span>
+  );
+}
+
+/** "12500.500000" → "12500.5": the exact amount without the storage padding. */
+function trimDecimal(value: string): string {
+  return value.includes(".") ? value.replace(/\.?0+$/, "") : value;
+}
 
 export function Holdings(): JSX.Element {
   const [searchParams] = useSearchParams();
@@ -173,7 +234,9 @@ function Row({ h, focus }: { h: ConsolidatedHoldingOut; focus: boolean }): JSX.E
         ? "inferred_1099"
         : sources.has("manual")
           ? "manual"
-          : null;
+          : sources.has("broker_lots")
+            ? "broker_lots"
+            : null;
 
   return (
     <>
@@ -203,18 +266,13 @@ function Row({ h, focus }: { h: ConsolidatedHoldingOut; focus: boolean }): JSX.E
             {headlineSource ? (
               <span
                 className={`rounded px-1 py-0.5 text-[9px] uppercase tracking-wide ${SOURCE_CLASS[headlineSource]}`}
-                title={`Cost basis is ${SOURCE_LABEL[headlineSource]} for at least one account (not broker-reported). Click the row to see per-account detail.`}
+                title={`At least one account: ${SOURCE_TITLE[headlineSource]} Click the row to see per-account detail.`}
               >
-                {headlineSource === "manual" ? "MAN" : "INF"}
+                {SOURCE_TAG[headlineSource]}
               </span>
             ) : null}
             {h.has_unreliable_cost_basis ? (
-              <span
-                className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-rose-800"
-                title="Broker-reported cost basis looks implausibly low vs market value for one or more accounts. Treat unrealized P&L on this row as unreliable. Click to see which account, then set an override."
-              >
-                UNREL
-              </span>
+              <UnreliableBadge reason={h.cost_basis_unreliable_reason} />
             ) : null}
           </span>
         </Td>
@@ -231,8 +289,8 @@ function Row({ h, focus }: { h: ConsolidatedHoldingOut; focus: boolean }): JSX.E
             h.has_unreliable_cost_basis ? "text-slate-400 italic" : pnlClass(unrealized),
           ].join(" ")}
           title={
-            h.has_unreliable_cost_basis
-              ? "Unreliable — one or more accounts have implausible cost basis"
+            h.cost_basis_unreliable_reason
+              ? `Unreliable. ${UNRELIABLE_TITLE[h.cost_basis_unreliable_reason]}`
               : undefined
           }
         >
@@ -310,18 +368,13 @@ function AccountRow({
             {a.cost_basis_source ? (
               <span
                 className={`rounded px-1 py-0.5 text-[9px] uppercase tracking-wide ${SOURCE_CLASS[a.cost_basis_source]}`}
-                title={`Source: ${SOURCE_LABEL[a.cost_basis_source]}. Not broker-reported.`}
+                title={SOURCE_TITLE[a.cost_basis_source]}
               >
                 {SOURCE_LABEL[a.cost_basis_source]}
               </span>
             ) : null}
             {a.cost_basis_unreliable ? (
-              <span
-                className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-rose-800"
-                title="Broker-reported cost basis looks implausibly low vs market value."
-              >
-                UNREL
-              </span>
+              <UnreliableBadge reason={a.cost_basis_unreliable_reason} />
             ) : null}
           </span>
         </td>
@@ -351,10 +404,9 @@ function AccountRow({
               accountId={a.account_id}
               securityId={securityId}
               accountName={a.account_name}
-              quantity={parseFloat(a.quantity)}
+              heldQuantity={a.quantity}
               currentValue={aValue}
-              currentCost={aCost}
-              existingOverride={a.cost_basis_source !== null}
+              usesBrokerLots={a.cost_basis_source === "broker_lots"}
               onDone={() => setEditing(false)}
             />
           </td>
@@ -364,61 +416,91 @@ function AccountRow({
   );
 }
 
-function CostBasisEditor({
-  accountId,
-  securityId,
-  accountName,
-  quantity,
-  currentValue,
-  currentCost,
-  existingOverride,
-  onDone,
-}: {
+interface CostBasisEditorProps {
   accountId: number;
   securityId: number;
   accountName: string;
-  quantity: number;
+  heldQuantity: string;
   currentValue: number | null;
-  currentCost: number | null;
-  existingOverride: boolean;
+  usesBrokerLots: boolean;
   onDone: () => void;
-}): JSX.Element {
+}
+
+/** Loads the stored override first: saving replaces all of it, so the form must
+ * start from the exact amount, dates and note rather than from the rounded row. */
+function CostBasisEditor(props: CostBasisEditorProps): JSX.Element {
+  const { data, isFetching, isError } = useQuery({
+    queryKey: ["cost-basis-overrides"],
+    queryFn: ({ signal }) => api.listCostBasisOverrides({ signal }),
+    staleTime: 0,
+    refetchOnReconnect: false,
+  });
+  if (isFetching) {
+    return <div className="text-xs text-slate-500">Loading the current override…</div>;
+  }
+  if (isError || !data) {
+    return (
+      <div className="text-xs text-red-700">
+        Could not load the current override. Close this and try again.
+      </div>
+    );
+  }
+  const existing =
+    data.find(
+      (o) => o.account_id === props.accountId && o.security_id === props.securityId,
+    ) ?? null;
+  return <CostBasisForm {...props} existing={existing} />;
+}
+
+function CostBasisForm({
+  accountId,
+  securityId,
+  accountName,
+  heldQuantity,
+  currentValue,
+  usesBrokerLots,
+  existing,
+  onDone,
+}: CostBasisEditorProps & { existing: CostBasisOverrideOut | null }): JSX.Element {
   const queryClient = useQueryClient();
+  const held = trimDecimal(heldQuantity);
+  const storedQuantity =
+    existing?.basis_quantity != null ? trimDecimal(existing.basis_quantity) : null;
   const [value, setValue] = useState(
-    existingOverride && currentCost !== null
-      ? String(Math.round(currentCost))
-      : "",
+    existing ? trimDecimal(existing.total_cost_basis) : "",
   );
-  const [acquiredAt, setAcquiredAt] = useState("");
-  const [notes, setNotes] = useState("");
+  const [basisQuantity, setBasisQuantity] = useState(storedQuantity ?? held);
+  const [acquiredAt, setAcquiredAt] = useState(existing?.acquired_at ?? "");
+  const [notes, setNotes] = useState(existing?.notes ?? "");
   const [error, setError] = useState<string | null>(null);
 
+  const refresh = () => {
+    setError(null);
+    queryClient.invalidateQueries({ queryKey: ["holdings"] });
+    queryClient.invalidateQueries({ queryKey: ["data-quality"] });
+    onDone();
+  };
+
   const save = useMutation({
-    mutationFn: (totalCost: number) =>
+    mutationFn: () =>
       api.setCostBasisOverride({
         account_id: accountId,
         security_id: securityId,
-        total_cost_basis: totalCost,
+        total_cost_basis: value.trim(),
         notes: notes.trim() || null,
         acquired_at: acquiredAt.trim() || null,
+        basis_quantity: basisQuantity.trim(),
+        // A new share count is dated by the server from the latest snapshot.
+        as_of_date:
+          basisQuantity.trim() === storedQuantity ? (existing?.as_of_date ?? null) : null,
       }),
-    onSuccess: () => {
-      setError(null);
-      queryClient.invalidateQueries({ queryKey: ["holdings"] });
-      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
-      onDone();
-    },
+    onSuccess: refresh,
     onError: (err) => setError(err instanceof Error ? err.message : "Save failed"),
   });
 
   const remove = useMutation({
     mutationFn: () => api.deleteCostBasisOverride(accountId, securityId),
-    onSuccess: () => {
-      setError(null);
-      queryClient.invalidateQueries({ queryKey: ["holdings"] });
-      queryClient.invalidateQueries({ queryKey: ["data-quality"] });
-      onDone();
-    },
+    onSuccess: refresh,
     onError: (err) => setError(err instanceof Error ? err.message : "Delete failed"),
   });
 
@@ -429,12 +511,18 @@ function CostBasisEditor({
       setError("Enter a non-negative dollar amount");
       return;
     }
-    save.mutate(n);
+    const covered = parseFloat(basisQuantity);
+    if (Number.isNaN(covered) || covered === 0) {
+      setError("Enter the number of shares this amount covers");
+      return;
+    }
+    save.mutate();
   };
 
+  const covered = parseFloat(basisQuantity);
   const perShare =
-    value && quantity > 0 && parseFloat(value) > 0
-      ? `≈ $${Math.round(parseFloat(value) / quantity).toLocaleString()}/share`
+    covered > 0 && parseFloat(value) > 0
+      ? `≈ $${Math.round(parseFloat(value) / covered).toLocaleString()}/share`
       : "";
 
   return (
@@ -443,17 +531,24 @@ function CostBasisEditor({
       className="rounded border border-slate-200 bg-white p-3 space-y-2"
     >
       <div className="text-xs text-slate-700">
-        Setting cost basis for <strong>{accountName}</strong> · {quantity.toFixed(4)} sh
+        Setting cost basis for <strong>{accountName}</strong> · {held} sh held
         {currentValue !== null && (
           <> · current value <strong>${currentValue.toLocaleString(undefined, { maximumFractionDigits: 0 })}</strong></>
         )}
+        {existing?.as_of_date && <> · override as of {existing.as_of_date}</>}
       </div>
+      {usesBrokerLots && (
+        <div className="text-xs text-slate-600">
+          This position uses imported broker lots. An override saved here is kept
+          but not used while those lots exist.
+        </div>
+      )}
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex flex-col text-xs text-slate-600">
           Total cost basis ($)
           <input
             type="number"
-            step="0.01"
+            step="any"
             min="0"
             value={value}
             onChange={(e) => setValue(e.target.value)}
@@ -462,6 +557,29 @@ function CostBasisEditor({
             className="mt-1 w-36 rounded border border-slate-300 px-2 py-1 text-sm tabular-nums"
           />
         </label>
+        <label
+          className="flex flex-col text-xs text-slate-600"
+          title="The shares this amount pays for. When the holding moves away from it, the cost basis is marked unreliable."
+        >
+          For shares
+          <input
+            type="number"
+            step="any"
+            value={basisQuantity}
+            onChange={(e) => setBasisQuantity(e.target.value)}
+            className="mt-1 w-32 rounded border border-slate-300 px-2 py-1 text-sm tabular-nums"
+          />
+        </label>
+        {parseFloat(basisQuantity) !== parseFloat(held) && (
+          <button
+            type="button"
+            onClick={() => setBasisQuantity(held)}
+            className="rounded bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800 hover:bg-amber-200"
+            title="Use this once the total above covers every share held now"
+          >
+            Use {held} held
+          </button>
+        )}
         <label
           className="flex flex-col text-xs text-slate-600"
           title="Date the shares were originally acquired (e.g., ACATS source-broker purchase date). Used as the SPY counterfactual anchor in Trade Timeline + Position Alpha. Leave blank for unknown."
@@ -492,7 +610,7 @@ function CostBasisEditor({
         >
           {save.isPending ? "Saving…" : "Save (manual)"}
         </button>
-        {existingOverride && (
+        {existing && (
           <button
             type="button"
             onClick={() => remove.mutate()}

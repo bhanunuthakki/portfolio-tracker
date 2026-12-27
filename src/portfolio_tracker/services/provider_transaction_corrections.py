@@ -356,7 +356,12 @@ def apply_settlement_date_rule(
 
 
 def record_operation_run(
-    session: Session, operation: str, plan_digest: str, receipt: Mapping[str, object]
+    session: Session,
+    operation: str,
+    plan_digest: str,
+    receipt: Mapping[str, object],
+    *,
+    idempotency_key: str | None = None,
 ) -> str:
     """Append one succeeded run to `operation_runs` in the caller's transaction."""
     run_id = uuid.uuid4().hex
@@ -370,7 +375,7 @@ def record_operation_run(
         {
             "run_id": run_id,
             "operation": operation,
-            "idempotency_key": f"{operation}:{run_id}",
+            "idempotency_key": idempotency_key or f"{operation}:{run_id}",
             "plan_digest": plan_digest,
             "at": datetime.now(UTC).isoformat(),
             "receipt_json": json.dumps(receipt, sort_keys=True),

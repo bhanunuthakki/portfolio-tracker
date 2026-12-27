@@ -2946,6 +2946,326 @@
         "title": "MatchedShareTransfer",
         "type": "object"
       },
+      "OpenTaxLotCoverageV1": {
+        "description": "Counts over the held, non-cash positions the filters select.",
+        "properties": {
+          "positions_held": {
+            "title": "Positions Held",
+            "type": "integer"
+          },
+          "positions_held_with_lots": {
+            "title": "Positions Held With Lots",
+            "type": "integer"
+          },
+          "positions_matched": {
+            "title": "Positions Matched",
+            "type": "integer"
+          },
+          "positions_not_held": {
+            "title": "Positions Not Held",
+            "type": "integer"
+          },
+          "positions_quantity_mismatch": {
+            "title": "Positions Quantity Mismatch",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "positions_held",
+          "positions_held_with_lots",
+          "positions_matched",
+          "positions_quantity_mismatch",
+          "positions_not_held"
+        ],
+        "title": "OpenTaxLotCoverageV1",
+        "type": "object"
+      },
+      "OpenTaxLotPositionV1": {
+        "description": "One position's lots, summed and compared with the quantity held.",
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "integer"
+          },
+          "adjusted_cost_basis": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Adjusted Cost Basis",
+            "type": "string"
+          },
+          "held_quantity": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Held Quantity"
+          },
+          "holdings_as_of": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdings As Of"
+          },
+          "lot_count": {
+            "title": "Lot Count",
+            "type": "integer"
+          },
+          "lot_quantity": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Lot Quantity",
+            "type": "string"
+          },
+          "lots_as_of": {
+            "format": "date",
+            "title": "Lots As Of",
+            "type": "string"
+          },
+          "quantity_delta": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quantity Delta"
+          },
+          "security_id": {
+            "title": "Security Id",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "matched",
+              "quantity_mismatch",
+              "not_held",
+              "no_snapshot"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "ticker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticker"
+          }
+        },
+        "required": [
+          "account_id",
+          "security_id",
+          "ticker",
+          "lot_count",
+          "lot_quantity",
+          "held_quantity",
+          "quantity_delta",
+          "adjusted_cost_basis",
+          "lots_as_of",
+          "holdings_as_of",
+          "status"
+        ],
+        "title": "OpenTaxLotPositionV1",
+        "type": "object"
+      },
+      "OpenTaxLotV1": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "integer"
+          },
+          "acquisition_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acquisition Date"
+          },
+          "adjusted_cost_basis": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Adjusted Cost Basis",
+            "type": "string"
+          },
+          "as_of_date": {
+            "format": "date",
+            "title": "As Of Date",
+            "type": "string"
+          },
+          "broker_format": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Broker Format"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "covered": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Covered"
+          },
+          "import_batch_id": {
+            "title": "Import Batch Id",
+            "type": "string"
+          },
+          "lot_id": {
+            "title": "Lot Id",
+            "type": "integer"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "quantity": {
+            "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+            "title": "Quantity",
+            "type": "string"
+          },
+          "security_id": {
+            "title": "Security Id",
+            "type": "integer"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "term": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Term"
+          },
+          "ticker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticker"
+          },
+          "wash_sale_disallowed": {
+            "anyOf": [
+              {
+                "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wash Sale Disallowed"
+          }
+        },
+        "required": [
+          "lot_id",
+          "account_id",
+          "security_id",
+          "ticker",
+          "quantity",
+          "acquisition_date",
+          "cost_basis",
+          "adjusted_cost_basis",
+          "covered",
+          "wash_sale_disallowed",
+          "term",
+          "source",
+          "broker_format",
+          "as_of_date",
+          "import_batch_id",
+          "notes"
+        ],
+        "title": "OpenTaxLotV1",
+        "type": "object"
+      },
+      "OpenTaxLotsV1Result": {
+        "properties": {
+          "coverage": {
+            "$ref": "#/components/schemas/OpenTaxLotCoverageV1"
+          },
+          "lots": {
+            "items": {
+              "$ref": "#/components/schemas/OpenTaxLotV1"
+            },
+            "title": "Lots",
+            "type": "array"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/V1Meta"
+          },
+          "positions": {
+            "items": {
+              "$ref": "#/components/schemas/OpenTaxLotPositionV1"
+            },
+            "title": "Positions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "meta",
+          "coverage",
+          "positions",
+          "lots"
+        ],
+        "title": "OpenTaxLotsV1Result",
+        "type": "object"
+      },
       "OperationPreviewRequestV1": {
         "properties": {
           "inputs": {
@@ -4922,6 +5242,22 @@
             ],
             "title": "Cost Basis Source"
           },
+          "cost_basis_unreliable": {
+            "default": false,
+            "title": "Cost Basis Unreliable",
+            "type": "boolean"
+          },
+          "cost_basis_unreliable_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis Unreliable Reason"
+          },
           "market_value": {
             "anyOf": [
               {
@@ -5245,6 +5581,22 @@
               }
             ],
             "title": "Cost Basis"
+          },
+          "cost_basis_unreliable": {
+            "default": false,
+            "title": "Cost Basis Unreliable",
+            "type": "boolean"
+          },
+          "cost_basis_unreliable_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis Unreliable Reason"
           },
           "market_value": {
             "anyOf": [
@@ -6365,7 +6717,7 @@
   "info": {
     "description": "Versioned consumer-read contract for portfolio facts. See docs/api/v1-overview.md for envelope and freshness semantics.",
     "title": "Portfolio Data Service API",
-    "version": "1.4.0"
+    "version": "1.5.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -7412,6 +7764,74 @@
           }
         },
         "summary": "Health",
+        "tags": [
+          "v1"
+        ]
+      }
+    },
+    "/api/v1/open-tax-lots": {
+      "get": {
+        "description": "Open tax lots imported from broker exports, and whether each position's\nlots still add up to the quantity held. A held position without lots is\ncounted, not listed.",
+        "operationId": "open_tax_lots_v1_api_v1_open_tax_lots_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ticker",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ticker"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenTaxLotsV1Result"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Open Tax Lots V1",
         "tags": [
           "v1"
         ]

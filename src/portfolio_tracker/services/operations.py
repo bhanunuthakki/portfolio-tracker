@@ -233,6 +233,13 @@ _SPECS: dict[str, _Spec] = {
         "python -m portfolio_tracker.jobs.import_account_valuation_manifest",
         backup=True,
     ),
+    "import_open_tax_lots": _cli_entry(
+        "import_open_tax_lots",
+        "local_write",
+        "Replace open tax lots from a broker CSV (preview, digest, commit).",
+        "python -m portfolio_tracker.jobs.import_open_tax_lots",
+        backup=True,
+    ),
 }
 
 

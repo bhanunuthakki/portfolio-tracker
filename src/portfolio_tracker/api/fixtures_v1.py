@@ -16,6 +16,7 @@ Scenarios:
   * ``transactions.json``                — cursor-paginated normalized transactions
   * ``cash-flows.json``                  — TWR-classified external flows
   * ``securities.json``                  — security master + Classification
+  * ``open-tax-lots.json``               — imported open lots + reconciliation
   * ``positions.json``                   — consolidated positions (older positions-v1 shape)
   * ``position-snapshots.json``          — historical observed holdings, bounded window
   * ``data-quality.json``                — enveloped data-quality findings
@@ -54,6 +55,7 @@ from portfolio_tracker.models import (
     HoldingSnapshot,
     InvestmentTransaction,
     Item,
+    OpenTaxLot,
     PolicyState,
     PolicyWeight,
     Price,
@@ -403,6 +405,61 @@ def _after_tax_result(session: Session, compute: Callable[..., Any]) -> Any:
     return compute(session, tax_year, Decimal("0.37"), Decimal("0.20"))
 
 
+def _open_tax_lots_result(session: Session, build: Callable[..., Any]) -> Any:
+    """Seed synthetic lots last, so no other fixture sees them: the Roth's AAAA
+    lots add up to the holding, the brokerage's BBBB lot covers only part of it."""
+    account_ids = {account.name: account.account_id for account in session.query(Account)}
+    security_ids = {security.ticker: security.security_id for security in session.query(Security)}
+
+    def lot(account: str, ticker: str, quantity: str, basis: str, **fields: Any) -> OpenTaxLot:
+        return OpenTaxLot(
+            account_id=account_ids[account],
+            security_id=security_ids[ticker],
+            quantity=Decimal(quantity),
+            adjusted_cost_basis=Decimal(basis),
+            broker_format="canonical",
+            as_of_date=_FRESH,
+            import_batch_id="fixture-open-tax-lots-1",
+            **fields,
+        )
+
+    session.add_all(
+        [
+            lot(
+                "Example Roth IRA",
+                "AAAA",
+                "60",
+                "5400",
+                acquisition_date=date(2024, 3, 4),
+                covered=True,
+                term="long",
+            ),
+            lot(
+                "Example Roth IRA",
+                "AAAA",
+                "40",
+                "4000",
+                acquisition_date=date(2026, 2, 2),
+                covered=True,
+                term="short",
+            ),
+            lot(
+                "Example Brokerage",
+                "BBBB",
+                "45",
+                "4550",
+                acquisition_date=date(2025, 10, 6),
+                cost_basis=Decimal(4500),
+                wash_sale_disallowed=Decimal(50),
+                covered=True,
+                term="short",
+            ),
+        ]
+    )
+    session.flush()
+    return build(session, today=FIXTURE_TODAY, generated_at=FIXTURE_GENERATED_AT)
+
+
 def build_fixture_payloads() -> dict[str, dict[str, Any]]:
     from portfolio_tracker.api.routes.v1 import HealthV1, ProviderHealthV1, build_data_quality_v1
     from portfolio_tracker.services.after_tax import compute_after_tax
@@ -436,6 +493,7 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
         build_securities_result,
         build_transactions_page,
     )
+    from portfolio_tracker.services.v1_open_tax_lots import build_open_tax_lots_result
     from portfolio_tracker.services.v1_snapshot import (
         build_portfolio_snapshot,
         build_positioning_v1,
@@ -562,6 +620,7 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
             ]
         )
         session.flush()
+        open_tax_lots = _open_tax_lots_result(session, build_open_tax_lots_result)
         benchmark_policy = BenchmarkPolicyV1Result(
             meta=benchmark_policy_meta(
                 session, today=FIXTURE_TODAY, generated_at=FIXTURE_GENERATED_AT
@@ -588,6 +647,7 @@ def build_fixture_payloads() -> dict[str, dict[str, Any]]:
             "exit-quality.json": exit_quality.model_dump(mode="json"),
             "after-tax.json": after_tax.model_dump(mode="json"),
             "benchmark-policy.json": benchmark_policy.model_dump(mode="json"),
+            "open-tax-lots.json": open_tax_lots.model_dump(mode="json"),
         }
 
     def partial(session: Session) -> dict[str, Any]:

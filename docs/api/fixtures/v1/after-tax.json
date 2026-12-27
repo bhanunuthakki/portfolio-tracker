@@ -50,7 +50,7 @@
     },
     "methodology": "after_tax.realized_1099b",
     "methodology_version": "1",
-    "schema_version": "1.4.0",
+    "schema_version": "1.5.0",
     "source_providers": [
       "plaid",
       "snaptrade"

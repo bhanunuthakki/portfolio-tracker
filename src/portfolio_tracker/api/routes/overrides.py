@@ -2,7 +2,8 @@
 
 Override types:
   * cost-basis  — total dollars paid for a position in a specific account.
-    Used when Plaid/SnapTrade returns NULL cost_basis.
+    Used when Plaid/SnapTrade returns NULL cost_basis. Records the quantity it
+    covers, so a later trade marks it stale (`services/cost_basis.py`).
   * ticker      — yfinance-compatible symbol for a security Plaid couldn't
     ticker. Re-run `jobs/prices.py` after setting one to populate history.
   * transaction — per-tx cashflow classification override. Lets the user
@@ -16,6 +17,8 @@ All endpoints are idempotent (PUT semantics — set or replace).
 
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -26,6 +29,7 @@ from portfolio_tracker.db import get_session
 from portfolio_tracker.models import (
     Account,
     CostBasisOverride,
+    HoldingSnapshot,
     InvestmentTransaction,
     Security,
     SecurityClassification,
@@ -60,6 +64,50 @@ router = APIRouter(prefix="/api/overrides", tags=["overrides"])
 # ---- cost basis -----------------------------------------------------------
 
 
+def _serialize_cost_basis(
+    ov: CostBasisOverride, account: Account, security: Security
+) -> CostBasisOverrideOut:
+    return CostBasisOverrideOut(
+        account_id=ov.account_id,
+        security_id=ov.security_id,
+        account_name=account.name,
+        ticker=security.ticker,
+        security_name=security.name,
+        total_cost_basis=ov.total_cost_basis,
+        notes=ov.notes,
+        source=ov.source,
+        acquired_at=ov.acquired_at,
+        basis_quantity=ov.basis_quantity,
+        as_of_date=ov.as_of_date,
+        updated_at=ov.updated_at,
+    )
+
+
+def _covered_quantity(
+    session: Session, body: CostBasisOverrideIn
+) -> tuple[Decimal | None, date | None]:
+    """What the override covers: the caller's values, completed from the latest
+    snapshot of the position (on or before `as_of_date` when that is given)."""
+    if body.basis_quantity is not None and body.as_of_date is not None:
+        return body.basis_quantity, body.as_of_date
+    query = (
+        select(HoldingSnapshot)
+        .where(HoldingSnapshot.account_id == body.account_id)
+        .where(HoldingSnapshot.security_id == body.security_id)
+        .order_by(HoldingSnapshot.snapshot_date.desc())
+        .limit(1)
+    )
+    if body.as_of_date is not None:
+        query = query.where(HoldingSnapshot.snapshot_date <= body.as_of_date)
+    snapshot = session.scalars(query).one_or_none()
+    if snapshot is None:
+        return body.basis_quantity, body.as_of_date
+    return (
+        body.basis_quantity if body.basis_quantity is not None else snapshot.quantity,
+        body.as_of_date or snapshot.snapshot_date,
+    )
+
+
 @router.get("/cost-basis", response_model=list[CostBasisOverrideOut])
 def list_cost_basis_overrides(
     session: Annotated[Session, Depends(get_session)],
@@ -70,21 +118,7 @@ def list_cost_basis_overrides(
         .join(Security, Security.security_id == CostBasisOverride.security_id)
         .order_by(Account.name, Security.ticker)
     ).all()
-    return [
-        CostBasisOverrideOut(
-            account_id=ov.account_id,
-            security_id=ov.security_id,
-            account_name=a.name,
-            ticker=s.ticker,
-            security_name=s.name,
-            total_cost_basis=ov.total_cost_basis,
-            notes=ov.notes,
-            source=ov.source,
-            acquired_at=ov.acquired_at,
-            updated_at=ov.updated_at,
-        )
-        for ov, a, s in rows
-    ]
+    return [_serialize_cost_basis(ov, a, s) for ov, a, s in rows]
 
 
 @router.put("/cost-basis", response_model=CostBasisOverrideOut)
@@ -99,6 +133,7 @@ def upsert_cost_basis_override(
     if account is None or security is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "account or security not found")
 
+    basis_quantity, as_of_date = _covered_quantity(session, body)
     existing = session.get(CostBasisOverride, (body.account_id, body.security_id))
     if existing is None:
         existing = CostBasisOverride(
@@ -108,6 +143,8 @@ def upsert_cost_basis_override(
             notes=body.notes,
             source="manual",
             acquired_at=body.acquired_at,
+            basis_quantity=basis_quantity,
+            as_of_date=as_of_date,
         )
         session.add(existing)
     else:
@@ -118,20 +155,11 @@ def upsert_cost_basis_override(
         existing.notes = body.notes
         existing.source = "manual"
         existing.acquired_at = body.acquired_at
+        existing.basis_quantity = basis_quantity
+        existing.as_of_date = as_of_date
     session.commit()
     session.refresh(existing)
-    return CostBasisOverrideOut(
-        account_id=existing.account_id,
-        security_id=existing.security_id,
-        account_name=account.name,
-        ticker=security.ticker,
-        security_name=security.name,
-        total_cost_basis=existing.total_cost_basis,
-        notes=existing.notes,
-        source=existing.source,
-        acquired_at=existing.acquired_at,
-        updated_at=existing.updated_at,
-    )
+    return _serialize_cost_basis(existing, account, security)
 
 
 @router.delete(
