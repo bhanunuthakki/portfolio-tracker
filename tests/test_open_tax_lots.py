@@ -615,7 +615,7 @@ def test_endpoint_reports_lots_and_their_reconciliation(client, session) -> None
 
     body = client.get("/api/v1/open-tax-lots").json()
 
-    assert body["meta"]["schema_version"] == "1.5.0"
+    assert body["meta"]["schema_version"] == "1.6.0"
     assert {
         p["ticker"]: (
             p["status"],

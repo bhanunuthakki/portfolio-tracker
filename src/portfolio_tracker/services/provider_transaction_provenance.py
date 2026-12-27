@@ -28,7 +28,6 @@ from portfolio_tracker.models import (
     CashFlowResolutionKind,
     CashFlowSourceAmountSignBasis,
     CashFlowSourceAttestation,
-    CashFlowSourceAttestationEventLink,
     CashFlowSourceEvent,
     CashFlowSourceGap,
     CashFlowSourceGapReason,
@@ -41,6 +40,10 @@ from portfolio_tracker.provider_delivery import (
     ProviderDeliveryError,
     ProviderDeliveryMetadata,
     canonical_normalized_record_set_sha256,
+)
+from portfolio_tracker.services.capture_store import (
+    load_attestation_event_pairs,
+    update_source_event_membership_intervals,
 )
 from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_decision_payload_sha256,
@@ -514,20 +517,23 @@ def _events_for_attestation(
     attestation: CashFlowSourceAttestation,
 ) -> tuple[CashFlowSourceEvent, ...]:
     if attestation.source_type == CashFlowSourceType.PROVIDER_API:
-        return tuple(
-            session.scalars(
-                select(CashFlowSourceEvent)
-                .join(
-                    CashFlowSourceAttestationEventLink,
-                    CashFlowSourceAttestationEventLink.source_event_id
-                    == CashFlowSourceEvent.source_event_id,
-                )
-                .where(
-                    CashFlowSourceAttestationEventLink.attestation_id == attestation.attestation_id
-                )
-                .order_by(CashFlowSourceEvent.source_event_id)
-            )
+        ev_ids = sorted(
+            {ev_id for _, ev_id in load_attestation_event_pairs(session, (attestation,))}
         )
+        if not ev_ids:
+            return ()
+        events: list[CashFlowSourceEvent] = []
+        for idx in range(0, len(ev_ids), 900):
+            chunk = ev_ids[idx : idx + 900]
+            events.extend(
+                session.scalars(
+                    select(CashFlowSourceEvent).where(
+                        CashFlowSourceEvent.source_event_id.in_(chunk)
+                    )
+                ).all()
+            )
+        events.sort(key=lambda ev: ev.source_event_id)
+        return tuple(events)
     return tuple(
         session.scalars(
             select(CashFlowSourceEvent)
@@ -1092,16 +1098,9 @@ def persist_provider_account_attestation(
     current_decisions_by_event = _preload_current_decisions_by_event(
         session, list(stored_events_by_id)
     )
-    new_links: list[CashFlowSourceAttestationEventLink] = []
     new_decisions: list[CashFlowReconciliationDecision] = []
     needs_lineage_check: list[tuple[_EventSpec, CashFlowReconciliationDecision]] = []
     for event in events:
-        new_links.append(
-            CashFlowSourceAttestationEventLink(
-                attestation_id=attestation.attestation_id,
-                source_event_id=event.source_event_id,
-            )
-        )
         current_decisions = current_decisions_by_event.get(event.source_event_id, [])
         if not current_decisions:
             new_decisions.append(_decision_row(event, captured_at))
@@ -1143,10 +1142,15 @@ def persist_provider_account_attestation(
                     "canonical provider source event has conflicting decision lineage"
                 )
 
-    if new_links:
-        session.add_all(new_links)
     if new_decisions:
         session.add_all(new_decisions)
+    update_source_event_membership_intervals(
+        session,
+        account_id=capture.account_id,
+        source_provider=capture.delivery.provider,
+        delivery_seq=attestation.attestation_id,
+        event_ids=[event.source_event_id for event in events],
+    )
 
     prior_attestations = tuple(
         session.scalars(

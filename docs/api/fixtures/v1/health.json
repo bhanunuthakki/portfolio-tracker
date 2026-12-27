@@ -1,8 +1,11 @@
 {
   "active_account_count": 3,
   "database_ok": true,
+  "expected_migration_version": null,
   "generated_at": "2026-07-23T06:00:00Z",
+  "is_partial": false,
   "is_stale": false,
+  "lagging_account_count": 0,
   "latest_snapshot_date": "2026-07-22",
   "links": {
     "accounts": "/api/v1/accounts",
@@ -11,7 +14,10 @@
     "positioning": "/api/v1/analytics/positioning",
     "positions": "/api/v1/portfolio/positions"
   },
+  "migration_is_current": null,
   "migration_version": "0000example",
+  "oldest_active_snapshot_date": null,
+  "portfolio_revision": null,
   "providers": [
     {
       "configured": true,
@@ -28,6 +34,6 @@
       "name": "snaptrade"
     }
   ],
-  "schema_version": "1.5.0",
+  "schema_version": "1.6.0",
   "status": "ok"
 }

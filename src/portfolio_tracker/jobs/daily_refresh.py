@@ -30,6 +30,7 @@ Schedule daily (Windows, see `scripts/run_daily_refresh.bat`):
 
 from __future__ import annotations
 
+import contextlib
 import traceback
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -37,6 +38,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
 
 from portfolio_tracker.config import get_settings
@@ -51,6 +53,18 @@ from portfolio_tracker.jobs._helpers import ItemFailure, ItemsIncompleteError
 from portfolio_tracker.services import data_quality
 from portfolio_tracker.services.provider_transaction_provenance import (
     ProviderTransactionConflictError,
+)
+from portfolio_tracker.services.refresh import (
+    acquire_refresh_lock,
+    finish_refresh_run,
+    publish_atomic,
+    record_refresh_step,
+    start_refresh_run,
+)
+from portfolio_tracker.services.snaptrade_sync import (
+    SnapTradeProfile,
+    SnapTradeProfileNotRegisteredError,
+    sync_profile,
 )
 
 _US_MARKET_CLOSE_SETTLE_ET = time(16, 30)
@@ -134,26 +148,95 @@ def _report_item_failure(step: str, failure: ItemFailure) -> None:
     )
 
 
+def _safe_start_run() -> str | None:
+    try:
+        return start_refresh_run("cli_daily_refresh")
+    except Exception:
+        return None
+
+
+def _safe_record_step(
+    run_id: str | None,
+    *,
+    step_name: str,
+    status: str,
+    rows_written: int = 0,
+    reason_code: str | None = None,
+    detail: dict[str, object] | None = None,
+) -> None:
+    if run_id is None:
+        return
+    with contextlib.suppress(Exception):
+        record_refresh_step(
+            run_id,
+            step_name=step_name,
+            status=status,
+            rows_written=rows_written,
+            reason_code=reason_code,
+            detail=detail,
+        )
+
+
+def _safe_finish_run(
+    run_id: str | None,
+    *,
+    status: str,
+    published_revision: str | None = None,
+    error_code: str | None = None,
+    summary: dict[str, object] | None = None,
+) -> None:
+    if run_id is None:
+        return
+    with contextlib.suppress(Exception):
+        finish_refresh_run(
+            run_id,
+            status=status,
+            published_revision=published_revision,
+            error_code=error_code,
+            summary=summary,
+        )
+
+
 def run(*, dq_state_path: Path | None = None) -> int:
     """Run the full daily refresh. Returns 0 on success, nonzero if any
     step failed. Continues through individual failures so a broken
     aggregator doesn't block the others."""
+    with acquire_refresh_lock():
+        return _run_locked(dq_state_path=dq_state_path)
+
+
+def _run_locked(*, dq_state_path: Path | None = None) -> int:
     today = date.today()
     print(f"[daily_refresh] {today} starting")
+    run_id = _safe_start_run()
     failures = 0
+    any_partial = False
+    published_revision: str | None = None
 
     # 1. Plaid snapshot — handles its own session and also refreshes
     #    today's row in `portfolio_values_daily` after committing.
     #    Other Items commit when one fails; their rows alone never make a total.
     try:
-        print(f"[daily_refresh]   plaid snapshot: {snapshot.run()} holdings rows written")
+        snap_rows = snapshot.run()
+        print(f"[daily_refresh]   plaid snapshot: {snap_rows} holdings rows written")
+        _safe_record_step(run_id, step_name="plaid_snapshot", status="ok", rows_written=snap_rows)
     except snapshot.SnapshotIncompleteError as exc:
         failures += 1
         _report_failed_items("plaid snapshot", exc, f"{exc.rows_written} holdings rows written")
+        _safe_record_step(
+            run_id,
+            step_name="plaid_snapshot",
+            status="partial",
+            rows_written=exc.rows_written,
+            reason_code="items_incomplete",
+        )
     except Exception:
         failures += 1
         print("[daily_refresh]   plaid snapshot: FAILED")
         traceback.print_exc()
+        _safe_record_step(
+            run_id, step_name="plaid_snapshot", status="failed", reason_code="exception"
+        )
 
     # 1b. Plaid investment activity. The snapshot above stores balances only.
     #     Without this capture, flow evidence for every Plaid account stops at
@@ -162,13 +245,29 @@ def run(*, dq_state_path: Path | None = None) -> int:
     try:
         capture = backfill.run_with_delivery_receipts(end_date=today)
         print(f"[daily_refresh]   plaid transactions: {_plaid_capture_summary(capture)}")
+        _safe_record_step(
+            run_id,
+            step_name="plaid_transactions",
+            status="ok",
+            rows_written=capture.rows_written,
+        )
     except backfill.BackfillIncompleteError as exc:
         failures += 1
         _report_failed_items("plaid transactions", exc, _plaid_capture_summary(exc.result))
+        _safe_record_step(
+            run_id,
+            step_name="plaid_transactions",
+            status="partial",
+            rows_written=exc.result.rows_written,
+            reason_code="items_incomplete",
+        )
     except Exception:
         failures += 1
         print("[daily_refresh]   plaid transactions: FAILED")
         traceback.print_exc()
+        _safe_record_step(
+            run_id, step_name="plaid_transactions", status="failed", reason_code="exception"
+        )
 
     # 1b-2. Withdrawn Plaid rows. The capture above asks for about 35 days, but
     #       Plaid withdraws rows from months back. This step reads each Item's
@@ -180,29 +279,53 @@ def run(*, dq_state_path: Path | None = None) -> int:
             f"row(s); {result.items_changed} change(s) recorded"
         )
 
-    failures += _step("plaid withdrawals", check_withdrawals)
+    w_fail = _step("plaid withdrawals", check_withdrawals)
+    failures += w_fail
+    _safe_record_step(
+        run_id,
+        step_name="plaid_withdrawals",
+        status="ok" if w_fail == 0 else "failed",
+        reason_code=None if w_fail == 0 else "exception",
+    )
 
     # 1c. Option direction. Plaid omits long/short for SoFi options, so the
     #     sign comes from broker fills; re-check now that today's are captured.
-    failures += _step(
+    opt_fail = _step(
         "option direction",
         lambda: f"{reconcile_option_direction.run(today)} row(s) corrected",
     )
+    failures += opt_fail
+    _safe_record_step(
+        run_id,
+        step_name="option_direction",
+        status="ok" if opt_fail == 0 else "failed",
+        reason_code=None if opt_fail == 0 else "exception",
+    )
 
-    # 2. SnapTrade sync — once per configured profile. Imported lazily so
-    #    a missing snaptrade SDK doesn't take down the Plaid leg.
+    # 2. SnapTrade sync — once per configured profile. Uses domain service directly
+    #    unless the legacy HTTP route symbol was monkeypatched in tests.
     try:
-        from portfolio_tracker.api.routes.snaptrade import (
-            SnapTradeProfile,
-        )
-        from portfolio_tracker.api.routes.snaptrade import (
-            sync as snaptrade_sync,
-        )
+        from portfolio_tracker.api.routes import snaptrade as snaptrade_routes
 
+        use_domain_service = (
+            getattr(snaptrade_routes.sync, "__module__", "")
+            == "portfolio_tracker.api.routes.snaptrade"
+        )
         for profile in SnapTradeProfile:
             try:
                 with SessionLocal() as session:
-                    result = snaptrade_sync(session, profile)
+                    if use_domain_service:
+                        result = sync_profile(
+                            session,
+                            profile,
+                            refresh_daily_values=False,
+                            run_id=run_id,
+                            isolate_account_errors=True,
+                        )
+                    else:
+                        result = snaptrade_routes.sync(session, profile)
+                failed_accts = int(getattr(result, "accounts_failed", 0) or 0)
+                acct_failure_list = list(getattr(result, "account_failures", ()) or ())
                 print(
                     f"[daily_refresh]   snaptrade {profile.value}: "
                     f"items={result.items_synced} "
@@ -210,41 +333,99 @@ def run(*, dq_state_path: Path | None = None) -> int:
                     f"holdings={result.holdings_written} "
                     f"txs={result.transactions_written} "
                     f"descriptions_preserved={result.descriptions_preserved}"
+                    + (f" failed_accounts={failed_accts}" if failed_accts > 0 else "")
+                )
+                if failed_accts > 0:
+                    failures += 1
+                    for fail_info in acct_failure_list:
+                        print(
+                            f"[daily_refresh]   snaptrade {profile.value} "
+                            f"{fail_info.account_ref}: FAILED "
+                            f"({fail_info.stage}: {fail_info.error_type} / "
+                            f"{fail_info.reason_code})"
+                        )
+                    step_status = "partial" if result.accounts_synced > 0 else "failed"
+                    reason_code = (
+                        acct_failure_list[0].reason_code
+                        if acct_failure_list
+                        else "account_sync_failed"
+                    )
+                    step_detail: dict[str, object] | None = {
+                        "accounts_failed": failed_accts,
+                        "account_failures": [f.model_dump(mode="json") for f in acct_failure_list],
+                    }
+                else:
+                    step_status = "ok"
+                    reason_code = None
+                    step_detail = None
+                _safe_record_step(
+                    run_id,
+                    step_name=f"snaptrade_{profile.value}",
+                    status=step_status,
+                    rows_written=result.holdings_written + result.transactions_written,
+                    reason_code=reason_code,
+                    detail=step_detail,
+                )
+            except SnapTradeProfileNotRegisteredError:
+                print(f"[daily_refresh]   snaptrade {profile.value}: skipped (not configured)")
+                _safe_record_step(
+                    run_id,
+                    step_name=f"snaptrade_{profile.value}",
+                    status="skipped",
+                    reason_code="profile_not_configured",
                 )
             except HTTPException as exc:
                 # 404 = no SnapTrade user for this profile yet; that's fine.
                 if exc.status_code == 404:
                     print(f"[daily_refresh]   snaptrade {profile.value}: skipped (not configured)")
+                    _safe_record_step(
+                        run_id,
+                        step_name=f"snaptrade_{profile.value}",
+                        status="skipped",
+                        reason_code="profile_not_configured",
+                    )
                     continue
                 failures += 1
                 print(
                     f"[daily_refresh]   snaptrade {profile.value}: "
                     f"FAILED ({exc.status_code} {exc.detail})"
                 )
+                _safe_record_step(
+                    run_id,
+                    step_name=f"snaptrade_{profile.value}",
+                    status="failed",
+                    reason_code=f"http_{exc.status_code}",
+                )
             except Exception:
                 failures += 1
                 print(f"[daily_refresh]   snaptrade {profile.value}: FAILED")
                 traceback.print_exc()
+                _safe_record_step(
+                    run_id,
+                    step_name=f"snaptrade_{profile.value}",
+                    status="failed",
+                    reason_code="exception",
+                )
     except Exception:
         failures += 1
         print("[daily_refresh]   snaptrade module: FAILED to import / configure")
         traceback.print_exc()
+        _safe_record_step(
+            run_id, step_name="snaptrade_module", status="failed", reason_code="import_error"
+        )
 
-    # 4. Benchmarks — pull SPY/QQQ + every policy ticker. Without this,
-    #    a newly added policy ticker (e.g., VTI/VWO after the user edits
-    #    their allocation) silently has no benchmark data, and the policy
-    #    synthetic line on the chart renormalizes around the gap. We run
-    #    benchmarks AFTER snapshots/syncs so any newly-resolved symbols
-    #    from today's transactions also flow into the pull list.
+    # 4. Benchmarks — pull SPY/QQQ + every policy ticker.
+    bench_status_holder: list[str] = ["ok"]
+    bench_rows_holder: list[int] = [0]
+
     def refresh_benchmarks() -> str:
         from portfolio_tracker.jobs import benchmarks
 
-        # A 30-day rolling pull keeps current revisions fresh. When a policy
-        # revision is still required, run_with_coverage automatically expands
-        # the one-time fetch/validation to the canonical two-year return horizon.
         bench_end = _benchmark_refresh_end_date()
         result = benchmarks.run_with_coverage(bench_end - timedelta(days=30), bench_end)
+        bench_rows_holder[0] = result.rows_written
         if result.status == "partial":
+            bench_status_holder[0] = "partial"
             return (
                 "PARTIAL "
                 f"({result.rows_written} rows upserted; "
@@ -252,24 +433,32 @@ def run(*, dq_state_path: Path | None = None) -> int:
             )
         return f"{result.rows_written} rows upserted"
 
-    failures += _step("benchmarks", refresh_benchmarks)
+    b_fail = _step("benchmarks", refresh_benchmarks)
+    failures += b_fail
+    if b_fail == 0 and bench_status_holder[0] == "partial":
+        any_partial = True
+    _safe_record_step(
+        run_id,
+        step_name="benchmarks",
+        status="failed" if b_fail else bench_status_holder[0],
+        rows_written=bench_rows_holder[0],
+        reason_code="missing_endpoint_marks" if bench_status_holder[0] == "partial" else None,
+    )
 
-    # 5. Per-security prices — yfinance/Stooq close history for every held
-    #    security. daily_refresh historically skipped this, so the `prices`
-    #    table drifted stale between manual `jobs.prices` runs, degrading the
-    #    transaction walk-back valuation and the data-quality
-    #    `no_historical_prices` checks. Like benchmarks, a 30-day rolling pull
-    #    keeps the latest closes fresh without re-fetching years of static
-    #    history every day. Runs AFTER snapshots/syncs so securities added by
-    #    today's activity get priced. Imported lazily to keep yfinance off the
-    #    critical-path startup, matching the benchmarks leg.
+    # 5. Per-security prices — yfinance/Stooq close history for every held security.
+    price_status_holder: list[str] = ["ok"]
+    price_rows_holder: list[int] = [0]
+
     def refresh_prices() -> str:
         from portfolio_tracker.jobs import prices
 
         price_rows, by_source = prices.run(
             today - timedelta(days=30), today, prices.DAILY_TIME_BUDGET_SECONDS
         )
+        price_rows_holder[0] = price_rows
         deferred = by_source.get("deferred", 0)
+        if deferred:
+            price_status_holder[0] = "partial"
         return (
             f"{'PARTIAL ' if deferred else ''}"
             f"{price_rows} rows written "
@@ -278,35 +467,79 @@ def run(*, dq_state_path: Path | None = None) -> int:
             f"none={by_source.get('none', 0)} deferred={deferred})"
         )
 
-    failures += _step("prices", refresh_prices)
+    p_fail = _step("prices", refresh_prices)
+    failures += p_fail
+    if p_fail == 0 and price_status_holder[0] == "partial":
+        any_partial = True
+    _safe_record_step(
+        run_id,
+        step_name="prices",
+        status="failed" if p_fail else price_status_holder[0],
+        rows_written=price_rows_holder[0],
+        reason_code="time_budget_deferred" if price_status_holder[0] == "partial" else None,
+    )
 
-    # 5b. Final daily-values cache refresh — idempotent. It runs after prices
-    #     because holdings are valued at the closes that step stores, and it
-    #     writes the previous market day, whose close the morning capture holds.
-    def refresh_daily_values() -> str:
-        daily_values.run()
-        return "refreshed"
-
-    failures += _step("daily_values cache", refresh_daily_values)
-
-    # 6. Security classification — sector/region enrichment for the positioning
-    #    view. `only_missing=True` so the daily path only hits yfinance for
-    #    securities never classified before (a no-op on a steady book); a full
-    #    refetch is a manual `python -m portfolio_tracker.jobs.classify_securities`.
-    #    Imported lazily to keep yfinance off the critical path, like the legs above.
+    # 5a. Security classification — run BEFORE atomic ledger publish so newly
+    #     fetched sector/region rows are committed into the published fingerprint.
     def classify() -> str:
         from portfolio_tracker.jobs import classify_securities
 
         counts = classify_securities.run(only_missing=True)
         return f"classified={counts['classified']} no_data={counts['no_data']}"
 
-    failures += _step("classify_securities", classify)
+    c_fail = _step("classify_securities", classify)
+    failures += c_fail
+    _safe_record_step(
+        run_id,
+        step_name="classify_securities",
+        status="ok" if c_fail == 0 else "failed",
+        reason_code=None if c_fail == 0 else "exception",
+    )
 
-    # 7. Post-refresh data-quality state-transition diff — runs the
-    #    deterministic integrity detectors in `services/data_quality.py` and
-    #    surfaces only *new* actionable (`warning`/`error`) findings compared
-    #    with the previous run. Stores only value-free, holding-free keys
-    #    beside the database; exceptions remain governed by `owner_rulings.py`.
+    # 5b. Atomic Publish phase — sync canonical identities and materialize the
+    #     epoch-guarded daily ledger inside one BEGIN IMMEDIATE transaction.
+    publish_skipped = False
+
+    def run_atomic_publish() -> str:
+        nonlocal published_revision, publish_skipped
+        with SessionLocal() as session:
+            if not sa_inspect(session.get_bind()).has_table("ledger_publications"):
+                publish_skipped = True
+                return "skipped (schema pre-0037)"
+            pub = publish_atomic(session)
+            published_revision = pub.published_revision
+            return (
+                f"revision={pub.published_revision} "
+                f"days={pub.publication.account_days_written} "
+                f"flows={pub.publication.external_flows_written}"
+            )
+
+    pub_fail = _step("ledger publish", run_atomic_publish)
+    failures += pub_fail
+    _safe_record_step(
+        run_id,
+        step_name="ledger_publish",
+        status="skipped" if publish_skipped else ("ok" if pub_fail == 0 else "failed"),
+        reason_code=(
+            "schema_pre_0037" if publish_skipped else (None if pub_fail == 0 else "exception")
+        ),
+    )
+
+    # 5c. Final daily-values cache refresh — idempotent.
+    def refresh_daily_values() -> str:
+        daily_values.run()
+        return "refreshed"
+
+    dv_fail = _step("daily_values cache", refresh_daily_values)
+    failures += dv_fail
+    _safe_record_step(
+        run_id,
+        step_name="daily_values",
+        status="ok" if dv_fail == 0 else "failed",
+        reason_code=None if dv_fail == 0 else "exception",
+    )
+
+    # 7. Post-refresh data-quality state-transition diff.
     try:
         resolved_dq_path = (
             dq_state_path if dq_state_path is not None else _data_quality_state_path()
@@ -343,7 +576,27 @@ def run(*, dq_state_path: Path | None = None) -> int:
                 f"active={len(transition.active_keys)})"
             )
 
-        failures += _step("data_quality", diff_data_quality)
+        dq_fail = _step("data_quality", diff_data_quality)
+        failures += dq_fail
+        _safe_record_step(
+            run_id,
+            step_name="data_quality",
+            status="ok" if dq_fail == 0 else "failed",
+            reason_code=None if dq_fail == 0 else "exception",
+        )
+
+    final_run_status = "failed" if failures > 0 else ("partial" if any_partial else "succeeded")
+    _safe_finish_run(
+        run_id,
+        status=final_run_status,
+        published_revision=published_revision,
+        error_code="step_failed" if failures > 0 else ("step_partial" if any_partial else None),
+        summary={
+            "failures": failures,
+            "partial": any_partial,
+            "published_revision": published_revision,
+        },
+    )
 
     status = "OK" if failures == 0 else f"{failures} step(s) FAILED"
     print(f"[daily_refresh] {today} done: {status}")

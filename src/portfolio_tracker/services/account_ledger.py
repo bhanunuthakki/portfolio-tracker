@@ -65,7 +65,7 @@ from portfolio_tracker.models import (
     is_non_investment_subtype,
 )
 from portfolio_tracker.schemas import PerformanceRebuiltAccount
-from portfolio_tracker.services import external_flow_ledger
+from portfolio_tracker.services import external_flow_ledger, owner_rulings
 from portfolio_tracker.services._price_series import SortedPriceSeries
 from portfolio_tracker.services._session_cache import get_session_cache
 from portfolio_tracker.services.account_valuations import (
@@ -93,6 +93,8 @@ from portfolio_tracker.services.owner_rulings import (
     ZeroValueDateRules,
     build_zero_value_date_rules,
 )
+from portfolio_tracker.services.revision import get_portfolio_revision
+from portfolio_tracker.services.revision_cache import domain_cache
 from portfolio_tracker.services.splits import SplitFactors, load_split_factors
 
 FAULT_TOLERANCE_SHARE = Decimal("0.001")
@@ -527,6 +529,7 @@ class _SnapshotRow(NamedTuple):
     institution_price: Decimal | None
     cost_basis: Decimal | None
     currency: str
+    origin: str = "broker"
 
 
 @dataclass(frozen=True)
@@ -1261,7 +1264,8 @@ def _evaluate_snapshot_day(ctx: _LedgerBuildCtx, aid: int, day: date) -> Account
         position_values[key] += val or _ZERO
 
     method: LedgerMethod = "snapshot"
-    obs_key: str | None = "holdings_snapshot"
+    has_manual_rows = any(row.origin != "broker" for row in rows)
+    obs_key: str | None = "manual_holdings_snapshot" if has_manual_rows else "holdings_snapshot"
     if is_st and (rows or (aid in ctx.snaptrade_cash and day in ctx.snaptrade_cash[aid])):
         st_cash, carried_flag = _snaptrade_cash_on(ctx, aid, day)
         if st_cash is None:
@@ -1662,6 +1666,41 @@ def _build_total_only_day(
     return _empty_day(aid, day, "rebuilt", value=val, error_usd=drift, faults=flts)
 
 
+def _detach_security(sec: Security) -> Security:
+    """Return a session-independent transient copy safe to cache across requests."""
+    return Security(
+        security_id=sec.security_id,
+        plaid_security_id=sec.plaid_security_id,
+        ticker=sec.ticker,
+        cusip=sec.cusip,
+        isin=sec.isin,
+        name=sec.name,
+        type=sec.type,
+        currency=sec.currency,
+        is_cash_equivalent=sec.is_cash_equivalent,
+        option_contract_json=sec.option_contract_json,
+    )
+
+
+def _detach_transaction(tx: InvestmentTransaction) -> InvestmentTransaction:
+    """Return a session-independent transient copy safe to cache across requests."""
+    return InvestmentTransaction(
+        plaid_investment_transaction_id=tx.plaid_investment_transaction_id,
+        account_id=tx.account_id,
+        security_id=tx.security_id,
+        date=tx.date,
+        name=tx.name,
+        quantity=tx.quantity,
+        amount=tx.amount,
+        price=tx.price,
+        fees=tx.fees,
+        type=tx.type,
+        subtype=tx.subtype,
+        currency=tx.currency,
+        origin=tx.origin,
+    )
+
+
 def build_account_ledger(
     session: Session,
     start_date: date,
@@ -1670,6 +1709,7 @@ def build_account_ledger(
     account_ids: frozenset[int] | None = None,
     exclude_index_etfs: bool = False,
     ignore_statements_on_rebuilt: bool = False,
+    use_published: bool = True,
 ) -> AccountLedger:
     """Build the single per-account daily ledger over ``[start_date, end_date]``."""
     accts = (
@@ -1686,17 +1726,68 @@ def build_account_ledger(
         accts,
         exclude_index_etfs,
         ignore_statements_on_rebuilt,
+        use_published,
     )
     if ckey in cache:
         return cast("AccountLedger", cache[ckey])
 
+    rev = get_portfolio_revision(session)
+    rev_key = (
+        "account_ledger",
+        "rev_build",
+        rev.engine_id,
+        rev.input_fingerprint_sha256,
+        owner_rulings.ZERO_VALUE_FLOW_THROUGH,
+        owner_rulings.ACCOUNT_INCEPTION_RULINGS,
+        start_date,
+        end_date,
+        accts,
+        exclude_index_etfs,
+        ignore_statements_on_rebuilt,
+        use_published,
+    )
+
+    def _compute() -> AccountLedger:
+        if use_published and not exclude_index_etfs and not ignore_statements_on_rebuilt:
+            from portfolio_tracker.services.ledger_publication import load_published_ledger
+
+            published = load_published_ledger(
+                session,
+                start_date=start_date,
+                end_date=end_date,
+                account_ids=accts,
+                expected_input_fingerprint=rev.input_fingerprint_sha256,
+            )
+            if published is not None:
+                return published
+        return _build_account_ledger_live(
+            session,
+            start_date,
+            end_date,
+            accts=accts,
+            exclude_index_etfs=exclude_index_etfs,
+            ignore_statements_on_rebuilt=ignore_statements_on_rebuilt,
+        )
+
+    ledger = domain_cache.compute_once(rev_key, _compute)
+    cache[ckey] = ledger
+    return ledger
+
+
+def _build_account_ledger_live(
+    session: Session,
+    start_date: date,
+    end_date: date,
+    *,
+    accts: frozenset[int],
+    exclude_index_etfs: bool = False,
+    ignore_statements_on_rebuilt: bool = False,
+) -> AccountLedger:
     date_rules = build_zero_value_date_rules(session, end_date)
     if not accts or end_date < start_date:
-        empty = AccountLedger(
+        return AccountLedger(
             start_date, end_date, accts, {}, {}, {}, {}, {}, (), date_rules, {}, {}
         )
-        cache[ckey] = empty
-        return empty
 
     all_carried = snapshot_market_days(session, accts)
     all_valuations = _load_market_day_valuations(session, date.min, date.max, accts)
@@ -1748,7 +1839,7 @@ def build_account_ledger(
     }
     rows_by_acct_day: dict[tuple[int, date], list[_SnapshotRow]] = defaultdict(list)
     if wanted_labels:
-        for aid, label, sid, qty, iv, ip, cb, curr in session.execute(
+        for aid, label, sid, qty, iv, ip, cb, curr, origin in session.execute(
             select(
                 HoldingSnapshot.account_id,
                 HoldingSnapshot.snapshot_date,
@@ -1758,6 +1849,7 @@ def build_account_ledger(
                 HoldingSnapshot.institution_price,
                 HoldingSnapshot.cost_basis,
                 HoldingSnapshot.currency,
+                HoldingSnapshot.origin,
             ).where(
                 HoldingSnapshot.account_id.in_({a for a, _ in wanted_labels}),
                 HoldingSnapshot.snapshot_date.in_({lb for _, lb in wanted_labels}),
@@ -1774,20 +1866,22 @@ def build_account_ledger(
                         Decimal(ip) if ip is not None else None,
                         Decimal(cb) if cb is not None else None,
                         curr or "USD",
+                        origin or "broker",
                     )
                 )
 
-    all_txs = list(
-        session.scalars(
+    all_txs = [
+        _detach_transaction(tx)
+        for tx in session.scalars(
             select(InvestmentTransaction).where(InvestmentTransaction.account_id.in_(accts))
         )
-    )
+    ]
     sec_ids = {r.security_id for rows in rows_by_acct_day.values() for r in rows} | {
         tx.security_id for tx in all_txs if tx.security_id is not None
     }
     securities = (
         {
-            s.security_id: s
+            s.security_id: _detach_security(s)
             for s in session.scalars(select(Security).where(Security.security_id.in_(sec_ids)))
         }
         if sec_ids
@@ -1815,24 +1909,60 @@ def build_account_ledger(
     days_list = _window_days(effective_start, end_date)
     prices = _PriceResolver(session, securities, key_to_sids, min(all_dates), max(all_dates))
 
+    # Window-independent last-resort unit price from all broker snapshots of
+    # active accounts so AccountDay(aid, day) never varies with [start_date, end_date].
     snap_unit_price: dict[str, Decimal] = {}
-    for (_aid, mday), rows in sorted(rows_by_acct_day.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-        for row in rows:
-            if row.security_id in cash_ids or row.quantity == 0:
-                continue
-            key = key_for_sid.get(row.security_id)
-            bval = _row_broker_value(row)
-            if key is not None and bval is not None and bval != 0:
-                sec = securities.get(row.security_id)
-                if sec and is_option_security(sec):
-                    hint = prices.close_for_key(
-                        key, mday, preferred_sid=row.security_id, max_age_days=_MAX_CARRY_PRICE_DAYS
-                    )[0] or prices.any_price_for_key(key, row.security_id)
-                    denom = abs(option_snapshot_underlying_units(row, hint))
-                else:
-                    denom = abs(row.quantity)
-                if denom != 0:
-                    snap_unit_price[key] = abs(bval) / denom
+    all_broker_snaps = session.execute(
+        select(
+            HoldingSnapshot.account_id,
+            HoldingSnapshot.snapshot_date,
+            HoldingSnapshot.security_id,
+            HoldingSnapshot.quantity,
+            HoldingSnapshot.institution_value,
+            HoldingSnapshot.institution_price,
+            HoldingSnapshot.cost_basis,
+            HoldingSnapshot.currency,
+            HoldingSnapshot.origin,
+        )
+        .where(
+            HoldingSnapshot.account_id.in_(accts),
+            HoldingSnapshot.quantity != 0,
+            HoldingSnapshot.origin == "broker",
+        )
+        .order_by(
+            HoldingSnapshot.snapshot_date,
+            HoldingSnapshot.account_id,
+            HoldingSnapshot.security_id,
+        )
+    ).all()
+    for aid, label, sid, qty, iv, ip, cb, curr, origin in all_broker_snaps:
+        if sid in cash_ids:
+            continue
+        row = _SnapshotRow(
+            aid,
+            sid,
+            Decimal(qty),
+            Decimal(iv) if iv is not None else None,
+            Decimal(ip) if ip is not None else None,
+            Decimal(cb) if cb is not None else None,
+            curr or "USD",
+            origin or "broker",
+        )
+        key = key_for_sid.get(sid)
+        bval = _row_broker_value(row)
+        if key is not None and bval is not None and bval != 0:
+            carried_day = all_carried.get((aid, label))
+            mday = carried_day if carried_day is not None else label
+            sec = securities.get(sid)
+            if sec and is_option_security(sec):
+                hint = prices.close_for_key(
+                    key, mday, preferred_sid=sid, max_age_days=_MAX_CARRY_PRICE_DAYS
+                )[0] or prices.any_price_for_key(key, sid)
+                denom = abs(option_snapshot_underlying_units(row, hint))
+            else:
+                denom = abs(row.quantity)
+            if denom != 0:
+                snap_unit_price[key] = abs(bval) / denom
 
     snaptrade_anchor_pool: dict[int, list[date]] = {}
     for aid, cmap in snaptrade_cash.items():
@@ -1989,7 +2119,7 @@ def build_account_ledger(
             key=lambda a: (a.date, a.account_id, a.kind, a.source_record_id or ""),
         )
     )
-    ledger = AccountLedger(
+    return AccountLedger(
         start_date,
         end_date,
         accts,
@@ -2008,8 +2138,6 @@ def build_account_ledger(
         ctx.provider_capture_date_only,
         all_adjs,
     )
-    cache[ckey] = ledger
-    return ledger
 
 
 def _detect_inferred_drips(
@@ -2285,7 +2413,7 @@ def assess_portfolio_window(
                     for aid in ordered
                     if (d := ledger.day(aid, bday)) is not None
                     and d.observation_key is not None
-                    and d.observation_key != "holdings_snapshot"
+                    and d.observation_key not in {"holdings_snapshot", "manual_holdings_snapshot"}
                 }
             )
         )
@@ -2294,13 +2422,20 @@ def assess_portfolio_window(
         PerformanceRebuiltAccount(
             account_id=aid,
             boundary=cast(Literal["opening", "ending"], boundary),
-            method=acct_day.method,
+            method=(
+                "carried"
+                if acct_day.observation_key == "manual_holdings_snapshot"
+                else cast(Literal["carried", "rebuilt", "statement"], acct_day.method)
+            ),
             value=acct_day.value,
             error_usd=acct_day.error_usd,
         )
         for boundary, bday in (("opening", start_date), ("ending", end_date))
         for aid in sorted(ledger.date_rules.required_on(accts, bday))
-        if (acct_day := ledger.day(aid, bday)) is not None and acct_day.method != "snapshot"
+        if (acct_day := ledger.day(aid, bday)) is not None
+        and (
+            acct_day.method != "snapshot" or acct_day.observation_key == "manual_holdings_snapshot"
+        )
     ]
 
     bridges: dict[int, AccountPeriodBridge] = {}

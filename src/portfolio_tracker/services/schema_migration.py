@@ -48,15 +48,42 @@ class MigrationRefusedError(RuntimeError):
         self.detail = detail or {}
 
 
+def _empty_str_map() -> dict[str, str]:
+    return {}
+
+
+def _empty_nested_list_map() -> dict[str, list[list[Any]]]:
+    return {}
+
+
+def _empty_str_list_map() -> dict[str, list[str]]:
+    return {}
+
+
 @dataclass(frozen=True)
 class SchemaSnapshot:
     revision: str | None
     tables: dict[str, list[list[Any]]]  # table -> PRAGMA table_info rows (cid dropped)
-    indexes: dict[str, str]  # index name -> CREATE sql
+    indexes: dict[str, str]  # index name -> CREATE INDEX sql
     content: dict[str, str]  # table -> sha256 of rows over its columns (never printed)
+    triggers: dict[str, str] = field(default_factory=_empty_str_map)
+    views: dict[str, str] = field(default_factory=_empty_str_map)
+    foreign_keys: dict[str, list[list[Any]]] = field(default_factory=_empty_nested_list_map)
+    auto_indexes: dict[str, list[list[Any]]] = field(default_factory=_empty_nested_list_map)
+    check_constraints: dict[str, list[str]] = field(default_factory=_empty_str_list_map)
 
     def schema_sha256(self) -> str:
-        return _sha256({"tables": self.tables, "indexes": self.indexes})
+        return _sha256(
+            {
+                "tables": self.tables,
+                "indexes": self.indexes,
+                "triggers": self.triggers,
+                "views": self.views,
+                "foreign_keys": self.foreign_keys,
+                "auto_indexes": self.auto_indexes,
+                "check_constraints": self.check_constraints,
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -110,6 +137,94 @@ def _revision(conn: sqlite3.Connection) -> str | None:
     return None if row is None else str(row[0])
 
 
+def _extract_check_constraints(create_sql: str) -> list[str]:
+    """Extract normalized CHECK (...) expressions from a CREATE TABLE statement."""
+    checks: list[str] = []
+    upper = create_sql.upper()
+    pos = 0
+    length = len(create_sql)
+    while pos < length:
+        idx = upper.find("CHECK", pos)
+        if idx < 0:
+            break
+        if idx > 0 and (create_sql[idx - 1].isalnum() or create_sql[idx - 1] == "_"):
+            pos = idx + 5
+            continue
+        cursor = idx + 5
+        while cursor < length and create_sql[cursor].isspace():
+            cursor += 1
+        if cursor >= length or create_sql[cursor] != "(":
+            pos = idx + 5
+            continue
+        depth = 0
+        start = cursor
+        in_single = False
+        in_double = False
+        while cursor < length:
+            ch = create_sql[cursor]
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        raw_expr = create_sql[start : cursor + 1]
+                        checks.append(" ".join(raw_expr.split()))
+                        cursor += 1
+                        break
+            cursor += 1
+        pos = cursor
+    return sorted(checks)
+
+
+def _table_foreign_keys(conn: sqlite3.Connection, table_name: str) -> list[list[Any]]:
+    rows = conn.execute(f"PRAGMA foreign_key_list({_quote(table_name)})").fetchall()
+    # Group multi-column foreign keys by their id, then drop the arbitrary SQLite id.
+    grouped: dict[int, list[tuple[int, str, str, str, str, str, str]]] = {}
+    for row in rows:
+        fk_id = int(row[0])
+        grouped.setdefault(fk_id, []).append(
+            (
+                int(row[1]),
+                str(row[2]),
+                str(row[3]),
+                str(row[4] or ""),
+                str(row[5] or ""),
+                str(row[6] or ""),
+                str(row[7] or ""),
+            )
+        )
+    normalized: list[list[Any]] = []
+    for parts in grouped.values():
+        ordered = sorted(parts, key=lambda item: item[0])
+        normalized.append([[p[1], p[2], p[3], p[4], p[5], p[6]] for p in ordered])
+    return sorted(normalized)
+
+
+def _table_auto_indexes(conn: sqlite3.Connection, table_name: str) -> list[list[Any]]:
+    rows = conn.execute(f"PRAGMA index_list({_quote(table_name)})").fetchall()
+    auto: list[list[Any]] = []
+    for row in rows:
+        origin = str(row[3])
+        if origin not in {"u", "pk"}:
+            continue
+        idx_name = str(row[1])
+        unique_flag = bool(row[2])
+        cols = [
+            str(col[2])
+            for col in sorted(
+                conn.execute(f"PRAGMA index_info({_quote(idx_name)})").fetchall(),
+                key=lambda item: int(item[0]),
+            )
+        ]
+        auto.append([origin, unique_flag, cols])
+    return sorted(auto)
+
+
 def snapshot(
     conn: sqlite3.Connection, *, content_columns: dict[str, list[str]] | None = None
 ) -> SchemaSnapshot:
@@ -120,6 +235,9 @@ def snapshot(
     """
     tables: dict[str, list[list[Any]]] = {}
     content: dict[str, str] = {}
+    foreign_keys: dict[str, list[list[Any]]] = {}
+    auto_indexes: dict[str, list[list[Any]]] = {}
+    check_constraints: dict[str, list[str]] = {}
     table_rows = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
         "ORDER BY name"
@@ -131,6 +249,9 @@ def snapshot(
         tables[name] = info
         if name == "alembic_version":
             continue
+        foreign_keys[name] = _table_foreign_keys(conn, name)
+        auto_indexes[name] = _table_auto_indexes(conn, name)
+        check_constraints[name] = _extract_check_constraints(sql_text)
         columns = [str(col[0]) for col in info]
         if content_columns is not None and name in content_columns:
             columns = [c for c in content_columns[name] if c in columns]
@@ -164,11 +285,35 @@ def snapshot(
     indexes = {
         str(row[0]): str(row[1])
         for row in conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type IN ('index','trigger','view') "
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' "
             "AND sql IS NOT NULL ORDER BY name"
         )
     }
-    return SchemaSnapshot(_revision(conn), tables, indexes, content)
+    triggers = {
+        str(row[0]): str(row[1])
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND sql IS NOT NULL ORDER BY name"
+        )
+    }
+    views = {
+        str(row[0]): str(row[1])
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'view' "
+            "AND sql IS NOT NULL ORDER BY name"
+        )
+    }
+    return SchemaSnapshot(
+        _revision(conn),
+        tables,
+        indexes,
+        content,
+        triggers=triggers,
+        views=views,
+        foreign_keys=foreign_keys,
+        auto_indexes=auto_indexes,
+        check_constraints=check_constraints,
+    )
 
 
 def classify(
@@ -198,11 +343,33 @@ def classify(
             if not_null and default is None:
                 changed.append(f"column not null without default: {table}.{name}")
             added_columns.append(f"{table}.{name}")
+        if before.foreign_keys.get(table, []) != after.foreign_keys.get(table, []):
+            changed.append(f"foreign keys changed: {table}")
+        if before.auto_indexes.get(table, []) != after.auto_indexes.get(table, []):
+            changed.append(f"unique/pk constraints changed: {table}")
+        if before.check_constraints.get(table, []) != after.check_constraints.get(table, []):
+            changed.append(f"check constraints changed: {table}")
         if before.content.get(table) != after.content.get(table):
             changed.append(f"row content changed: {table}")
     for index, sql in before.indexes.items():
         if after.indexes.get(index) != sql:
             changed.append(f"index removed or changed: {index}")
+    for trigger_name in sorted(set(before.triggers) | set(after.triggers)):
+        if before.triggers.get(trigger_name) != after.triggers.get(trigger_name):
+            if trigger_name not in before.triggers:
+                changed.append(f"trigger added: {trigger_name}")
+            elif trigger_name not in after.triggers:
+                changed.append(f"trigger removed: {trigger_name}")
+            else:
+                changed.append(f"trigger changed: {trigger_name}")
+    for view_name in sorted(set(before.views) | set(after.views)):
+        if before.views.get(view_name) != after.views.get(view_name):
+            if view_name not in before.views:
+                changed.append(f"view added: {view_name}")
+            elif view_name not in after.views:
+                changed.append(f"view removed: {view_name}")
+            else:
+                changed.append(f"view changed: {view_name}")
     detail = {
         "added_tables": added_tables,
         "added_columns": sorted(added_columns),

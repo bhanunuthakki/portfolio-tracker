@@ -35,7 +35,11 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker import plaid_client
 from portfolio_tracker.crypto import decrypt_token
-from portfolio_tracker.db import SessionLocal
+from portfolio_tracker.db import (
+    SessionLocal,
+    prepare_immediate_write,
+    release_clean_read_transaction,
+)
 from portfolio_tracker.jobs._helpers import (
     INVESTMENT_ACCOUNT_TYPES,
     ItemFailure,
@@ -48,6 +52,7 @@ from portfolio_tracker.jobs._helpers import (
 from portfolio_tracker.models import (
     Account,
     CashFlowSourceAttestation,
+    CashFlowSourceType,
     InvestmentTransaction,
     Item,
 )
@@ -56,6 +61,7 @@ from portfolio_tracker.provider_delivery import (
     ProviderPayloadError,
     canonical_normalized_record_set_sha256,
 )
+from portfolio_tracker.services.capture_store import record_transactions_capture_and_diff
 from portfolio_tracker.services.provider_transaction_corrections import (
     ProviderTransactionCorrectionApproval,
 )
@@ -117,6 +123,7 @@ def _adaptive_item_start_date(session: Session, item_id: int, end_date: date) ->
         )
         .where(
             CashFlowSourceAttestation.account_id.in_(account_ids),
+            CashFlowSourceAttestation.source_type == CashFlowSourceType.PROVIDER_API.value,
             CashFlowSourceAttestation.approved_at.is_not(None),
             CashFlowSourceAttestation.superseded_at.is_(None),
         )
@@ -232,11 +239,15 @@ def _backfill_item_with_delivery_receipt(
 ) -> BackfillItemDeliveryReceipt | None:
     if item.plaid_access_token_encrypted is None:
         return None
+    item_id = item.item_id
     access_token = decrypt_token(item.plaid_access_token_encrypted)
+    release_clean_read_transaction(session)
     response = plaid_client.get_investment_transactions(access_token, start_date, end_date)
     captured_at = datetime.now(UTC)
     if response.delivery is None or not response.delivery.is_complete:
         raise ProviderPayloadError("Plaid backfill response is missing a complete delivery receipt")
+    prepare_immediate_write(session)
+    item = session.get_one(Item, item_id)
 
     plaid_account_to_id: dict[str, int] = {}
     for plaid_account in response.accounts:
@@ -306,6 +317,18 @@ def _backfill_item_with_delivery_receipt(
     settlement_dates_moved = 0
     for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
         account_transactions = txs_by_provider_account[provider_account_id]
+        record_transactions_capture_and_diff(
+            session,
+            provider="plaid",
+            account_id=account_id,
+            provider_account_id=provider_account_id,
+            window_start=start_date,
+            window_end=end_date,
+            captured_at=captured_at,
+            transactions=account_transactions,
+            reported_total=len(account_transactions),
+            is_complete=True,
+        )
         try:
             written = persist_provider_account_attestation_with_correction_approvals(
                 session,
