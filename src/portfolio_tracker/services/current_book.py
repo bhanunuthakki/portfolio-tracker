@@ -14,12 +14,13 @@ resolved Market Day's ``AccountDay`` rows, including:
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from portfolio_tracker.models import Account, HoldingSnapshot, Item, Security
@@ -98,32 +99,52 @@ def _latest_raw_broker_values_by_key(
     account_ids: frozenset[int],
     securities: dict[int, Security],
     key_security_ids: dict[str, frozenset[int]],
+    latest_rows: Sequence[tuple[HoldingSnapshot, Account, Security]] | None = None,
 ) -> dict[str, Decimal]:
-    """Sum each active account's latest raw broker institution_value per holding key."""
+    """Sum each active account's latest raw broker institution_value per holding key.
+
+    ``latest_rows`` holds one shared snapshot date, so an account absent from it
+    is read at its own latest date instead.
+    """
     if not account_ids or not key_security_ids:
         return {}
     sid_to_key: dict[int, str] = {}
     for key, sids in key_security_ids.items():
         for sid in sids:
             sid_to_key[sid] = key
-    rows = session.execute(
-        select(
-            HoldingSnapshot.account_id,
-            HoldingSnapshot.snapshot_date,
-            HoldingSnapshot.security_id,
-            HoldingSnapshot.institution_value,
+    latest_values = [
+        (holding.account_id, holding.security_id, holding.institution_value)
+        for holding, _account, _security in latest_rows or ()
+        if holding.account_id in account_ids
+    ]
+    remaining_ids = account_ids - {account_id for account_id, _sid, _value in latest_values}
+    if remaining_ids:
+        latest_dates = (
+            select(
+                HoldingSnapshot.account_id,
+                func.max(HoldingSnapshot.snapshot_date).label("snapshot_date"),
+            )
+            .where(HoldingSnapshot.account_id.in_(remaining_ids))
+            .group_by(HoldingSnapshot.account_id)
+            .subquery()
         )
-        .where(HoldingSnapshot.account_id.in_(account_ids))
-        .order_by(HoldingSnapshot.account_id, HoldingSnapshot.snapshot_date.desc())
-    ).all()
-    latest_date_by_acct: dict[int, date] = {}
+        latest_values.extend(
+            (account_id, sid, value)
+            for account_id, sid, value in session.execute(
+                select(
+                    HoldingSnapshot.account_id,
+                    HoldingSnapshot.security_id,
+                    HoldingSnapshot.institution_value,
+                ).join(
+                    latest_dates,
+                    (HoldingSnapshot.account_id == latest_dates.c.account_id)
+                    & (HoldingSnapshot.snapshot_date == latest_dates.c.snapshot_date),
+                )
+            ).all()
+        )
     totals: dict[str, Decimal] = defaultdict(lambda: _ZERO)
     seen_keys: set[str] = set()
-    for aid, sdate, sid, inst_val in rows:
-        if aid not in latest_date_by_acct:
-            latest_date_by_acct[aid] = sdate
-        if sdate != latest_date_by_acct[aid]:
-            continue
+    for _account_id, sid, inst_val in latest_values:
         key = sid_to_key.get(sid)
         if key is None or inst_val is None:
             continue
@@ -139,6 +160,7 @@ def build_current_book(
     session: Session,
     *,
     market_day: date | None = None,
+    latest_rows: Sequence[tuple[HoldingSnapshot, Account, Security]] | None = None,
 ) -> CurrentBookV1:
     """Build the canonical ``CurrentBookV1`` over the latest ledger market day."""
     active_ids = active_account_ids(session)
@@ -284,7 +306,7 @@ def build_current_book(
         else {}
     )
     raw_broker_by_key = _latest_raw_broker_values_by_key(
-        session, active_ids, securities, ledger.key_security_ids
+        session, active_ids, securities, ledger.key_security_ids, latest_rows
     )
 
     # Merge holding keys that resolve to the same strict CUSIP/ISIN/OCC canonical key.

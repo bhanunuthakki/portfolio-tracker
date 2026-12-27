@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -18,17 +20,22 @@ from portfolio_tracker.models import (
     AccountValuationSourceKind,
     Base,
     Benchmark,
+    CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
+    CashFlowSourceEvent,
     HoldingSnapshot,
     InvestmentTransaction,
     Item,
+    LedgerPublication,
     Price,
     PriceAdjustmentBasis,
     PriceSource,
     RefreshRun,
     RefreshRunStep,
     Security,
+    TransactionOverride,
 )
+from portfolio_tracker.services import external_flow_ledger
 from portfolio_tracker.services.account_ledger import build_account_ledger
 from portfolio_tracker.services.account_valuations import (
     NewAccountValuationObservation,
@@ -36,10 +43,26 @@ from portfolio_tracker.services.account_valuations import (
 )
 from portfolio_tracker.services.beta import compute_beta
 from portfolio_tracker.services.canonical_identity import sync_canonical_identities
-from portfolio_tracker.services.cashflow_source_coverage import canonical_source_event_set_sha256
+from portfolio_tracker.services.cashflow_source_coverage import (
+    canonical_decision_payload_sha256,
+    canonical_source_event_set_sha256,
+)
 from portfolio_tracker.services.current_book import build_current_book
 from portfolio_tracker.services.drawdown import compute_drawdown
-from portfolio_tracker.services.ledger_publication import load_published_ledger, publish_ledger
+from portfolio_tracker.services.external_flow_ledger import (
+    ExternalFlowEntry,
+    ExternalFlowLedger,
+    build_external_flow_ledger,
+)
+from portfolio_tracker.services.holdings_consolidation import latest_holding_rows
+from portfolio_tracker.services.ledger_publication import (
+    _entry_from_json,
+    _entry_to_json,
+    load_published_external_flow_ledger,
+    load_published_ledger,
+    load_published_provenance_classifications,
+    publish_ledger,
+)
 from portfolio_tracker.services.market_day import is_us_market_session
 from portfolio_tracker.services.performance import compute_performance_series
 from portfolio_tracker.services.position_alpha import compute_position_alpha
@@ -686,194 +709,480 @@ def test_current_book_unlinked_canonical_account_id_never_collides_with_account_
         session.close()
 
 
-def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materialized_rows() -> None:
-    """publish_ledger must refuse corrupt provenance digests, and load_published_ledger
-    must verify integrity_receipt_sha256 + per-row ledger_account_days digests and
-    fall back cleanly to live on tampering."""
-    import pytest
-    from sqlalchemy import text
-
-    from portfolio_tracker.models import (
-        CashFlowReconciliationDecision,
-        CashFlowSourceEvent,
-        LedgerAccountDay,
-        LedgerPublication,
-        PublishedExternalFlow,
+def _add_decided_event(
+    session: Session,
+    attestation: CashFlowSourceAttestation,
+    transaction: InvestmentTransaction,
+    *,
+    digit: str,
+    resolution_kind: str,
+    classification: str | None = None,
+    signed_amount: Decimal | None = None,
+    assumption_code: str | None = None,
+    event_date: date | None = None,
+) -> CashFlowSourceEvent:
+    """Add one digest-valid source event for ``transaction`` plus its current decision."""
+    record_id = transaction.plaid_investment_transaction_id
+    resolved = resolution_kind != "unresolved"
+    event = CashFlowSourceEvent(
+        source_event_id=digit * 64,
+        attestation_id=attestation.attestation_id,
+        source_record_id=record_id,
+        source_locator_kind="provider_record",
+        source_locator=record_id,
+        source_row_sha256=digit * 64,
+        activity_date=event_date or transaction.date,
+        source_amount=transaction.amount,
+        source_amount_sign_basis="provider_reported",
+        currency="USD",
     )
-    from portfolio_tracker.services.ledger_publication import ProvenanceIntegrityError
+    session.add(event)
+    session.flush()
+    decision = CashFlowReconciliationDecision(
+        decision_key=digit * 64,
+        source_event_id=event.source_event_id,
+        target_transaction_id=record_id if resolved else None,
+        resolution_kind=resolution_kind,
+        classification=classification,
+        signed_external_amount=signed_amount,
+        effective_date=transaction.date if resolved else None,
+        effective_date_basis="provider_posting" if resolved else None,
+        effective_timezone="provider-date" if resolved else None,
+        decision_authority="provider",
+        confidence="exact",
+        assumption_code=assumption_code,
+        methodology_version="provider-api-v1",
+        decision_payload_sha256=digit * 64,
+        approved_at=_SYNC_AT,
+    )
+    decision.decision_payload_sha256 = canonical_decision_payload_sha256(decision)
+    session.add(decision)
+    return event
 
+
+def _seed_flow_provenance(
+    session: Session, accts: dict[str, Account], *, rule_event_date: date | None = None
+) -> None:
+    """Add one in-window row for every way the flow ledger can classify a transaction."""
+    roth, brokerage = accts["roth"], accts["brokerage"]
+    alpha = session.scalars(
+        select(Security).where(Security.plaid_security_id == "par-sa-snap")
+    ).one()
+
+    def add_tx(
+        tx_id: str,
+        account: Account,
+        days_ago: int,
+        amount: str,
+        *,
+        name: str = "Deposit",
+        tx_type: str = "cash",
+        subtype: str = "deposit",
+        quantity: str = "0",
+        security_id: int | None = None,
+    ) -> InvestmentTransaction:
+        transaction = InvestmentTransaction(
+            plaid_investment_transaction_id=tx_id,
+            account_id=account.account_id,
+            security_id=security_id,
+            date=_FRESH - timedelta(days=days_ago),
+            name=name,
+            quantity=Decimal(quantity),
+            amount=Decimal(amount),
+            type=tx_type,
+            subtype=subtype,
+            currency="USD",
+        )
+        session.add(transaction)
+        return transaction
+
+    add_tx("flow-heuristic", brokerage, 20, "-75.125")
+    decided = add_tx("flow-decided", roth, 30, "-120.50")
+    excluded = add_tx("flow-excluded", roth, 60, "-33")
+    add_tx("flow-override", brokerage, 100, "-40", name="Journal", subtype="transfer")
+    session.flush()
+    session.add(
+        TransactionOverride(
+            plaid_investment_transaction_id="flow-override", classification="external_in"
+        )
+    )
+    ruled = add_tx("flow-ruled", roth, 200, "60", name="Contribution", subtype="contribution")
+    # The explicit ACATS row carries the move; the generic row two days later duplicates it.
+    add_tx(
+        "flow-acats",
+        brokerage,
+        150,
+        "0",
+        name="ACATS in",
+        subtype="external_asset_transfer_in",
+        quantity="1.5",
+        security_id=alpha.security_id,
+    )
+    add_tx(
+        "flow-acats-duplicate",
+        brokerage,
+        148,
+        "0",
+        name="Transfer",
+        tx_type="transfer",
+        subtype="transfer",
+        quantity="1.5",
+        security_id=alpha.security_id,
+    )
+    session.flush()
+
+    attestation = session.scalars(
+        select(CashFlowSourceAttestation).where(
+            CashFlowSourceAttestation.account_id == roth.account_id
+        )
+    ).one()
+    events = (
+        _add_decided_event(
+            session,
+            attestation,
+            decided,
+            digit="a",
+            resolution_kind="provider_exact",
+            classification="external_in",
+            signed_amount=Decimal("120.50"),
+        ),
+        _add_decided_event(
+            session,
+            attestation,
+            excluded,
+            digit="b",
+            resolution_kind="excluded",
+            classification="excluded",
+            signed_amount=Decimal(0),
+        ),
+        _add_decided_event(
+            session,
+            attestation,
+            ruled,
+            digit="c",
+            resolution_kind="unresolved",
+            assumption_code="provider_transfer_classification_unresolved",
+            event_date=rule_event_date,
+        ),
+    )
+    attestation.source_row_count = len(events)
+    attestation.cashflow_candidate_count = len(events)
+    attestation.source_event_set_sha256 = canonical_source_event_set_sha256(events)
+    session.commit()
+
+
+def _published_flows(
+    session: Session, accts: dict[str, Account], start: date, end: date = _FRESH
+) -> ExternalFlowLedger | None:
+    return load_published_external_flow_ledger(
+        session,
+        start_date=start,
+        end_date=end,
+        account_ids=frozenset(a.account_id for a in accts.values()),
+        expected_input_fingerprint=get_portfolio_revision(session).input_fingerprint_sha256,
+    )
+
+
+def _published_classifications(
+    session: Session, accts: dict[str, Account]
+) -> tuple[frozenset[str], dict[str, str]] | None:
+    return load_published_provenance_classifications(
+        session,
+        account_ids=frozenset(a.account_id for a in accts.values()),
+        expected_input_fingerprint=get_portfolio_revision(session).input_fingerprint_sha256,
+    )
+
+
+def _refuse_live_build(*_args: object, **_kwargs: object) -> object:
+    raise AssertionError("live provenance build ran although the publication is current")
+
+
+def test_published_external_flows_match_live_across_ledger_api_and_analytics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every published read equals the live read it replaces, and really is the published one."""
     clear_all_revision_caches()
     session = _make_session()
     try:
         accts = _seed_parity_book(session)
+        _seed_flow_provenance(session, accts)
         acct_ids = frozenset(a.account_id for a in accts.values())
-        win_start = _FRESH - timedelta(days=30)
+        app = create_app()
 
-        # 1. Valid publish succeeds and loads from materialized rows
-        publish_ledger(session, start_date=win_start, end_date=_FRESH)
+        def override_session() -> Iterator[Session]:
+            yield session
+
+        app.dependency_overrides[get_session] = override_session
+        client = TestClient(app)
+
+        def api_page(path: str, start: date, **params: str) -> dict[str, object]:
+            response = client.get(
+                path,
+                params={"start_date": start.isoformat(), "end_date": _FRESH.isoformat(), **params},
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
+            body["meta"].pop("generated_at")
+            return body
+
+        def read_window(start: date) -> dict[str, object]:
+            clear_all_revision_caches()
+            return {
+                "account_days": build_account_ledger(
+                    session, start, _FRESH, account_ids=acct_ids
+                ).days,
+                "flows": build_external_flow_ledger(session, start, _FRESH, account_ids=acct_ids),
+                "cash_flows": api_page(
+                    "/api/v1/cash-flows", start, include_internal="true", limit="200"
+                ),
+                "cash_flows_page": api_page("/api/v1/cash-flows", start, limit="2"),
+                "transactions": api_page("/api/v1/transactions", start, limit="200"),
+                "performance": compute_performance_series(
+                    session, start, _FRESH, Decimal(0), False
+                ).model_dump(mode="json"),
+                "position_alpha": compute_position_alpha(session, start, _FRESH).model_dump(
+                    mode="json"
+                ),
+                "beta": compute_beta(
+                    session, start, _FRESH, "SPY", None, False, Decimal(0)
+                ).model_dump(mode="json"),
+                "drawdown": compute_drawdown(
+                    session, start, _FRESH, Decimal(0), False
+                ).model_dump(mode="json"),
+            }
+
+        starts = [_FRESH - timedelta(days=lookback) for lookback in (90, 180, 365)]
+        assert _published_flows(session, accts, starts[0]) is None
+        assert _published_classifications(session, accts) is None
+        live = {start: read_window(start) for start in starts}
+
+        year = build_external_flow_ledger(
+            session, starts[-1], _FRESH, account_ids=acct_ids, use_published=False
+        )
+        assert year.issues == ()
+        assert {e.classification_source for e in year.entries} >= {"reconciliation_decision"}
+        assert any(e.valuation_price is not None for e in year.entries)
+        assert dict(year.provenance_transaction_classifications) == {
+            "flow-decided": "external_in",
+            "flow-excluded": "excluded",
+        }
+        assert [r.record_transaction_id for r in year.rule_resolutions] == ["flow-ruled"]
+
+        publish_ledger(session, start_date=_TODAY - timedelta(days=370), end_date=_FRESH)
         session.commit()
-        rev = get_portfolio_revision(session)
-        loaded_ok = load_published_ledger(
-            session,
-            start_date=win_start,
-            end_date=_FRESH,
-            account_ids=acct_ids,
-            expected_input_fingerprint=rev.input_fingerprint_sha256,
-        )
-        assert loaded_ok is not None
-        true_val = loaded_ok.day(accts["roth"].account_id, _FRESH).value
+        for start in starts:
+            assert _published_flows(session, accts, start) == build_external_flow_ledger(
+                session, start, _FRESH, account_ids=acct_ids, use_published=False
+            )
+        published_classifications = _published_classifications(session, accts)
+        assert published_classifications is not None
+        managed_ids, canonical = published_classifications
+        assert managed_ids == {"flow-decided", "flow-excluded", "flow-ruled"}
+        assert canonical == {
+            "flow-decided": "external_in",
+            "flow-excluded": "excluded",
+            "flow-ruled": "external_in",
+        }
 
-        # 2. Tamper directly with a materialized ledger_account_days row -> loader rejects
-        #    and build_account_ledger falls back to the true live value.
-        session.execute(
-            text(
-                "UPDATE ledger_account_days SET value_micros = 999999999000000 "
-                "WHERE account_id = :aid AND market_day = :mday"
-            ),
-            {"aid": accts["roth"].account_id, "mday": _FRESH.isoformat()},
-        )
+        monkeypatch.setattr(external_flow_ledger, "_provenance_state", _refuse_live_build)
+        monkeypatch.setattr(external_flow_ledger, "_batch_verify_attestations", _refuse_live_build)
+        for start in starts:
+            published = read_window(start)
+            for name, value in live[start].items():
+                assert published[name] == value, name
+    finally:
+        session.close()
+
+
+def test_published_external_flow_entry_round_trips_every_field() -> None:
+    entry = ExternalFlowEntry(
+        flow_id="share-transfer:1",
+        date=_FRESH,
+        source_kind="share_transfer_valuation",
+        source_provider="synthetic",
+        signed_external_amount=Decimal("123.4567890123456789"),
+        classification="external_in",
+        classification_source="heuristic",
+        classification_rule="synthetic.rule",
+        currency="USD",
+        transaction_id=None,
+        component_transaction_ids=("one", "two"),
+        account_ids=(1, 2),
+        security_ids=(3, 4),
+        amount=Decimal("0.10"),
+        valuation_price=Decimal("100.00000001"),
+        valuation_price_date=_FRESH - timedelta(days=2),
+        valuation_price_source="historical_close",
+        source_event_ids=("event",),
+        source_attestation_keys=("attestation",),
+        active_decision_keys=("decision",),
+        decision_authorities=("provider",),
+        decision_confidences=("exact",),
+        assumption_codes=("assumption",),
+        effective_date_bases=("provider_posting",),
+    )
+    restored = _entry_from_json(_entry_to_json(entry))
+    assert restored == entry
+    # Decimal equality ignores scale; the stored text must not.
+    assert repr(restored) == repr(entry)
+
+
+def test_published_external_flows_defer_to_live_when_a_window_edge_splits_a_match() -> None:
+    clear_all_revision_caches()
+    session = _make_session()
+    try:
+        accts = _seed_parity_book(session)
+        # The ruled record is dated 200 days back; its source event is dated 203 days back.
+        _seed_flow_provenance(session, accts, rule_event_date=_FRESH - timedelta(days=203))
+        acct_ids = frozenset(a.account_id for a in accts.values())
+        publish_ledger(session, start_date=_TODAY - timedelta(days=370), end_date=_FRESH)
+        session.commit()
+
+        def assert_served(start: date, end: date, *, published: bool) -> None:
+            loaded = _published_flows(session, accts, start, end)
+            assert (loaded is not None) is published
+            assert build_external_flow_ledger(
+                session, start, end, account_ids=acct_ids
+            ) == build_external_flow_ledger(
+                session, start, end, account_ids=acct_ids, use_published=False
+            )
+
+        def ago(days: int) -> date:
+            return _FRESH - timedelta(days=days)
+
+        # The ACATS row (150 days back) and its duplicate (148 days back) match each other.
+        assert_served(ago(151), _FRESH, published=True)
+        assert_served(ago(150), _FRESH, published=False)
+        assert_served(ago(149), _FRESH, published=False)
+        assert_served(ago(148), _FRESH, published=True)
+        assert_served(ago(180), ago(149), published=False)
+        assert_served(ago(202), _FRESH, published=False)
+        assert_served(ago(204), _FRESH, published=True)
+        # Past the published range, or for an empty range, there is nothing to serve.
+        assert_served(ago(90), _FRESH + timedelta(days=1), published=False)
+        assert_served(_FRESH, ago(1), published=False)
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("mutated", ["holding", "transaction", "override"])
+def test_published_reads_fall_back_to_live_after_an_authoritative_row_mutates(
+    mutated: str,
+) -> None:
+    clear_all_revision_caches()
+    session = _make_session()
+    try:
+        accts = _seed_parity_book(session)
+        _seed_flow_provenance(session, accts)
+        acct_ids = frozenset(a.account_id for a in accts.values())
+        start = _FRESH - timedelta(days=180)
+        publish_ledger(session, start_date=_TODAY - timedelta(days=370), end_date=_FRESH)
+        session.commit()
+        before = _published_flows(session, accts, start)
+        assert before is not None
+
+        if mutated == "holding":
+            holding = session.scalars(
+                select(HoldingSnapshot).where(
+                    HoldingSnapshot.account_id == accts["roth"].account_id
+                )
+            ).one()
+            holding.quantity = Decimal("20")
+        elif mutated == "transaction":
+            transaction = session.get(InvestmentTransaction, "flow-heuristic")
+            assert transaction is not None
+            transaction.amount = Decimal("-500")
+        else:
+            override = session.get(TransactionOverride, "flow-override")
+            assert override is not None
+            override.classification = "internal"
         session.commit()
         clear_all_revision_caches()
+
+        assert _published_flows(session, accts, start) is None
+        assert _published_classifications(session, accts) is None
         assert (
             load_published_ledger(
                 session,
-                start_date=win_start,
+                start_date=start,
                 end_date=_FRESH,
                 account_ids=acct_ids,
-                expected_input_fingerprint=rev.input_fingerprint_sha256,
+                expected_input_fingerprint=get_portfolio_revision(
+                    session
+                ).input_fingerprint_sha256,
             )
             is None
         )
-        fallback = build_account_ledger(
-            session, _FRESH, _FRESH, account_ids=acct_ids, use_published=True
+        after = build_external_flow_ledger(session, start, _FRESH, account_ids=acct_ids)
+        assert after == build_external_flow_ledger(
+            session, start, _FRESH, account_ids=acct_ids, use_published=False
         )
-        assert fallback.day(accts["roth"].account_id, _FRESH).value == true_val
+        assert (after.entries != before.entries) is (mutated != "holding")
+    finally:
+        session.close()
 
-        # 2b. Republish clean, then tamper directly with a published_external_flows row
-        #     -> loader detects flow digest mismatch and falls back to live cleanly.
-        publish_ledger(session, start_date=win_start, end_date=_FRESH)
+
+def test_publication_with_flow_issues_or_edited_header_is_never_served() -> None:
+    """Invalid provenance publishes, but flow reads stay live and keep reporting it."""
+    clear_all_revision_caches()
+    session = _make_session()
+    try:
+        accts = _seed_parity_book(session)
+        _seed_flow_provenance(session, accts)
+        acct_ids = frozenset(a.account_id for a in accts.values())
+        start = _FRESH - timedelta(days=90)
+        decision = session.scalars(
+            select(CashFlowReconciliationDecision).where(
+                CashFlowReconciliationDecision.target_transaction_id == "flow-decided"
+            )
+        ).one()
+        valid_digest = decision.decision_payload_sha256
+        decision.decision_payload_sha256 = "0" * 64
         session.commit()
         clear_all_revision_caches()
-        assert session.query(PublishedExternalFlow).count() >= 1
-        assert (
-            load_published_ledger(
-                session,
-                start_date=win_start,
-                end_date=_FRESH,
-                account_ids=acct_ids,
-                expected_input_fingerprint=rev.input_fingerprint_sha256,
-            )
-            is not None
-        )
-        session.execute(
-            text("UPDATE published_external_flows SET signed_amount_micros = 999999999000000")
-        )
+
+        publish_ledger(session, start_date=start, end_date=_FRESH)
+        session.commit()
+        assert _published_flows(session, accts, start) is None
+        assert _published_classifications(session, accts) is None
+        assert build_external_flow_ledger(session, start, _FRESH, account_ids=acct_ids).issues
+
+        decision.decision_payload_sha256 = valid_digest
         session.commit()
         clear_all_revision_caches()
-        assert (
-            load_published_ledger(
-                session,
-                start_date=win_start,
-                end_date=_FRESH,
-                account_ids=acct_ids,
-                expected_input_fingerprint=rev.input_fingerprint_sha256,
-            )
-            is None
-        )
-        flow_fallback = build_account_ledger(
-            session, _FRESH, _FRESH, account_ids=acct_ids, use_published=True
-        )
-        assert flow_fallback.day(accts["roth"].account_id, _FRESH).value == true_val
+        publish_ledger(session, start_date=start, end_date=_FRESH)
+        session.commit()
+        assert _published_flows(session, accts, start) is not None
 
-        # 3. Republish clean, then tamper with LedgerPublication.metadata_json -> loader rejects
-        publish_ledger(session, start_date=win_start, end_date=_FRESH)
+        publication = session.get(LedgerPublication, 1)
+        assert publication is not None
+        publication.metadata_json += " "
         session.commit()
-        pub_row = session.get(LedgerPublication, 1)
-        assert pub_row is not None
-        pub_row.metadata_json = (
-            pub_row.metadata_json.replace("true", "false", 1)
-            if "true" in pub_row.metadata_json
-            else pub_row.metadata_json + " "
-        )
-        session.commit()
-        assert (
-            load_published_ledger(
-                session,
-                start_date=win_start,
-                end_date=_FRESH,
-                account_ids=acct_ids,
-                expected_input_fingerprint=rev.input_fingerprint_sha256,
-            )
-            is None
-        )
+        assert _published_flows(session, accts, start) is None
+        assert _published_classifications(session, accts) is None
+    finally:
+        session.close()
 
-        # Republish clean so we can assert pre/post publication state is preserved on refusal.
-        publish_ledger(session, start_date=win_start, end_date=_FRESH)
-        session.commit()
-        pre_day_count = session.query(LedgerAccountDay).count()
-        assert pre_day_count > 0
-        pre_pub = session.get(LedgerPublication, 1)
-        assert pre_pub is not None
-        pre_pub_rev = pre_pub.publication_revision
 
-        # 4. Corrupt attestation digest -> publish_ledger refuses with ProvenanceIntegrityError
-        #    without modifying existing LedgerAccountDay rows or LedgerPublication.
-        att = session.query(CashFlowSourceAttestation).first()
-        assert att is not None
-        orig_sha = att.source_event_set_sha256
-        att.source_event_set_sha256 = "f" * 64
+def test_current_book_reads_a_lagging_account_at_its_own_latest_snapshot() -> None:
+    """The shared latest-date rows omit a lagging account; its raw value must survive."""
+    clear_all_revision_caches()
+    session = _make_session()
+    try:
+        accts = _seed_parity_book(session)
+        roth_holding = session.scalars(
+            select(HoldingSnapshot).where(HoldingSnapshot.account_id == accts["roth"].account_id)
+        ).one()
+        roth_holding.snapshot_date = _FRESH - timedelta(days=1)
         session.commit()
-        with pytest.raises(ProvenanceIntegrityError, match="attestations_invalid=1"):
-            publish_ledger(session, start_date=win_start, end_date=_FRESH)
-        assert session.query(LedgerAccountDay).count() == pre_day_count
-        pub_after_att = session.get(LedgerPublication, 1)
-        assert pub_after_att is not None
-        assert pub_after_att.publication_revision == pre_pub_rev
-        att.source_event_set_sha256 = orig_sha
-        session.commit()
+        clear_all_revision_caches()
 
-        # 5. Corrupt decision payload digest -> publish_ledger refuses with ProvenanceIntegrityError
-        #    without modifying existing LedgerAccountDay rows or LedgerPublication.
-        ev = CashFlowSourceEvent(
-            source_event_id="e" * 64,
-            attestation_id=att.attestation_id,
-            source_record_id="rec-tamper",
-            source_locator_kind="provider_record",
-            source_locator="rec-tamper",
-            source_row_sha256="d" * 64,
-            activity_date=_FRESH,
-            source_amount=Decimal("10"),
-            source_amount_sign_basis="provider_reported",
-            currency="USD",
-        )
-        session.add(ev)
-        session.flush()
-        att.source_event_set_sha256 = canonical_source_event_set_sha256((ev,))
-        dec = CashFlowReconciliationDecision(
-            decision_key="c" * 64,
-            source_event_id=ev.source_event_id,
-            target_transaction_id=None,
-            resolution_kind="internal",
-            classification="internal",
-            signed_external_amount=Decimal("0"),
-            effective_date=_FRESH,
-            effective_date_basis="source_activity",
-            effective_timezone="UTC",
-            decision_authority="provider",
-            confidence="exact",
-            assumption_code=None,
-            methodology_version="1",
-            decision_payload_sha256="b" * 64,
-            approved_at=_SYNC_AT,
-        )
-        session.add(dec)
-        session.commit()
-        with pytest.raises(ProvenanceIntegrityError, match="decisions_invalid=1"):
-            publish_ledger(session, start_date=win_start, end_date=_FRESH)
-        assert session.query(LedgerAccountDay).count() == pre_day_count
-        pub_after_dec = session.get(LedgerPublication, 1)
-        assert pub_after_dec is not None
-        assert pub_after_dec.publication_revision == pre_pub_rev
+        rows = latest_holding_rows(session)
+        assert {account.account_id for _h, account, _s in rows} == {accts["brokerage"].account_id}
+        book = build_current_book(session, market_day=_FRESH, latest_rows=rows)
+        assert book == build_current_book(session, market_day=_FRESH)
+        alpha = next(p for p in book.positions if p.ticker == "AAAA")
+        assert alpha.raw_broker_value == Decimal("1874.814720")
     finally:
         session.close()
 
