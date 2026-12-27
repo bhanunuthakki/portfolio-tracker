@@ -79,11 +79,15 @@ The fast, tested path for schema changes:
 2. **Preview.** `preview schema_migrate --database-path <db>` copies the database into
    memory, runs every pending revision on the copy, and compares before and after. The
    live file is opened read-only.
-   - `additive`: only new tables, nullable or defaulted columns, and indexes; every
-     existing table keeps its columns, indexes, and row content; integrity and foreign-key
+   - `additive`: only new tables, nullable or defaulted columns, and new
+     non-destructive indexes; every existing table keeps its columns, indexes,
+     foreign keys, inline unique/primary-key constraints, table `CHECK`
+     constraints, triggers, views, and row content; integrity and foreign-key
      checks pass.
-   - `requires_approval`: anything else (removed or changed columns or indexes, changed
-     rows, a NOT NULL column without a default).
+   - `requires_approval`: anything else (removed or changed columns, indexes,
+     foreign keys, inline unique constraints, or `CHECK` constraints; added,
+     changed, or dropped triggers or views; changed rows; a NOT NULL column
+     without a default).
    - `blocked`: the rehearsal failed or an integrity check failed.
    - `noop`: the database is already at head.
 3. **Run.** `run schema_migrate --database-path <db> --expected-plan-digest <digest>

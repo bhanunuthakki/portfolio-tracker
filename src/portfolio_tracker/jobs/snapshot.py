@@ -25,7 +25,11 @@ from sqlalchemy.orm import Session
 
 from portfolio_tracker import plaid_client
 from portfolio_tracker.crypto import decrypt_token
-from portfolio_tracker.db import SessionLocal
+from portfolio_tracker.db import (
+    SessionLocal,
+    prepare_immediate_write,
+    release_clean_read_transaction,
+)
 from portfolio_tracker.jobs._helpers import (
     ItemFailure,
     ItemsIncompleteError,
@@ -40,6 +44,7 @@ from portfolio_tracker.services.account_valuations import (
     canonical_account_balance_source_sha256,
     record_account_valuation_observation,
 )
+from portfolio_tracker.services.capture_store import record_holdings_capture
 from portfolio_tracker.services.option_direction import apply_inferred_short_signs
 from portfolio_tracker.services.plaid_short_calls import (
     active_short_call_keys,
@@ -85,10 +90,14 @@ def run() -> int:
 def _snapshot_item(session: Session, item: Item, snapshot_date: date) -> int:
     if item.plaid_access_token_encrypted is None:
         return 0
+    item_id = item.item_id
     access_token = decrypt_token(item.plaid_access_token_encrypted)
+    release_clean_read_transaction(session)
     response = plaid_client.get_holdings(access_token)
     fetched_at = datetime.now(UTC)
     short_calls = active_short_call_keys(load_short_call_overrides(), snapshot_date)
+    prepare_immediate_write(session)
+    item = session.get_one(Item, item_id)
 
     plaid_account_to_id: dict[str, int] = {}
     for plaid_account in response.accounts:
@@ -173,6 +182,9 @@ def _snapshot_item(session: Session, item: Item, snapshot_date: date) -> int:
         )
 
     rows_written = 0
+    holdings_by_provider_account: dict[str, list[plaid_client.PlaidHolding]] = {
+        pid: [] for pid in plaid_account_to_id
+    }
     for holding in response.holdings:
         account_id = plaid_account_to_id.get(holding.plaid_account_id)
         security_id = plaid_security_to_id.get(holding.plaid_security_id)
@@ -181,6 +193,7 @@ def _snapshot_item(session: Session, item: Item, snapshot_date: date) -> int:
         holding = correct_short_call(
             holding, plaid_security_to_ticker[holding.plaid_security_id], short_calls
         )
+        holdings_by_provider_account[holding.plaid_account_id].append(holding)
         institution_value = holding.institution_value
         if institution_value is None and holding.institution_price is not None:
             institution_value = plaid_client.normalize_provider_decimal(
@@ -201,6 +214,24 @@ def _snapshot_item(session: Session, item: Item, snapshot_date: date) -> int:
             )
         )
         rows_written += 1
+
+    # Dual-write immutable capture batches so same-day re-syncs never destroy earlier observations.
+    plaid_acct_by_pid = {a.plaid_account_id: a for a in response.accounts}
+    for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
+        pa = plaid_acct_by_pid.get(provider_account_id)
+        record_holdings_capture(
+            session,
+            provider="plaid",
+            account_id=account_id,
+            provider_account_id=provider_account_id,
+            captured_at=fetched_at,
+            holdings=holdings_by_provider_account.get(provider_account_id, ()),
+            security_ids_by_provider_id=plaid_security_to_id,
+            cash_value=pa.provider_available_cash if pa is not None else None,
+            cash_semantics="buying_power",
+            total_value=pa.provider_total_value if pa is not None else None,
+            is_complete=True,
+        )
 
     session.flush()
     apply_inferred_short_signs(session, snapshot_date, plaid_account_to_id.values())

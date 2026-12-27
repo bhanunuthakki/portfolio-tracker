@@ -19,6 +19,7 @@ from portfolio_tracker.models import (
     CashFlowSourceGap,
     InvestmentTransaction,
     Item,
+    SourceEventMembershipInterval,
 )
 from portfolio_tracker.plaid_client import PlaidInvestmentTransaction
 from portfolio_tracker.provider_delivery import (
@@ -295,7 +296,11 @@ def test_overlapping_provider_windows_reuse_stable_event_and_decision_lineage(
     assert len(tuple(session.scalars(select(CashFlowSourceAttestation)))) == 2
     assert len(tuple(session.scalars(select(CashFlowSourceEvent)))) == 1
     assert len(tuple(session.scalars(select(CashFlowReconciliationDecision)))) == 1
-    assert len(tuple(session.scalars(select(CashFlowSourceAttestationEventLink)))) == 2
+    assert len(tuple(session.scalars(select(CashFlowSourceAttestationEventLink)))) == 0
+    intervals = tuple(session.scalars(select(SourceEventMembershipInterval)))
+    assert len(intervals) == 1
+    assert intervals[0].first_delivery_seq < (intervals[0].last_delivery_seq or 0)
+    assert intervals[0].is_open is True
     ledger = build_external_flow_ledger(
         session,
         date(2025, 1, 1),
@@ -607,7 +612,11 @@ def test_exact_provider_recapture_preserves_schema_v4_owner_resolution(session: 
     assert current is not None
     assert current.decision_key == replacement.decision_key
     assert len(tuple(session.scalars(select(CashFlowReconciliationDecision)))) == 2
-    assert len(tuple(session.scalars(select(CashFlowSourceAttestationEventLink)))) == 2
+    assert len(tuple(session.scalars(select(CashFlowSourceAttestationEventLink)))) == 0
+    intervals = tuple(session.scalars(select(SourceEventMembershipInterval)))
+    assert len(intervals) == 1
+    assert intervals[0].first_delivery_seq < (intervals[0].last_delivery_seq or 0)
+    assert intervals[0].is_open is True
 
 
 def test_provider_recapture_rejects_broken_owner_supersession_lineage(session: Session):

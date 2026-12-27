@@ -95,6 +95,110 @@
       "warnings": []
     }
   ],
+  "book": {
+    "accounts": [
+      {
+        "account_id": 1,
+        "canonical_account_id": null,
+        "cash": "0.000000",
+        "error_usd": "0.000000",
+        "included_in_totals": true,
+        "institution": "Example Broker A",
+        "market_day": "2026-07-22",
+        "method": "snapshot",
+        "name": "Example Roth IRA",
+        "provider": "plaid",
+        "tax_treatment": "roth",
+        "unbounded": false,
+        "value": "10000.000000"
+      },
+      {
+        "account_id": 2,
+        "canonical_account_id": null,
+        "cash": "0.000000",
+        "error_usd": "0.000000",
+        "included_in_totals": true,
+        "institution": "Example Broker A",
+        "market_day": "2026-07-22",
+        "method": "snapshot",
+        "name": "Example HSA",
+        "provider": "plaid",
+        "tax_treatment": "hsa",
+        "unbounded": false,
+        "value": "1000.000000"
+      },
+      {
+        "account_id": 3,
+        "canonical_account_id": null,
+        "cash": "1000.000000",
+        "error_usd": "0.000000",
+        "included_in_totals": true,
+        "institution": "Example Broker B",
+        "market_day": "2026-07-22",
+        "method": "snapshot",
+        "name": "Example Brokerage",
+        "provider": "snaptrade",
+        "tax_treatment": "taxable",
+        "unbounded": false,
+        "value": "6800.000000"
+      }
+    ],
+    "by_tax_treatment": {
+      "hsa": "1000.000000",
+      "pretax": "0",
+      "roth": "10000.000000",
+      "taxable": "6800.000000",
+      "unknown": "0"
+    },
+    "cash_value": "1000.000000",
+    "equity_fraction": "0.943820",
+    "equity_value": "16800.000000",
+    "error_usd": "0.000000",
+    "market_day": "2026-07-22",
+    "methodology": "current_book.account_ledger",
+    "methodology_version": "1",
+    "notes": [],
+    "positions": [
+      {
+        "account_ids": [
+          1,
+          2
+        ],
+        "holding_key": "AAAA",
+        "instrument_id": null,
+        "is_option": false,
+        "ledger_market_value": "11000.000000",
+        "name": "Alpha Corp",
+        "percent_of_book": "61.7978",
+        "quantity": "110.0000000000",
+        "raw_broker_value": "13200.000000",
+        "security_ids": [
+          1
+        ],
+        "ticker": "AAAA"
+      },
+      {
+        "account_ids": [
+          3
+        ],
+        "holding_key": "BBBB",
+        "instrument_id": null,
+        "is_option": false,
+        "ledger_market_value": "5800.000000",
+        "name": "Beta Corp",
+        "percent_of_book": "32.5843",
+        "quantity": "50.0000000000",
+        "raw_broker_value": "5800.000000",
+        "security_ids": [
+          2
+        ],
+        "ticker": "BBBB"
+      }
+    ],
+    "reason_codes": [],
+    "status": "available",
+    "total_value": "17800.000000"
+  },
   "by_tax_treatment": {
     "hsa": "1200.000000",
     "pretax": "0",
@@ -149,13 +253,17 @@
     },
     "methodology": "portfolio_snapshot.bulk",
     "methodology_version": "1",
-    "schema_version": "1.5.0",
+    "schema_version": "1.6.0",
     "source_providers": [
       "plaid",
       "snaptrade"
     ],
     "warnings": []
   },
+  "notes": [
+    "percent_of_portfolio is market_value / total book \u00d7 100 (percent), over the latest snapshot's positions; a position with no market value is omitted from the total and reports null.",
+    "tax_treatment is the detailed five-way value (taxable / pretax / roth / hsa / unknown) from the owner's choice for the account or, without one, from its provider subtype, name and type; see /api/v1/accounts for the evidence."
+  ],
   "positions": [
     {
       "accounts": [
@@ -190,6 +298,7 @@
       "cost_basis": "13200.000000",
       "cost_basis_unreliable": false,
       "cost_basis_unreliable_reason": null,
+      "instrument_id": null,
       "market_value": "13200.000000",
       "name": "Alpha Corp",
       "option_contract": null,
@@ -220,6 +329,7 @@
       "cost_basis": "5800.000000",
       "cost_basis_unreliable": false,
       "cost_basis_unreliable_reason": null,
+      "instrument_id": null,
       "market_value": "5800.000000",
       "name": "Beta Corp",
       "option_contract": null,
@@ -250,6 +360,7 @@
       "cost_basis": "1000.000000",
       "cost_basis_unreliable": false,
       "cost_basis_unreliable_reason": null,
+      "instrument_id": null,
       "market_value": "1000.000000",
       "name": "Cash Reserves Fund",
       "option_contract": null,

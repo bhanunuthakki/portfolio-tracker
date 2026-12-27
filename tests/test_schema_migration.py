@@ -209,3 +209,81 @@ def test_classification(
     classification, _detail = classify(before, after)
 
     assert classification == expected
+
+
+def test_arch_10x_revision_0037_is_additive_from_0036(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _db_at(tmp_path, monkeypatch, "0036")
+    plan = rehearse(db)
+
+    assert plan.classification == "additive", (plan.changed, plan.integrity, plan.error)
+    assert plan.from_revision == "0036"
+    assert plan.revisions == ["0037"]
+    assert {
+        "canonical_accounts",
+        "account_provider_links",
+        "instruments",
+        "raw_capture_batches",
+        "holding_capture_rows",
+        "provider_record_versions",
+        "source_event_membership_intervals",
+        "ledger_publications",
+        "ledger_account_days",
+        "published_external_flows",
+        "refresh_runs",
+        "refresh_run_steps",
+    } <= set(plan.added_tables)
+    assert {
+        "accounts.canonical_account_ref_id",
+        "securities.instrument_id",
+    } <= set(plan.added_columns)
+
+    receipt = apply(db, expected_plan_digest=plan.plan_digest)
+    assert receipt["applied"] is True
+    assert receipt["post_schema_matches_rehearsal"] is True
+    assert rehearse(db).classification == "noop"
+
+
+@pytest.mark.parametrize(
+    ("label", "before_kwargs", "after_kwargs"),
+    [
+        (
+            "dropped_check_constraint",
+            {"check_constraints": {"t": ["CHECK (v IS NOT NULL)"]}},
+            {"check_constraints": {"t": []}},
+        ),
+        (
+            "fk_on_delete_changed",
+            {"foreign_keys": {"t": [[0, "parent", "v", "id", "NO ACTION", "RESTRICT", "NONE"]]}},
+            {"foreign_keys": {"t": [[0, "parent", "v", "id", "NO ACTION", "CASCADE", "NONE"]]}},
+        ),
+        (
+            "inline_unique_dropped",
+            {"auto_indexes": {"t": [[1, "u", 0, ["v"]]]}},
+            {"auto_indexes": {"t": []}},
+        ),
+        (
+            "trigger_added",
+            {"triggers": {}},
+            {"triggers": {"trg_t": "CREATE TRIGGER trg_t AFTER INSERT ON t BEGIN SELECT 1; END"}},
+        ),
+        (
+            "view_added",
+            {"views": {}},
+            {"views": {"v_t": "CREATE VIEW v_t AS SELECT id FROM t"}},
+        ),
+    ],
+)
+def test_schema_classifier_flags_constraints_fks_triggers_and_views(
+    label: str,
+    before_kwargs: dict[str, Any],
+    after_kwargs: dict[str, Any],
+) -> None:
+    before = SchemaSnapshot("1", COLS, {}, {"t": "h"}, **before_kwargs)
+    after = SchemaSnapshot("2", COLS, {}, {"t": "h"}, **after_kwargs)
+
+    classification, detail = classify(before, after)
+
+    assert classification == "requires_approval", (label, detail)
+    assert detail["changed"]

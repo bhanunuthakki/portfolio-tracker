@@ -27,7 +27,6 @@ from sqlalchemy.orm import Session
 from portfolio_tracker.models import (
     CashFlowReconciliationDecision,
     CashFlowSourceAttestation,
-    CashFlowSourceAttestationEventLink,
     CashFlowSourceEvent,
     CashFlowSourceGap,
     CashFlowSourceGapReason,
@@ -39,6 +38,7 @@ from portfolio_tracker.schemas import (
     SourceCoverageRangeOut,
 )
 from portfolio_tracker.services._session_cache import get_session_cache
+from portfolio_tracker.services.capture_store import load_attestation_event_pairs
 from portfolio_tracker.services.evidence import canonical_sha256
 from portfolio_tracker.services.provider_decision_rules import (
     resolve_events as resolve_events_by_rule,
@@ -569,15 +569,9 @@ def assess_cashflow_source_coverage(
             for event in event_rows:
                 events_by_id[event.source_event_id] = event
                 event_map_by_attestation[event.attestation_id][event.source_event_id] = event
-            # Fetch lightweight scalar link pairs so overlapping rolling windows
-            # do not hydrate thousands of duplicate CashFlowSourceEvent ORM rows.
-            for attestation_id, source_event_id in session.execute(
-                select(
-                    CashFlowSourceAttestationEventLink.attestation_id,
-                    CashFlowSourceAttestationEventLink.source_event_id,
-                ).where(CashFlowSourceAttestationEventLink.attestation_id.in_(att_chunk))
-            ).all():
-                linked_pairs.append((attestation_id, source_event_id))
+        # Fetch O(Changes) interval-resolved membership pairs (unioning any legacy links)
+        # so overlapping rolling windows do not hydrate duplicate ORM rows.
+        linked_pairs = load_attestation_event_pairs(session, rows)
         missing_linked_ids = sorted(
             {ev_id for _, ev_id in linked_pairs if ev_id not in events_by_id}
         )

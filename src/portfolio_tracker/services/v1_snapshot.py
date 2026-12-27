@@ -18,19 +18,23 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.api.routes.portfolio import (
-    _consolidate_holdings,  # pyright: ignore[reportPrivateUsage]
-    _latest_holding_rows,  # pyright: ignore[reportPrivateUsage]
-)
 from portfolio_tracker.models import Account, HoldingSnapshot, Security
 from portfolio_tracker.schemas import PositioningOut
 from portfolio_tracker.services import positioning as positioning_service
 from portfolio_tracker.services.account_tax import account_tax_treatments
 from portfolio_tracker.services.active_items import unrefreshed_accounts_note
+from portfolio_tracker.services.canonical_identity import security_instrument_ids
 from portfolio_tracker.services.cost_basis import load_lots_bases, load_override_bases
+from portfolio_tracker.services.current_book import CurrentBookV1, build_current_book
+from portfolio_tracker.services.holdings_consolidation import (
+    consolidate_holdings as _consolidate_holdings,
+)
+from portfolio_tracker.services.holdings_consolidation import (
+    latest_holding_rows as _latest_holding_rows,
+)
 from portfolio_tracker.services.positioning import AssetType, classify_asset_type
 from portfolio_tracker.services.positions_v1 import (
     PositionsV1Result,
@@ -95,6 +99,8 @@ class PortfolioSnapshotV1(BaseModel):
     by_tax_treatment: dict[str, Decimal]
     positions: list[PositionV1]
     equity_fraction: EquityFractionV1
+    notes: list[str] = Field(default_factory=list)
+    book: CurrentBookV1 | None = None
 
 
 def build_positions(session: Session, rows: _HoldingRows | None = None) -> PositionsV1Result:
@@ -113,7 +119,12 @@ def build_positions(session: Session, rows: _HoldingRows | None = None) -> Posit
     )
     # account_id → five-way tax treatment, the same value `/api/v1/accounts` reports.
     account_tax = {aid: d.treatment for aid, d in account_tax_treatments(session).items()}
-    result = build_positions_result(snapshot_date, consolidated, account_tax)
+    result = build_positions_result(
+        snapshot_date,
+        consolidated,
+        account_tax,
+        security_instruments=security_instrument_ids(session),
+    )
     result.notes[:0] = unrefreshed_accounts_note(session, snapshot_date)
     return result
 
@@ -209,6 +220,7 @@ def build_portfolio_snapshot(
         is_stale=meta.is_stale,
         rows=rows,
     )
+    book = build_current_book(session)
     return PortfolioSnapshotV1(
         meta=meta,
         accounts=accounts_result.accounts,
@@ -216,6 +228,8 @@ def build_portfolio_snapshot(
         by_tax_treatment=positions_result.by_tax_treatment,
         positions=positions_result.positions,
         equity_fraction=equity,
+        notes=list(positions_result.notes),
+        book=book,
     )
 
 

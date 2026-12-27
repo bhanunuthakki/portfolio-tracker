@@ -31,6 +31,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql.elements import ColumnElement
 
+from portfolio_tracker.sql_types import ExactDecimalText, MoneyMicros
+
 
 class Base(DeclarativeBase):
     """Common base — all tables inherit timestamp behavior from here when needed."""
@@ -140,7 +142,10 @@ class Account(Base):
     """One row per account inside an Item (e.g., Roth IRA, Taxable, 401k)."""
 
     __tablename__ = "accounts"
-    __table_args__ = (Index("ix_accounts_item_id", "item_id"),)
+    __table_args__ = (
+        Index("ix_accounts_item_id", "item_id"),
+        Index("ix_accounts_canonical_account_ref_id", "canonical_account_ref_id"),
+    )
 
     account_id: Mapped[int] = mapped_column(primary_key=True)
     item_id: Mapped[int] = mapped_column(
@@ -153,6 +158,9 @@ class Account(Base):
     subtype: Mapped[str | None] = mapped_column(String, nullable=True)
     mask: Mapped[str | None] = mapped_column(String, nullable=True)
     currency: Mapped[str] = mapped_column(String(3), default="USD", nullable=False)
+    canonical_account_ref_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, deferred=True
+    )
 
     item: Mapped[Item] = relationship(back_populates="accounts")
 
@@ -246,6 +254,7 @@ class Security(Base):
     """One row per unique security Plaid has reported."""
 
     __tablename__ = "securities"
+    __table_args__ = (Index("ix_securities_instrument_id", "instrument_id"),)
 
     security_id: Mapped[int] = mapped_column(primary_key=True)
     plaid_security_id: Mapped[str] = mapped_column(String, unique=True, nullable=False)
@@ -257,6 +266,7 @@ class Security(Base):
     currency: Mapped[str] = mapped_column(String(3), default="USD", nullable=False)
     is_cash_equivalent: Mapped[bool] = mapped_column(default=False, nullable=False)
     option_contract_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    instrument_id: Mapped[int | None] = mapped_column(Integer, nullable=True, deferred=True)
 
 
 class HoldingSnapshot(Base):
@@ -1698,3 +1708,344 @@ class OperationRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     receipt_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class CanonicalAccount(Base):
+    """Permanent provider-independent identity for one real brokerage account."""
+
+    __tablename__ = "canonical_accounts"
+
+    canonical_account_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    display_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    institution_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    account_mask: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AccountProviderLink(Base):
+    """Temporal link between a canonical account and an aggregator account ID."""
+
+    __tablename__ = "account_provider_links"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_account_id", name="uq_account_provider_links_ext"),
+        Index("ix_account_provider_links_canonical", "canonical_account_id"),
+        Index("ix_account_provider_links_account", "account_id"),
+    )
+
+    link_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    canonical_account_id: Mapped[int] = mapped_column(
+        ForeignKey("canonical_accounts.canonical_account_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.account_id", ondelete="SET NULL"), nullable=True
+    )
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider_account_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_primary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    valid_from: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class Instrument(Base):
+    """Canonical cross-provider security identity linked only by CUSIP, ISIN, or OCC."""
+
+    __tablename__ = "instruments"
+    __table_args__ = (
+        UniqueConstraint("canonical_key", name="uq_instruments_canonical_key"),
+        Index("ix_instruments_cusip", "cusip"),
+        Index("ix_instruments_isin", "isin"),
+        Index("ix_instruments_occ_symbol", "occ_symbol"),
+        Index("ix_instruments_primary_ticker", "primary_ticker"),
+        {"sqlite_autoincrement": True},
+    )
+
+    instrument_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    canonical_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    cusip: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    isin: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    occ_symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    primary_ticker: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    asset_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_cash_equivalent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class RawCaptureBatch(Base):
+    """Immutable provider capture header (holdings or transactions) with sanitized payload."""
+
+    __tablename__ = "raw_capture_batches"
+    __table_args__ = (
+        CheckConstraint(
+            "endpoint IN ('holdings', 'transactions')",
+            name="ck_raw_capture_batches_endpoint",
+        ),
+        CheckConstraint(
+            "cash_semantics IN ('settled', 'buying_power', 'unknown')",
+            name="ck_raw_capture_batches_cash_semantics",
+        ),
+        CheckConstraint(
+            "length(payload_sha256) = 64",
+            name="ck_raw_capture_batches_sha256_len",
+        ),
+        Index("ix_raw_capture_batches_run_id", "run_id"),
+        Index("ix_raw_capture_batches_account_day", "account_id", "market_day"),
+        Index("ix_raw_capture_batches_provider_ext", "provider", "provider_account_id", "endpoint"),
+    )
+
+    capture_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(32), nullable=False)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.account_id", ondelete="SET NULL"), nullable=True
+    )
+    provider_account_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    window_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    window_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    market_day: Mapped[date] = mapped_column(Date, nullable=False)
+    market_day_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    in_us_session: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    is_complete: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    reported_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fetched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cash_micros: Mapped[Decimal | None] = mapped_column(MoneyMicros, nullable=True)
+    cash_semantics: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown", server_default="unknown"
+    )
+    total_value_micros: Mapped[Decimal | None] = mapped_column(MoneyMicros, nullable=True)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    sanitized_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class HoldingCaptureRow(Base):
+    """Immutable per-capture holding observation; same-day re-syncs append new captures."""
+
+    __tablename__ = "holding_capture_rows"
+    __table_args__ = (Index("ix_holding_capture_rows_security", "security_id"),)
+
+    capture_id: Mapped[int] = mapped_column(
+        ForeignKey("raw_capture_batches.capture_id", ondelete="RESTRICT"), primary_key=True
+    )
+    security_id: Mapped[int] = mapped_column(
+        ForeignKey("securities.security_id", ondelete="RESTRICT"), primary_key=True
+    )
+    quantity: Mapped[Decimal] = mapped_column(ExactDecimalText, nullable=False)
+    quantity_unit: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown", server_default="unknown"
+    )
+    price_micros: Mapped[Decimal | None] = mapped_column(MoneyMicros, nullable=True)
+    value_micros: Mapped[Decimal | None] = mapped_column(MoneyMicros, nullable=True)
+    cost_basis_micros: Mapped[Decimal | None] = mapped_column(MoneyMicros, nullable=True)
+    currency: Mapped[str] = mapped_column(
+        String(3), nullable=False, default="USD", server_default="USD"
+    )
+
+
+class ProviderRecordVersion(Base):
+    """Interval-tracked version history for provider records (new, restated, withdrawn)."""
+
+    __tablename__ = "provider_record_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider",
+            "provider_account_id",
+            "record_kind",
+            "record_id",
+            "version_seq",
+            name="uq_provider_record_versions_seq",
+        ),
+        CheckConstraint(
+            "closed_reason IS NULL OR closed_reason IN ('restated', 'withdrawn')",
+            name="ck_provider_record_versions_closed_reason",
+        ),
+        CheckConstraint(
+            "length(payload_sha256) = 64",
+            name="ck_provider_record_versions_sha256_len",
+        ),
+        Index(
+            "ix_provider_record_versions_open",
+            "provider",
+            "provider_account_id",
+            "record_kind",
+            "closed_capture_id",
+        ),
+    )
+
+    version_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider_account_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    record_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    record_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    version_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    sanitized_payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    first_capture_id: Mapped[int] = mapped_column(
+        ForeignKey("raw_capture_batches.capture_id", ondelete="RESTRICT"), nullable=False
+    )
+    last_capture_id: Mapped[int] = mapped_column(
+        ForeignKey("raw_capture_batches.capture_id", ondelete="RESTRICT"), nullable=False
+    )
+    closed_capture_id: Mapped[int | None] = mapped_column(
+        ForeignKey("raw_capture_batches.capture_id", ondelete="RESTRICT"), nullable=True
+    )
+    closed_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class SourceEventMembershipInterval(Base):
+    """O(Changes) interval representation of source-event membership across deliveries."""
+
+    __tablename__ = "source_event_membership_intervals"
+    __table_args__ = (
+        Index("ix_source_event_intervals_account", "account_id", "source_provider"),
+        Index("ix_source_event_intervals_event", "source_event_id"),
+    )
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.account_id", ondelete="RESTRICT"), primary_key=True
+    )
+    source_provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    source_event_id: Mapped[str] = mapped_column(
+        ForeignKey("cashflow_source_events.source_event_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    first_delivery_seq: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_delivery_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class LedgerPublication(Base):
+    """Singleton metadata guarding epoch-published materialized ledger tables."""
+
+    __tablename__ = "ledger_publications"
+    __table_args__ = (
+        CheckConstraint("singleton_id = 1", name="ck_ledger_publications_singleton"),
+        CheckConstraint(
+            "length(input_fingerprint_sha256) = 64",
+            name="ck_ledger_publications_fingerprint_len",
+        ),
+    )
+
+    singleton_id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    publication_revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_fingerprint_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    methodology_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    code_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    first_market_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    last_market_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    account_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[str] = mapped_column(Text, nullable=False)
+    integrity_receipt_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LedgerAccountDay(Base):
+    """Materialized per-account market-day valuation row (exact integer micros)."""
+
+    __tablename__ = "ledger_account_days"
+    __table_args__ = (Index("ix_ledger_account_days_day", "market_day"),)
+
+    account_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    market_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    method: Mapped[str] = mapped_column(String(16), nullable=False)
+    value_micros: Mapped[Decimal] = mapped_column(MoneyMicros, nullable=False)
+    cash_micros: Mapped[Decimal] = mapped_column(MoneyMicros, nullable=False)
+    error_micros: Mapped[Decimal] = mapped_column(MoneyMicros, nullable=False)
+    unbounded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    observation_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    positions_json: Mapped[str] = mapped_column(Text, nullable=False)
+    position_values_json: Mapped[str] = mapped_column(Text, nullable=False)
+    faults_json: Mapped[str] = mapped_column(Text, nullable=False)
+    totals_exact_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PublishedExternalFlow(Base):
+    """Materialized effective external-flow projection for the current publication."""
+
+    __tablename__ = "published_external_flows"
+    __table_args__ = (
+        Index("ix_published_external_flows_rev", "publication_revision"),
+        Index("ix_published_external_flows_date", "effective_date"),
+        Index("ix_published_external_flows_account", "account_id"),
+    )
+
+    flow_ord: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    publication_revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    effective_date: Mapped[date] = mapped_column(Date, nullable=False)
+    flow_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    signed_amount_micros: Mapped[Decimal] = mapped_column(MoneyMicros, nullable=False)
+    entry_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class RefreshRun(Base):
+    """Durable value-free audit header for one Fetch -> Publish refresh execution."""
+
+    __tablename__ = "refresh_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'partial', 'failed')",
+            name="ck_refresh_runs_status",
+        ),
+        Index("ix_refresh_runs_started_at", "started_at"),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    trigger_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    published_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class RefreshRunStep(Base):
+    """Per-step durable status record inside one RefreshRun (counts & codes only)."""
+
+    __tablename__ = "refresh_run_steps"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ok', 'partial', 'failed', 'skipped')",
+            name="ck_refresh_run_steps_status",
+        ),
+        Index("ix_refresh_run_steps_run_id", "run_id"),
+    )
+
+    step_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("refresh_runs.run_id", ondelete="CASCADE"), nullable=False
+    )
+    step_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    rows_written: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

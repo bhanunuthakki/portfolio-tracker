@@ -52,6 +52,7 @@ class PositionV1(BaseModel):
     """A position rolled up across every account that holds the security."""
 
     security_id: int
+    instrument_id: int | None = None
     ticker: str | None
     name: str | None
     quantity: Decimal
@@ -92,6 +93,7 @@ def build_positions_result(
     snapshot_date: date | None,
     consolidated: list[ConsolidatedHoldingOut],
     account_tax: Mapping[int, str],
+    security_instruments: Mapping[int, int | None] | None = None,
 ) -> PositionsV1Result:
     """Assemble the v1 payload from already-consolidated holdings.
 
@@ -144,6 +146,11 @@ def build_positions_result(
         positions.append(
             PositionV1(
                 security_id=c.security_id,
+                instrument_id=(
+                    security_instruments.get(c.security_id)
+                    if security_instruments is not None
+                    else None
+                ),
                 ticker=c.ticker,
                 name=c.name,
                 quantity=c.total_quantity,

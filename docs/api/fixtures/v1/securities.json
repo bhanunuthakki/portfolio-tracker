@@ -22,7 +22,7 @@
     },
     "methodology": "securities.master",
     "methodology_version": "1",
-    "schema_version": "1.5.0",
+    "schema_version": "1.6.0",
     "source_providers": [
       "plaid",
       "snaptrade"
@@ -36,6 +36,7 @@
       "classification_updated_at": null,
       "currency": "USD",
       "cusip": null,
+      "instrument_id": null,
       "is_cash_equivalent": false,
       "isin": null,
       "name": "Alpha Corp",
@@ -52,6 +53,7 @@
       "classification_updated_at": null,
       "currency": "USD",
       "cusip": null,
+      "instrument_id": null,
       "is_cash_equivalent": false,
       "isin": null,
       "name": "Beta Corp",
@@ -68,6 +70,7 @@
       "classification_updated_at": null,
       "currency": "USD",
       "cusip": null,
+      "instrument_id": null,
       "is_cash_equivalent": true,
       "isin": null,
       "name": "Cash Reserves Fund",

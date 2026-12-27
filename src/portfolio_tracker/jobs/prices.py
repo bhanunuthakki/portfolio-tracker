@@ -149,18 +149,32 @@ def _run_batched(
                 by_source["deferred"] = total - (chunk_start + offset)
                 return rows_written
             detected_splits = batched_splits.get(ticker, {})
-            new_splits_added = (
-                _upsert_detected_splits(session, security.security_id, detected_splits)
+            new_splits_detected = (
+                _has_unrecorded_splits(session, security.security_id, detected_splits)
                 if detected_splits
-                else 0
+                else False
             )
             history = batched_prices.get(ticker, {})
             source = PriceSource.YFINANCE.value
             adjustment_basis = PriceAdjustmentBasis.SPLIT_ADJUSTED.value
-            if new_splits_added > 0 and start_date > _SPLIT_BACKFILL_FLOOR:
+            split_rewrite_ready = True
+            if new_splits_detected and start_date > _SPLIT_BACKFILL_FLOOR:
                 widened = _yfinance_history(ticker, _SPLIT_BACKFILL_FLOOR, end_date)
                 if widened:
                     history = widened
+                else:
+                    # Do not commit the split OR write short new-basis closes
+                    # until the full pre-split close history is rewritten on
+                    # the same split basis.
+                    split_rewrite_ready = False
+                    history = {}
+                    by_source["none"] = by_source.get("none", 0) + 1
+                    continue
+            new_splits_added = (
+                _upsert_detected_splits(session, security.security_id, detected_splits)
+                if detected_splits and split_rewrite_ready
+                else 0
+            )
             if not history:
                 if use_stooq and not _is_occ_option(ticker):
                     try:
@@ -367,6 +381,20 @@ def _yfinance_batch_download(
         if splits:
             splits_by_ticker[tickers[0]] = splits
     return prices_by_ticker, splits_by_ticker
+
+
+def _has_unrecorded_splits(
+    session: Session,
+    security_id: int,
+    detected_splits: dict[date, Decimal],
+) -> bool:
+    positive_dates = {d for d, ratio in detected_splits.items() if ratio > 0}
+    if not positive_dates:
+        return False
+    existing_dates = set(
+        session.scalars(select(StockSplit.split_date).where(StockSplit.security_id == security_id))
+    )
+    return bool(positive_dates - existing_dates)
 
 
 def _upsert_detected_splits(

@@ -502,6 +502,7 @@ def build_position_snapshots_page(
 
 class SecurityV1(BaseModel):
     security_id: int
+    instrument_id: int | None = None
     ticker: str | None
     name: str | None
     cusip: str | None
@@ -549,6 +550,7 @@ def build_securities_result(
         out.append(
             SecurityV1(
                 security_id=sec.security_id,
+                instrument_id=sec.instrument_id,
                 option_contract=stored_option(sec.option_contract_json, sec.ticker),
                 ticker=sec.ticker,
                 name=sec.name,

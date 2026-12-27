@@ -35,9 +35,12 @@ State-changing work goes through the governed operations in
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/v1/health` | Service, database, migration, provider, contract health |
+| `GET /api/v1/health` | Service, database, migration, provider, partial-book, revision, and contract health |
+| `GET /api/v1/revision` | Lightweight portfolio revision fingerprint, publication state, and staleness summary for polling and conditional requests |
+| `GET /api/v1/bundle` | Multi-resource snapshot read (`include` repeatable: `revision`, `portfolio-snapshot`, `accounts`, `positions`, `positioning`, `securities`, `data-quality`, `open-tax-lots`, `sync-runs`, `performance`, `position-performance`, `risk`) pinned to one portfolio revision |
+| `GET /api/v1/sync-runs` | Recent daily refresh and provider sync run logs (`refresh_runs` and `refresh_run_steps`), without balances or secrets |
 | `GET /api/v1/accounts` | Normalized accounts: canonical identity, inclusion state, detailed Tax treatment with evidence, per-account value + observation date, freshness |
-| `GET /api/v1/portfolio-snapshot` | Bulk consumer read model: accounts + consolidated positions + five-way tax-bucket totals + equity fraction, one consistent read |
+| `GET /api/v1/portfolio-snapshot` | Bulk consumer read model: accounts + consolidated positions + five-way tax-bucket totals + equity fraction + ledger-backed `book` (`CurrentBookV1`), one consistent read |
 | `GET /api/v1/portfolio/positions` | Consolidated positions with per-lot tax treatment (see `positions-v1.md`) |
 | `GET /api/v1/transactions` | Cursor-paginated normalized transactions with current provenance decision or legacy override + deterministic effective cash-flow classification (default window 730 days) |
 | `GET /api/v1/cash-flows` | Canonical whole-portfolio flow ledger for `(start, end]`: approved provenance decisions first, then legacy aggregator-only owner override → name rule → subtype rule, plus priced unmatched share transfers; reports structural validity separately from approved source-history coverage (`cash_flow.twr_classification` v2) |
@@ -48,8 +51,8 @@ State-changing work goes through the governed operations in
 | `GET /api/v1/valuation-observations/{observation_key}` | Resolve a performance receipt key to sanitized valuation-source metadata; raw provider account locators and balance values are intentionally omitted |
 | `GET /api/v1/analytics/positioning` | Positioning cuts (asset type / sector / region / account type, concentration, correlations) + equity fraction |
 | `GET /api/v1/analytics/benchmark-estimate` | Benchmark comparison estimate (`benchmark_comparison.estimate` v2): for each `lookback_days` (default 180, 365, 730) and each `benchmarks` ticker (default VOO, QQQ), the portfolio and matched-flow benchmark returns, percentage-point gap and dollar gap as `{central, low, high}` bands, with opening/ending value bases, matched internal share transfers, unresolved flow-issue count, and the Canonical portfolio return status for the same window. Each benchmark states one `return_basis` (`total_return_adjusted`, else `raw_price_fallback`) for the whole window and never mixes them; a non-positive Modified-Dietz denominator returns `tier=unavailable` |
-| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over `services/account_ledger.py` and the canonical whole-portfolio flow ledger (`performance.modified_dietz` v4); publishes whenever total measured dollar error across all accounts is `< 0.1%` of assets (surfacing small faults in `notes`), and withholds with `error_budget_exceeded` naming account, dates, and dollar amount when larger or unbounded; `source_coverage` is informational metadata |
-| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals backed by `services/account_ledger.py` (`position_alpha.split_normalized_price_trade_modified_dietz` v4); enforces the same `< 0.1%` of assets dollar error budget (`error_usd`, `error_pct_of_assets`, `notes`, `error_budget_exceeded`). An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote |
+| `GET /api/v1/analytics/performance` | Money-weighted Modified Dietz return vs cashflow-matched SPY/QQQ/policy counterfactuals over `services/account_ledger.py` and the canonical whole-portfolio flow ledger (`performance.modified_dietz` v4); supports `detail=full` (default) or `detail=summary` (retains only the opening and ending boundary points while preserving `equation_receipt` and headline metrics); publishes whenever total measured dollar error across all accounts is `< 0.1%` of assets (surfacing small faults in `notes`), and withholds with `error_budget_exceeded` naming account, dates, and dollar amount when larger or unbounded; `source_coverage` is informational metadata |
+| `GET /api/v1/analytics/position-performance` | Split-normalized invested-position price/trade return and per-ticker dollar alpha vs cash-flow-matched price-return counterfactuals backed by `services/account_ledger.py` (`position_alpha.split_normalized_price_trade_modified_dietz` v4); supports `detail=full` (default) or `detail=summary` (retains only the opening and ending boundary points of `series`); enforces the same `< 0.1%` of assets dollar error budget (`error_usd`, `error_pct_of_assets`, `notes`, `error_budget_exceeded`). An option without an eligible close within 14 days on a held day is left out of both legs and listed in `excluded_positions` with its footnote |
 | `GET /api/v1/analytics/risk` | Beta/alpha/R², Sharpe/Sortino, tracking error + max drawdown/recovery together (`risk.beta_drawdown` v4); drawdown fails closed with the performance reason codes when its return index is unavailable |
 | `GET /api/v1/analytics/beta` | The regression half of `risk` alone — for consumers that don't need drawdown |
 | `GET /api/v1/analytics/drawdown` | The loss-shaped half of `risk` alone — max drawdown, underwater curve, recovery, Calmar, and structural availability |
@@ -186,10 +189,38 @@ unattested, commits the rest of the sync, and then returns HTTP 409 with a stabl
 names. A conflict without a plan rolls back the sync and returns the same code.
 Response details omit transaction identifiers, descriptions, and values.
 
-**Deferred:** `GET/POST /api/v1/sync-runs` requires a run-log schema migration
-on the live database and ships with the Phase 3 migration batch (backup +
-preview + owner approval). Until then, sync recency comes from `health` and
-each account's `last_successful_sync_at`.
+`GET /api/v1/sync-runs` exposes recent `refresh_runs` and `refresh_run_steps`
+entries (status, trigger, timestamps, step counts, and sanitized error messages —
+never balances, holdings, or credentials). `GET /api/v1/health` also surfaces
+`expected_migration_version`, `migration_is_current`, `oldest_active_snapshot_date`,
+`is_partial`, `lagging_account_count`, and `portfolio_revision`, and reports
+`status="degraded"` with `database_ok=false` when the database is unreachable.
+
+### Revision pinning, conditional caching, and bundles
+
+Every `GET /api/v1/*` response carries an `X-Portfolio-Revision` header and a
+strong `ETag` derived from the authoritative database input fingerprint and the
+requested resource path/query.
+
+- **Conditional GET:** Send `If-None-Match` with the prior `ETag` to receive
+  `304 Not Modified` when the underlying portfolio revision has not changed.
+- **Cross-endpoint consistency:** Pin a multi-request consumer sequence by
+  passing `X-Expected-Portfolio-Revision: <revision>` from `GET /api/v1/revision`
+  or the first response; if a concurrent commit advances the database, the
+  server returns `409 Conflict` with error code `REVISION_CHANGED` instead of
+  serving a torn mix across revisions.
+- **Single-roundtrip bundle:** Consumers needing several resources from the same
+  snapshot can call `GET /api/v1/bundle?include=portfolio-snapshot&include=positions`
+  (or omit `include` for the default `revision`, `portfolio-snapshot`, and
+  `data-quality` set).
+- **Published ledger & canonical current book:** `services/ledger_publication.py`
+  publishes verified `AccountLedger` snapshots (`ledger_publications`,
+  `ledger_account_days`, `published_external_flows`) keyed by input fingerprint
+  so analytics reads avoid redundant recomputation and fall back automatically
+  on any unmaterialized mutation. `GET /api/v1/portfolio-snapshot` adds an
+  additive `book` (`CurrentBookV1`) backed by the same ledger and canonical
+  instrument identity (`instrument_id` on positions and securities, matching
+  only by CUSIP, ISIN, or OCC contract symbol — never bare ticker).
 
 ### Weekly portfolio value history
 
@@ -338,7 +369,7 @@ Every decision-support response carries a `meta` block:
 
 ```jsonc
 "meta": {
-  "schema_version": "1.5.0",          // semver; MAJOR change ⇒ fail closed
+  "schema_version": "1.6.0",          // semver; MAJOR change ⇒ fail closed
   "generated_at": "2026-07-23T06:00:00Z",
   "as_of": "2026-07-22",              // observation date; null ⇒ no data
   "currency": "USD",
@@ -434,10 +465,10 @@ with backoff. Contract errors use the structured shape (PRD §7.6):
 }
 ```
 
-Current catalogue: `INVALID_CURSOR` (400). Validation failures on query
-parameters use FastAPI's standard 422 shape. Provider bodies, credentials,
-holdings, and balances never appear in errors. The operator-mutation
-idempotency guide ships with the sync-runs migration.
+Current catalogue: `INVALID_CURSOR` (400), `REVISION_CHANGED` (409),
+`INVALID_BUNDLE_INCLUDE` (400). Validation failures on query parameters use
+FastAPI's standard 422 shape. Provider bodies, credentials, holdings, and
+balances never appear in errors.
 
 ## Compatibility policy
 
