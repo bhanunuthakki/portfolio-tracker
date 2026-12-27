@@ -35,18 +35,8 @@ venv/
 .venv/
 env/
 
-# Node / frontend
 node_modules/
-frontend/dist/
-frontend/.vite/
-*.tsbuildinfo
 *.log
-npm-debug.log*
-# TypeScript composite-project intermediate artifacts (vite.config.ts
-# is built via tsconfig.node.json with composite:true, which emits
-# .d.ts + .js next to the source). Regenerable; never commit.
-frontend/vite.config.d.ts
-frontend/vite.config.js
 
 # Cron / scheduler logs from local task scheduler
 scripts/logs/
@@ -72,7 +62,7 @@ tax_forms/
 *.bak
 
 # Personal / portfolio-specific files — kept LOCAL, never committed. The repo
-# ships generic templates (.env.example, scripts/import_1099_example.py);
+# ships a generic template (.env.example);
 # your real names, account numbers, tax detail, and persona live in these.
 # See README "Privacy — what stays local".
 scripts/private/

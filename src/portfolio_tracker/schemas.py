@@ -142,31 +142,6 @@ class ConsolidatedHoldingOut(BaseModel):
     currency: str
 
 
-class InvestmentTransactionOut(BaseModel):
-    plaid_investment_transaction_id: str
-    account_id: int
-    account_name: str
-    security_id: int | None
-    ticker: str | None
-    date: date
-    name: str | None
-    quantity: Decimal
-    amount: Decimal
-    price: Decimal | None
-    fees: Decimal | None
-    type: str
-    subtype: str | None
-    currency: str
-    # User-set override (None if no override). One of:
-    #   external_in / external_out / internal
-    override_classification: str | None = None
-    # The classification actually used by the Modified Dietz cash-flow
-    # pipeline. A current provenance decision wins; otherwise this is the
-    # owner override or deterministic name/type/subtype classification.
-    # `excluded` is possible for a provenance-managed non-flow event.
-    effective_classification: str | None = None
-
-
 class PerformancePoint(BaseModel):
     date: date
     portfolio_value: Decimal
@@ -471,7 +446,7 @@ class PerformanceSeries(BaseModel):
     # cover every valuation account over the exact (start, end] flow window.
     source_coverage: CashFlowSourceCoverageOut
     # Whether the start value is suspiciously low vs the end value (suggests
-    # the backfill is missing pre-existing positions). Frontend renders a
+    # the backfill is missing pre-existing positions). Clients render a
     # warning when true.
     backfill_start_unreliable: bool
     # Boundary lineage is explicit because a transaction-walk value is an
@@ -639,7 +614,7 @@ class PolicyWeightIn(BaseModel):
     """One row in the user's policy-portfolio target allocation.
 
     `weight_pct` is in PERCENT (e.g., 60.0 for 60%) — the API converts to
-    basis points internally. Frontend handles % directly for usability.
+    basis points internally. Clients handle % directly for usability.
     """
 
     ticker: str = Field(min_length=1, max_length=16)

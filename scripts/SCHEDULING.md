@@ -92,7 +92,7 @@ the backend on a small VPS and use cron. Smallest viable specs:
   0 11 * * * cd ~/portfolio-tracker && .venv/bin/python -m portfolio_tracker.jobs.daily_refresh >> scripts/logs/daily_refresh.log 2>&1
   ```
   (11:00 UTC ≈ 6 AM Central or 4 AM Pacific — pick your time.)
-* Optional: run uvicorn under a systemd service so the dashboard is
+* Optional: run uvicorn under a systemd service so the API is
   reachable from anywhere; tunnel through Tailscale or wireguard for
   privacy. Don't expose `:8000` to the public internet — the API has no
   auth.

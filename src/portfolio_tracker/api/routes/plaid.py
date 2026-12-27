@@ -1,7 +1,7 @@
 """Plaid Link bootstrap + account management endpoints.
 
 Three responsibilities:
-  1. mint a Link token for the frontend to open Plaid Link
+  1. mint a Link token for a client to open Plaid Link
   2. exchange the public_token returned by Link for a permanent access_token
   3. expose the list of currently-linked Items (and let the user unlink)
 """

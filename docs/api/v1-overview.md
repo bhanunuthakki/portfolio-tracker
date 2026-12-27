@@ -357,11 +357,10 @@ Approved evidence is retained through append-only supersession. Accounts with
 attestations cannot be hard-deleted until an explicit evidence-retention action
 is taken; database backup and restore remain the recovery boundary.
 
-### Deprecation headers
+### Retired legacy endpoints
 
-Superseded legacy endpoints now return `Deprecation: true` and
-`Link: </api/v1/...>; rel="successor-version"`. Behavior is unchanged until
-the Phase 5 retirement gate; new consumer code must use the v1 successor.
+The unversioned portfolio read endpoints (holdings, transactions, positioning and
+data quality) are removed and return `404`. The `/api/v1` resources above replace them.
 
 ## The response envelope
 
@@ -415,7 +414,7 @@ Every decision-support response carries a `meta` block:
 
 Field `tax_treatment`, enum exactly: `taxable | pretax | roth | hsa | unknown`.
 Companions: `tax_treatment_evidence` (e.g. `"subtype:roth ira"`, or
-`"owner_choice:taxable"` for the owner's choice on the Accounts page) and
+`"owner_choice:taxable"` for the owner's saved choice) and
 `tax_treatment_confidence` (`high | medium | low`).
 
 Rules for consumers:

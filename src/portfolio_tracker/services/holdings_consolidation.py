@@ -1,7 +1,7 @@
 """Shared latest-snapshot loading and holdings consolidation primitives.
 
-Moved out of `api/routes/portfolio.py` so services (`v1_snapshot`, `current_book`)
-never import private functions from an API route module.
+Lives in the service layer so `v1_snapshot` and `current_book` never import private
+functions from an API route module.
 """
 
 from __future__ import annotations

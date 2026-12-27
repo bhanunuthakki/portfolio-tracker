@@ -16,6 +16,10 @@ from portfolio_tracker.models import (
     Security,
 )
 from portfolio_tracker.services import cost_basis
+from portfolio_tracker.services.holdings_consolidation import (
+    consolidate_holdings,
+    latest_holding_rows,
+)
 
 _D = date(2025, 6, 2)
 
@@ -72,8 +76,19 @@ def _override(
 
 
 def _position(client) -> dict:
-    [position] = client.get("/api/portfolio/holdings").json()
+    [position] = client.get("/api/v1/portfolio/positions").json()["positions"]
     return position
+
+
+def _weighted_avg_cost(session) -> Decimal | None:
+    """The per-share average, which the consolidation computes and v1 does not publish."""
+    [position] = consolidate_holdings(
+        _D,
+        latest_holding_rows(session),
+        cost_basis.load_override_bases(session),
+        cost_basis.load_lots_bases(session),
+    )
+    return position.weighted_avg_cost_per_share
 
 
 def _v1_positions(client) -> list[dict]:
@@ -97,9 +112,9 @@ def test_one_account_without_a_basis_withholds_the_total_gain(client, session, b
 
     # 4000 - 1500 would call the second account's whole value a gain.
     assert position["unrealized_pnl"] is None
-    assert position["weighted_avg_cost_per_share"] is None
-    assert Decimal(position["total_cost_basis"]) == 1500
-    assert position["has_unreliable_cost_basis"] is True
+    assert _weighted_avg_cost(session) is None
+    assert Decimal(position["cost_basis"]) == 1500
+    assert position["cost_basis_unreliable"] is True
     assert position["cost_basis_unreliable_reason"] == "partial_missing_cost_basis"
     slices = {a["account_name"]: a for a in position["accounts"]}
     assert Decimal(slices["Taxable"]["cost_basis"]) == 1500
@@ -129,7 +144,7 @@ def test_complete_basis_still_reports_the_gain(client, session, book) -> None:
     position = _position(client)
 
     assert Decimal(position["unrealized_pnl"]) == 1500
-    assert Decimal(position["weighted_avg_cost_per_share"]) == 125
+    assert _weighted_avg_cost(session) == 125
     assert position["cost_basis_unreliable_reason"] is None
     assert all(v1["cost_basis_unreliable"] is False for v1 in _v1_positions(client))
 
@@ -279,7 +294,7 @@ def test_override_goes_stale_when_the_holding_changes(client, session, book) -> 
     session.add(holding(taxable, stock, _D, 10, institution_value=2000))
     session.commit()
     _put(client, taxable, stock)
-    assert _position(client)["has_unreliable_cost_basis"] is False
+    assert _position(client)["cost_basis_unreliable"] is False
 
     session.add(holding(taxable, stock, date(2025, 6, 3), 15, institution_value=3000))
     session.commit()
@@ -295,4 +310,4 @@ def test_override_without_a_share_count_is_not_flagged(client, session, book) ->
     session.add(_override(taxable, stock, "1200"))
     session.commit()
 
-    assert _position(client)["has_unreliable_cost_basis"] is False
+    assert _position(client)["cost_basis_unreliable"] is False

@@ -517,7 +517,8 @@ class CostBasisOverride(Base):
     `source` distinguishes who/what set the override:
       * `manual`          — user-entered via API/UI
       * `inferred_acats`  — derived from source-account buy history at
-                            ACATS transfer date (see infer_acats_cost_basis.py)
+                            ACATS transfer date (rows written by a retired
+                            one-time script)
       * `inferred_1099`   — reserved for future 1099-B based inference
     The marker is on the row itself (not on a separate registry) so any
     downstream consumer can filter by origin without consulting other tables.

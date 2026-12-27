@@ -28,7 +28,6 @@ from portfolio_tracker.api.routes import (
     overrides,
     plaid,
     policy,
-    portfolio,
     positions_v1,
     snaptrade,
     v1,
@@ -46,18 +45,6 @@ from portfolio_tracker.services.revision import (
 from portfolio_tracker.services.revision_cache import CachedHttpResponse, response_cache
 from portfolio_tracker.services.v1_common import V1_SCHEMA_VERSION
 from portfolio_tracker.services.v1_history import InvalidCursorError
-
-# Legacy consumer endpoints superseded by /api/v1 (provider PRD Phase 2:
-# deprecation metadata precedes removal). Responses gain `Deprecation: true`
-# and a `Link: <successor>; rel="successor-version"` header; behavior is
-# unchanged until the Phase 5 retirement gate.
-DEPRECATED_PATHS: dict[str, str] = {
-    "/api/portfolio/holdings": "/api/v1/portfolio-snapshot",
-    "/api/portfolio/transactions": "/api/v1/transactions",
-    "/api/portfolio/positioning": "/api/v1/analytics/positioning",
-    "/api/portfolio/data-quality": "/api/v1/data-quality",
-    "/api/plaid/items": "/api/v1/accounts",
-}
 
 _V1_UNCACHED_GET_PATHS: frozenset[str] = frozenset({"/api/v1/health"})
 _V1_DERIVED_STATE_PATHS: frozenset[str] = frozenset(
@@ -146,34 +133,6 @@ def _revision_conflict_response(expected: str, current: str, path: str) -> JSONR
 
 async def _empty_get_receive() -> Message:
     return {"type": "http.request", "body": b"", "more_body": False}
-
-
-class _DeprecationHeadersASGI:
-    """Pure ASGI middleware adding Deprecation/Link headers to superseded routes."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        successor = DEPRECATED_PATHS.get(str(scope.get("path", "")))
-        if successor is None:
-            await self.app(scope, receive, send)
-            return
-
-        async def send_with_deprecation(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                headers: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
-                headers.append((b"deprecation", b"true"))
-                headers.append(
-                    (b"link", f'<{successor}>; rel="successor-version"'.encode("latin-1"))
-                )
-                message = {**message, "headers": headers}
-            await send(message)
-
-        await self.app(scope, receive, send_with_deprecation)
 
 
 @dataclass
@@ -518,7 +477,6 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Portfolio Tracker", version="0.1.0")
     # Starlette wraps middleware LIFO: add inner middlewares first so
     # CORSMiddleware sits outermost and decorates 304/409 responses too.
-    app.add_middleware(_DeprecationHeadersASGI)
     app.add_middleware(_RevisionETagCacheASGI, fastapi_app=app)
     app.add_middleware(
         CORSMiddleware,
@@ -529,7 +487,6 @@ def create_app() -> FastAPI:
     )
     app.include_router(plaid.router)
     app.include_router(snaptrade.router)
-    app.include_router(portfolio.router)
     app.include_router(positions_v1.router)
     app.include_router(operations_v1.router)
     app.include_router(v1.router)

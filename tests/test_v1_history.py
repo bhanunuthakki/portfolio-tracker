@@ -1,7 +1,7 @@
 """Contract tests for the Slice-2 `/api/v1` history + analytics resources:
 cursor pagination (no silent caps), canonical cash-flow classification,
 position-snapshot origin markers, the securities master, structured cursor
-errors, and deprecation headers on superseded legacy endpoints.
+errors, and the removal of the legacy portfolio endpoints.
 """
 
 from __future__ import annotations
@@ -197,16 +197,12 @@ def test_transaction_resources_project_current_provenance_classification(client,
     session.add_all([event, decision])
     session.commit()
 
-    legacy = client.get("/api/portfolio/transactions").json()
-    versioned = client.get("/api/v1/transactions").json()["transactions"]
-    legacy_t4 = next(row for row in legacy if row["plaid_investment_transaction_id"] == "t4")
-    versioned_t4 = next(row for row in versioned if row["transaction_id"] == "t4")
+    rows = client.get("/api/v1/transactions").json()["transactions"]
+    t4 = next(row for row in rows if row["transaction_id"] == "t4")
 
-    assert account.account_id == versioned_t4["account_id"]
-    assert legacy_t4["override_classification"] is None
-    assert versioned_t4["override_classification"] is None
-    assert legacy_t4["effective_classification"] == "excluded"
-    assert versioned_t4["effective_classification"] == "excluded"
+    assert t4["account_id"] == account.account_id
+    assert t4["override_classification"] is None
+    assert t4["effective_classification"] == "excluded"
 
 
 def test_cash_flows_match_twr_semantics(client, session):
@@ -436,11 +432,18 @@ def test_analytics_results_embed_methodology_markers(client, session):
         assert payload["methodology_version"] == version
 
 
-def test_deprecation_headers_on_legacy_endpoints(client, session):
+def test_legacy_portfolio_endpoints_are_gone(client, session):
     _seed(session)
-    resp = client.get("/api/portfolio/transactions")
-    assert resp.headers.get("Deprecation") == "true"
-    assert "/api/v1/transactions" in resp.headers.get("Link", "")
-    # v1 endpoints never carry the deprecation marker.
+    for resource in ("holdings", "transactions", "positioning", "data-quality"):
+        assert client.get(f"/api/portfolio/{resource}").status_code == 404
+
     v1 = client.get("/api/v1/transactions")
+    assert v1.status_code == 200
+    assert [r["transaction_id"] for r in v1.json()["transactions"]] == [
+        "t5",
+        "t4",
+        "t3",
+        "t2",
+        "t1",
+    ]
     assert v1.headers.get("Deprecation") is None

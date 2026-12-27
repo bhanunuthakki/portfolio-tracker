@@ -59,7 +59,7 @@ target-version = "py311"
 # third-party and collapses the blank line separating them from real
 # third-party imports (e.g. in alembic/env.py), breaking import grouping.
 src = ["src"]
-extend-exclude = ["alembic/versions", "frontend"]
+extend-exclude = ["alembic/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "UP", "B", "A", "RET", "SIM", "RUF"]
@@ -97,7 +97,7 @@ extend-immutable-calls = [
 
 [tool.pyright]
 include = ["src"]
-exclude = ["frontend", "alembic/versions"]
+exclude = ["alembic/versions"]
 pythonVersion = "3.11"
 # Resolve third-party imports (fastapi, sqlalchemy, plaid, …) from the
 # project virtualenv so strict mode doesn't choke on unresolved deps.

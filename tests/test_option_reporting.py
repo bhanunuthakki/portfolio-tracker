@@ -9,12 +9,12 @@ import pytest
 from sqlalchemy import select
 
 from portfolio_tracker import plaid_client, snaptrade_client
-from portfolio_tracker.api.routes.portfolio import _consolidate_holdings
 from portfolio_tracker.jobs._helpers import upsert_security
 from portfolio_tracker.models import Account, HoldingSnapshot, Item, Security
 from portfolio_tracker.provider_delivery import ProviderPayloadError
 from portfolio_tracker.schemas import ConsolidatedHoldingOut, HoldingByAccountOut
 from portfolio_tracker.services.external_flow_ledger import classify_transaction_cashflow
+from portfolio_tracker.services.holdings_consolidation import consolidate_holdings
 from portfolio_tracker.services.option_contracts import option_from_occ, stored_option
 from portfolio_tracker.services.performance import modified_dietz_series
 from portfolio_tracker.services.positions_v1 import build_positions_result
@@ -196,7 +196,7 @@ def test_descriptor_persistence_preserves_legacy_unknown_quantity_units(session)
     )
     session.add(holding)
     session.flush()
-    result = _consolidate_holdings(holding.snapshot_date, [(holding, account, security)], {})
+    result = consolidate_holdings(holding.snapshot_date, [(holding, account, security)], {})
     positions = build_positions_result(holding.snapshot_date, result, {})
     assert positions.positions[0].accounts[0].quantity_unit == "unknown"
     assert positions.positions[0].contract_quantity is None

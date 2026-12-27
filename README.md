@@ -1,9 +1,12 @@
 # Portfolio Tracker
 
-Self-hosted, single-user personal investment tracker. Aggregates holdings and
+Self-hosted, single-user portfolio data service. Aggregates holdings and
 transactions from Plaid + SnapTrade, snapshots them daily, computes risk and
 return metrics against multiple benchmarks, and serves them through a versioned
 `/api/v1` contract (`docs/api/v1-overview.md`).
+
+It is headless: there is no UI in this repository. Other applications and agents
+read `/api/v1`; see `docs/api/agent-adapter.md` and `docs/api/adhoc-views.md`.
 
 Runs entirely on localhost. No multi-tenant auth, no cloud dependencies except
 your aggregator(s) and yfinance.
@@ -16,8 +19,7 @@ portfolio.
 > — no names, addresses, account numbers, balances, holdings, or tax records,
 > in either the current tree or its git history (history was rewritten to
 > purge it). All portfolio-specific data and one-off scripts live locally
-> (gitignored); the repo ships generic templates instead (`.env.example`,
-> `scripts/import_1099_example.py`). See
+> (gitignored); the repo ships a generic template instead (`.env.example`). See
 > **Privacy — what stays local** below. If you fork it, keep it that way —
 > never commit PII.
 
@@ -25,14 +27,14 @@ portfolio.
 
 **Aggregation**
 - Plaid for most US brokerages, SnapTrade for the ones Plaid handles poorly
-  (Fidelity especially). One UI, both data paths normalized into the same
+  (Fidelity especially). Both data paths are normalized into the same
   tables.
 - Per-Item `is_data_active` flag — keep redundant connections linked (so the
   Plaid Item slot stays occupied) while excluding their data from every
   aggregation. Useful when the same brokerage is reachable through two
   aggregators.
 - Consolidated holdings rolled up by ticker with weighted-average cost
-  basis, drill-down per account.
+  basis, with per-account lots.
 
 **Time series**
 - Forward-snapshot writer (`jobs.snapshot`) appends today's positions
@@ -42,23 +44,23 @@ portfolio.
   including ACATS in/out events, option assignment/expiration, and dividend
   reinvestments — anything SnapTrade emits as `cash/*` that changes share
   quantity.
-- Cached `portfolio_values_daily` table so chart reads are O(days), not
+- Cached `portfolio_values_daily` table so history reads are O(days), not
   O(transactions).
 
 **Returns vs benchmarks**
 - Modified Dietz on a money-flow-matched basis. Same `V_start`, same
   cashflows, same dates across the portfolio and synthetic SPY/QQQ/policy
-  portfolios — the gap between lines is true relative performance.
+  portfolios — the gap between series is true relative performance.
 - User-defined **policy benchmark**: enter target weights (`/api/policy`),
-  the chart adds a synthetic line for "what your intended allocation would
-  have done." Missing-data weights renormalize automatically.
-- Two carve-out toggles on the chart: subtract a fixed cash reserve (e.g.
-  $30k in SGOV) and/or strip broad-market US ETFs (VTI/VOO/SPY/IVV/RSP) so
-  you can see the active stock-picking portion in isolation.
+  the performance series adds a synthetic "what your intended allocation would
+  have done." line. Missing-data weights renormalize automatically.
+- Two carve-outs: subtract a fixed cash reserve (e.g. $30k in SGOV) and/or
+  strip broad-market US ETFs (VTI/VOO/SPY/IVV/RSP) to isolate the active
+  stock-picking portion.
 
 **Risk metrics** (`/api/v1/analytics/risk`)
 - Beta + alpha + R² (regression vs any benchmark), Sharpe, Sortino,
-  Information Ratio, tracking error, annualized σ. Same carve-out toggles
+  Information Ratio, tracking error, annualized σ. Same carve-outs
   apply.
 
 **Trade analysis**
@@ -66,7 +68,7 @@ portfolio.
   pre-history shares and flags rows as `cost_basis_unreliable` so the
   numbers aren't trusted past their data.
 
-**Data quality** (`/api/portfolio/data-quality`)
+**Data quality** (`/api/v1/data-quality`)
 - Surfaces missing, implausible and out-of-date cost basis, accounts with an
   unconfirmed tax type, untickered securities, missing prices,
   anomalous backfill days, stale items, sparse forward snapshots,
@@ -85,22 +87,25 @@ portfolio.
 ## Architecture
 
 ```
-backend  (FastAPI + SQLite)             frontend  (Vite + React + TS)
-─────────────────────────────────       ────────────────────────────────
-src/portfolio_tracker/                  frontend/src/
-  api/routes/   REST endpoints            pages/        Accounts, Holdings, Transactions
-  jobs/         Daily ingest CLIs         components/   Chart, ui primitives, …
-  services/     Performance + DQ          api/          typed fetch wrapper
-  models.py     SQLAlchemy schema         types.ts      mirrors Pydantic
-  plaid_client.py
-  snaptrade_client.py
+Plaid / SnapTrade / yfinance
+        │
+        ▼
+src/portfolio_tracker/
+  jobs/         Daily ingest CLIs
+  models.py     SQLAlchemy schema (SQLite)
+  services/     Ledger, performance, risk, data quality
+  api/routes/   /api/v1 reads + operator routes
+  agent/        Read-only MCP adapter
+  plaid_client.py, snaptrade_client.py
   crypto.py     Fernet at-rest
 alembic/        DB migrations
+        │
+        ▼
+/api/v1 on 127.0.0.1:8000  →  consumer applications and agents
 ```
 
-**Table convention**: a labeled table header is the shared `<SortableTh>`
-(`frontend/src/components/ui.tsx`). `tests/test_repo_conventions.py` enforces it and
-names the exemption marker for a table that is not a sortable data table.
+Operator routes outside `/api/v1` link accounts (`/api/plaid`, `/api/snaptrade`),
+save corrections (`/api/overrides`), and set the policy benchmark (`/api/policy`).
 
 ## How the V series actually gets built
 
@@ -110,13 +115,14 @@ value. The pipeline is three-tiered, in priority order:
 | Source | Coverage | Notes |
 |---|---|---|
 | `holdings_snapshots` (forward) | from the day you start running `jobs.snapshot` | Authoritative — straight from the institution. |
-| `portfolio_values_daily` (cache) | reflects past walk-backs, plus today's snapshot | Avoids re-walking transactions on every chart read. Forward snapshots always win on overlap. |
+| `portfolio_values_daily` (cache) | reflects past walk-backs, plus today's snapshot | Avoids re-walking transactions on every history read. Forward snapshots always win on overlap. |
 | Walk-back reconstruction | up to ~24 months back (Plaid retention) or as far as SnapTrade's history reaches (~5 years for some) | Tracks two parallel state machines: positions (reverses every BUY/SELL/TRANSFER + share-moving `cash/*` event) and a cash adjustment series (so V_start doesn't collapse on net deployment). |
 
 **Active-item filter**: every aggregation query goes through
 `active_account_ids()`, which returns only accounts whose Item has
-`is_data_active=True`. Set an Item inactive on the Accounts page when you
-have the same brokerage connected through two aggregators.
+`is_data_active=True`. Set an Item inactive with
+`PATCH /api/plaid/items/{item_id}/data-active` when you have the same brokerage
+connected through two aggregators.
 
 **ACATS as cashflow**: outgoing share-side ACATS events have `amount=$0`
 in the txn record, but represent value leaving the portfolio. The
@@ -166,7 +172,7 @@ Kept local (never committed):
 - **`portfolio.db`**, **`backups/`** — your holdings, transactions, balances.
 - **`tax_forms/`** — source 1099 PDFs (SSN digits, account numbers, addresses).
 - **`scripts/private/`** — one-shot importers hardcoded to your accounts
-  (e.g. broker 1099 transcriptions). Template: `scripts/import_1099_example.py`.
+  (e.g. broker 1099 transcriptions).
 
 Rule of thumb for any change: no real names, addresses, account
 numbers/masks, dollar balances tied to a person, or local machine paths in
@@ -175,7 +181,7 @@ are fine.
 
 ## One-time setup
 
-### 1. Backend
+### 1. Install
 
 ```bash
 git clone https://github.com/<you>/portfolio-tracker.git
@@ -222,30 +228,24 @@ cp .env.example .env
 alembic upgrade head
 ```
 
-### 6. Frontend
-
-```bash
-cd frontend && npm install && cd ..
-```
-
 ## Daily use
 
 ```bash
-# Terminal 1 — backend
 uvicorn portfolio_tracker.api.main:app --reload --port 8000
-
-# Terminal 2 — frontend
-cd frontend && npm run dev
 ```
 
-Open <http://localhost:5173>.
+The contract is at <http://127.0.0.1:8000/docs>; start with `GET /api/v1/health`.
 
 ### Linking accounts
 
-- **Plaid**: Accounts page → `+ Mine` (or `+ Spouse's` for separate
-  phone-cache profiles) → Plaid Link opens.
-- **SnapTrade**: Accounts page → `+ Mine` under "via SnapTrade" → portal
-  opens in a new tab → return → click `Sync mine`.
+- **Plaid**: `POST /api/plaid/link-token` mints a Link token. Plaid Link runs in a
+  browser, and this repository does not ship a Link client: open the token in your
+  own, then send the public token to `POST /api/plaid/exchange-token`. Pass `item_id`
+  to the first call to repair an existing link.
+- **SnapTrade**: `POST /api/snaptrade/connection-portal-url` returns a portal URL.
+  Open it, connect the brokerage, then call `POST /api/snaptrade/sync`.
+
+Both take `profile=primary` or `profile=spouse` for separate logins.
 
 ### Pulling data
 
@@ -261,8 +261,7 @@ python -m portfolio_tracker.jobs.prices --start 2024-01-01
 python -m portfolio_tracker.jobs.scrub            # drop any non-investment accounts
 ```
 
-The SnapTrade `Sync` button does its own snapshot + multi-year backfill
-inline.
+`POST /api/snaptrade/sync` does its own snapshot + backfill inline.
 
 ### Daily schedule
 
@@ -276,10 +275,11 @@ Windows: see `scripts/SCHEDULING.md`.
 
 ## Manual overrides
 
-Some institutions don't expose `cost_basis` (notably SoFi via Plaid). The
-**Holdings** page surfaces these as data-quality findings with inline forms:
+Some institutions don't expose `cost_basis` (notably SoFi via Plaid).
+`GET /api/v1/data-quality` reports these as findings. Fix them with the
+`/api/overrides` routes:
 
-- **Cost basis override** — total dollars paid (price × shares + fees) for
+- **Cost basis** (`PUT /api/overrides/cost-basis`) — total dollars paid (price × shares + fees) for
   an `(account, security)` pair. Optional `acquired_at` records the date
   the shares were originally bought (useful for ACATS-in lots that
   predate the receiving broker's snapshot history) — Trade Timeline and
@@ -292,21 +292,19 @@ Some institutions don't expose `cost_basis` (notably SoFi via Plaid). The
 - **Open tax lots** — import a broker's unrealized gain/loss CSV with
   `jobs.import_open_tax_lots`; its lots win over an override. See
   [operations.md](docs/api/operations.md).
-- **Ticker override** — for un-tickered securities (mutual funds with
+- **Ticker** (`PUT /api/overrides/ticker`) — for un-tickered securities (mutual funds with
   internal codes, foreign listings), enter a yfinance-compatible symbol,
   re-run `jobs.prices`.
-
-On the **Accounts** page:
-
-- **Tax type** — taxable, pretax, Roth or HSA. The tracker works it out from the
-  provider's data; set it when an account is marked "Tax type unknown" or is wrong.
+- **Tax type** (`PUT /api/overrides/tax-treatment`) — taxable, pretax, Roth or HSA.
+  The tracker works it out from the provider's data; set it when an account's
+  treatment is `unknown` or wrong.
   Your choice wins, and it returns after a relink when the account has a number.
 
 ## Checks
 
 ```bash
-bash scripts/check.sh            # ruff, strict pyright, pytest, frontend build, public-tree guard
-bash scripts/check.sh python     # one group: python | frontend | public
+bash scripts/check.sh            # ruff, strict pyright, pytest, public-tree guard
+bash scripts/check.sh python     # one group: python | public
 ```
 
 The pre-push hook (`.githooks/pre-push`) and CI run the same script. It finds the
@@ -316,10 +314,10 @@ or in `PYTHON_BIN`.
 ## Troubleshooting
 
 - **Plaid Link won't open OAuth institutions** (Chase, Schwab, Capital One):
-  add `http://localhost:5173/oauth-redirect` to Team Settings → API →
-  Allowed redirect URIs.
+  add your Link client's redirect URI to Team Settings → API → Allowed
+  redirect URIs.
 - **SnapTrade portal succeeds but Sync 404s**: lost `user_secret` mid-flow
-  (early bug, fixed). Click portal again — auto-recovery deletes the
+  (early bug, fixed). Request the portal URL again — auto-recovery deletes the
   orphaned user and re-registers, persisting the secret.
 - **`investments_transactions_get` returns 0**: Plaid sometimes needs ~2
   minutes to ingest historical transactions for a freshly linked Item.
@@ -327,9 +325,7 @@ or in `PYTHON_BIN`.
 - **yfinance can't find a ticker**: set a `ticker_override`, re-run
   `jobs.prices` for a window in which the security was held or traded. The
   job has a Stooq fallback.
-- **Vite shows ERR_CONNECTION_REFUSED**: IPv4/IPv6 binding mismatch.
-  `vite.config.ts` binds `host: true` and proxies `127.0.0.1:8000`.
-- **Phantom V steps in the historical chart**: usually a duplicate
+- **Phantom V steps in the historical series**: usually a duplicate
   `securities` row or an ACATS that wasn't in
   the cashflow series (already handled, but check
   `/api/v1/cash-flows?include_internal=true` for unclassified subtypes).

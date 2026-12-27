@@ -1,8 +1,8 @@
 """Consolidated positions for the additive `/api/v1` namespace.
 
 Moves two derivations the companion `earnings-summary` client used to compute
-locally — by joining `GET /api/portfolio/holdings` with `GET /api/plaid/items`
-— onto the server, so the tracker owns the contract:
+locally — by joining holdings with linked-account metadata — onto the server, so
+the tracker owns the contract:
 
   * each position's ``percent_of_portfolio`` (market value / total book), and
   * a per-account-lot ``tax_treatment`` in the ratified five-way detailed enum
@@ -98,7 +98,7 @@ def build_positions_result(
     """Assemble the v1 payload from already-consolidated holdings.
 
     Pure (no DB): ``consolidated`` is the output of
-    `api/routes/portfolio.py:_consolidate_holdings`; ``account_tax`` maps each
+    `services/holdings_consolidation.py:consolidate_holdings`; ``account_tax`` maps each
     contributing ``account_id`` to its five-way tax treatment. The
     total book is the sum of position market values; ``percent_of_portfolio``
     is ``market_value / total × 100`` (matching the earnings-summary client's
