@@ -1,8 +1,7 @@
-"""Immutable capture store, version diffing, O(Changes) intervals, SnapTrade isolation, and locks."""
+"""O(Changes) membership intervals, SnapTrade account isolation, and refresh locks."""
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -22,12 +21,9 @@ from portfolio_tracker.models import (
     CashFlowSourceAttestation,
     CashFlowSourceAttestationEventLink,
     CashFlowSourceEvent,
-    HoldingCaptureRow,
     HoldingSnapshot,
     InvestmentTransaction,
     Item,
-    ProviderRecordVersion,
-    RawCaptureBatch,
     Security,
     SnapTradeUser,
     SourceEventMembershipInterval,
@@ -42,8 +38,6 @@ from portfolio_tracker.provider_delivery import build_provider_delivery_metadata
 from portfolio_tracker.services.canonical_identity import sync_canonical_identities
 from portfolio_tracker.services.capture_store import (
     compact_attestation_event_links_to_intervals,
-    record_holdings_capture,
-    record_transactions_capture_and_diff,
     update_source_event_membership_intervals,
 )
 from portfolio_tracker.services.provider_transaction_provenance import (
@@ -68,191 +62,6 @@ def _make_session() -> Session:
     )
     Base.metadata.create_all(engine)
     return Session(engine)
-
-
-def test_holdings_capture_is_immutable_same_day_and_sanitized() -> None:
-    session = _make_session()
-    try:
-        sec = Security(plaid_security_id="ps-1", ticker="AAAA", is_cash_equivalent=False)
-        session.add(sec)
-        session.flush()
-
-        h1 = PlaidHolding(
-            plaid_account_id="pa-1",
-            plaid_security_id="ps-1",
-            quantity=Decimal("10"),
-            institution_price=Decimal("100"),
-            institution_value=Decimal("1000"),
-            cost_basis=Decimal("900"),
-            currency="USD",
-        )
-        h2 = PlaidHolding(
-            plaid_account_id="pa-1",
-            plaid_security_id="ps-1",
-            quantity=Decimal("10"),
-            institution_price=Decimal("105"),
-            institution_value=Decimal("1050"),
-            cost_basis=Decimal("900"),
-            currency="USD",
-        )
-        c1 = record_holdings_capture(
-            session,
-            provider="plaid",
-            account_id=None,
-            provider_account_id="pa-1",
-            captured_at=datetime(2026, 7, 23, 12, 0, tzinfo=UTC),
-            holdings=[h1],
-            security_ids_by_provider_id={"ps-1": sec.security_id},
-            cash_value=Decimal("50"),
-            cash_semantics="buying_power",
-        )
-        c2 = record_holdings_capture(
-            session,
-            provider="plaid",
-            account_id=None,
-            provider_account_id="pa-1",
-            captured_at=datetime(2026, 7, 23, 18, 0, tzinfo=UTC),
-            holdings=[h2],
-            security_ids_by_provider_id={"ps-1": sec.security_id},
-            cash_value=Decimal("50"),
-            cash_semantics="buying_power",
-        )
-        session.commit()
-
-        assert c1 != c2
-        batches = list(
-            session.scalars(select(RawCaptureBatch).order_by(RawCaptureBatch.capture_id))
-        )
-        assert len(batches) == 2
-        rows = list(
-            session.scalars(select(HoldingCaptureRow).order_by(HoldingCaptureRow.capture_id))
-        )
-        assert [r.value_micros for r in rows] == [Decimal("1000.000000"), Decimal("1050.000000")]
-        assert "secret" not in batches[0].sanitized_payload_json.lower()
-    finally:
-        session.close()
-
-
-def test_transaction_version_diff_tracks_new_unchanged_restated_and_withdrawn() -> None:
-    session = _make_session()
-    try:
-        win_start = date(2026, 6, 1)
-        win_end = date(2026, 7, 23)
-        tx_edge = PlaidInvestmentTransaction(
-            plaid_investment_transaction_id="tx-edge",
-            plaid_account_id="pa-1",
-            plaid_security_id=None,
-            date=date(2026, 6, 3),  # Inside 5-day edge buffer -> never withdrawn
-            name="Edge deposit",
-            quantity=Decimal(0),
-            amount=Decimal("100"),
-            type="cash",
-            subtype="deposit",
-            currency="USD",
-        )
-        tx_mid = PlaidInvestmentTransaction(
-            plaid_investment_transaction_id="tx-mid",
-            plaid_account_id="pa-1",
-            plaid_security_id=None,
-            date=date(2026, 7, 10),
-            name="Mid deposit",
-            quantity=Decimal(0),
-            amount=Decimal("200"),
-            type="cash",
-            subtype="deposit",
-            currency="USD",
-        )
-        tx_restate = PlaidInvestmentTransaction(
-            plaid_investment_transaction_id="tx-restate",
-            plaid_account_id="pa-1",
-            plaid_security_id=None,
-            date=date(2026, 7, 12),
-            name="Fee",
-            quantity=Decimal(0),
-            amount=Decimal("5"),
-            type="fee",
-            subtype="fee",
-            currency="USD",
-        )
-
-        # Delivery 1: 3 new versions
-        d1 = record_transactions_capture_and_diff(
-            session,
-            provider="plaid",
-            account_id=None,
-            provider_account_id="pa-1",
-            window_start=win_start,
-            window_end=win_end,
-            captured_at=datetime(2026, 7, 20, 12, 0, tzinfo=UTC),
-            transactions=[tx_edge, tx_mid, tx_restate],
-            is_complete=True,
-        )
-        assert (
-            d1.new_versions,
-            d1.unchanged_versions,
-            d1.restated_versions,
-            d1.withdrawn_versions,
-        ) == (3, 0, 0, 0)
-
-        # Delivery 2: identical -> 0 new rows, 3 unchanged
-        d2 = record_transactions_capture_and_diff(
-            session,
-            provider="plaid",
-            account_id=None,
-            provider_account_id="pa-1",
-            window_start=win_start,
-            window_end=win_end,
-            captured_at=datetime(2026, 7, 21, 12, 0, tzinfo=UTC),
-            transactions=[tx_edge, tx_mid, tx_restate],
-            is_complete=True,
-        )
-        assert (
-            d2.new_versions,
-            d2.unchanged_versions,
-            d2.restated_versions,
-            d2.withdrawn_versions,
-        ) == (0, 3, 0, 0)
-
-        # Delivery 3: tx_edge & tx_mid absent; tx_restate amount changed -> 1 restated, 1 withdrawn (edge kept open)
-        tx_restate_v2 = tx_restate.model_copy(update={"amount": Decimal("6")})
-        d3 = record_transactions_capture_and_diff(
-            session,
-            provider="plaid",
-            account_id=None,
-            provider_account_id="pa-1",
-            window_start=win_start,
-            window_end=win_end,
-            captured_at=datetime(2026, 7, 22, 12, 0, tzinfo=UTC),
-            transactions=[tx_restate_v2],
-            is_complete=True,
-        )
-        session.commit()
-        assert (
-            d3.new_versions,
-            d3.unchanged_versions,
-            d3.restated_versions,
-            d3.withdrawn_versions,
-        ) == (0, 0, 1, 1)
-
-        versions = list(
-            session.scalars(
-                select(ProviderRecordVersion).order_by(
-                    ProviderRecordVersion.record_id, ProviderRecordVersion.version_seq
-                )
-            )
-        )
-        by_id: dict[str, list[ProviderRecordVersion]] = {}
-        for v in versions:
-            by_id.setdefault(v.record_id, []).append(v)
-
-        assert by_id["tx-edge"][0].closed_reason is None
-        assert by_id["tx-mid"][0].closed_reason == "withdrawn"
-        assert len(by_id["tx-restate"]) == 2
-        assert by_id["tx-restate"][0].closed_reason == "restated"
-        assert by_id["tx-restate"][1].closed_reason is None
-        assert json.loads(by_id["tx-restate"][1].sanitized_payload_json)["amount"] == "6"
-    finally:
-        session.close()
 
 
 def test_source_event_membership_intervals_stay_o_events_across_repeated_deliveries() -> None:
@@ -436,7 +245,6 @@ def test_snaptrade_per_account_isolation(monkeypatch: pytest.MonkeyPatch) -> Non
         assert res.accounts_synced == 1
         assert res.accounts_failed == 1
         assert res.holdings_written == 1
-        assert session.query(RawCaptureBatch).count() == 2  # 1 holdings + 1 transactions for st-ok
     finally:
         session.close()
 
@@ -735,8 +543,8 @@ def test_snaptrade_sync_survives_concurrent_writer_during_fetch_and_respects_gap
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A concurrent SQLite commit landing during SnapTrade network I/O must NOT cause
-    SQLITE_BUSY_SNAPSHOT, and a disabled/gapped authorization must NOT falsely mark
-    prior record versions as withdrawn."""
+    SQLITE_BUSY_SNAPSHOT, and a disabled/gapped authorization must NOT drop
+    previously delivered transactions."""
     db_path = tmp_path / "snap_wal.db"
     engine = create_engine(
         f"sqlite:///{db_path.as_posix()}",
@@ -837,7 +645,7 @@ def test_snaptrade_sync_survives_concurrent_writer_during_fetch_and_respects_gap
             assert res1.transactions_written == 1
 
         # Delivery 2: authorization is disabled -> empty page set creates a full-window
-        # history gap and MUST NOT falsely mark st-tx-1 as withdrawn.
+        # history gap and MUST NOT drop st-tx-1.
         auth = SnapTradeBrokerageAuthorization(
             authorization_id="auth-wal",
             brokerage_name="Broker B",
@@ -847,10 +655,7 @@ def test_snaptrade_sync_survives_concurrent_writer_during_fetch_and_respects_gap
             sync_profile(
                 s, SnapTradeProfile.PRIMARY, lookback_days=30, refresh_daily_values=False
             )
-            v = s.scalars(
-                select(ProviderRecordVersion).where(ProviderRecordVersion.record_id == "st-tx-1")
-            ).one()
-            assert v.closed_reason is None
+            assert s.get(InvestmentTransaction, "st-tx-1") is not None
 
         # Delivery 3: authorization recovers -> tx_mid is delivered again; live intervals
         # must match compaction rebuild bit-for-bit with 0 legacy link rows written.
@@ -1046,7 +851,7 @@ def test_snaptrade_persist_savepoint_isolation_and_daily_refresh_failure_count(
         assert "st-bad-persist" not in fail.account_ref
 
         # Uncorrectable conflict rolls back normalized holdings for st-bad-persist via
-        # Stage B SAVEPOINT, while Stage A immutable RawCaptureBatch evidence survives
+        # Stage B SAVEPOINT, while the Stage A account row survives
         # and healthy sibling st-ok-persist commits completely.
         saved_accounts = sorted(a.plaid_account_id for a in session.scalars(select(Account)))
         assert saved_accounts == ["st-bad-persist", "st-ok-persist"]
@@ -1068,8 +873,6 @@ def test_snaptrade_persist_savepoint_isolation_and_daily_refresh_failure_count(
             .count()
             == 1
         )
-        # Stage A preserved raw captures for both accounts (2 batches per account = 4).
-        assert session.query(RawCaptureBatch).count() == 4
 
         # Verify daily_refresh increments failures when accounts_failed > 0 and prints sanitized refs.
         from portfolio_tracker.jobs import backfill, benchmarks, classify_securities, prices, snapshot
@@ -1128,13 +931,13 @@ def test_snaptrade_persist_savepoint_isolation_and_daily_refresh_failure_count(
         session.close()
 
 
-def test_snaptrade_correctable_restatement_conflict_keeps_holdings_captures_and_version(
+def test_snaptrade_correctable_restatement_conflict_keeps_holdings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Under isolate_account_errors=True, a correctable ProviderTransactionConflictError
     (correction_plan is not None) caused by a broker restatement must STILL preserve the
-    account's updated HoldingSnapshot, immutable RawCaptureBatch rows, and 'restated'
-    ProviderRecordVersion while incrementing accounts_failed and recording account_failures."""
+    account's updated HoldingSnapshot while incrementing accounts_failed and recording
+    account_failures."""
     session = _make_session()
     try:
         session.add(
@@ -1249,8 +1052,7 @@ def test_snaptrade_correctable_restatement_conflict_keeps_holdings_captures_and_
         assert r1.accounts_failed == 0
 
         # Delivery 2: broker restates tx amount ($100 -> $125) AND holdings qty rises (2 -> 5).
-        # Must trigger correctable conflict, record failure, AND keep updated holdings +
-        # raw captures + restated ProviderRecordVersion!
+        # Must trigger correctable conflict, record failure, AND keep updated holdings.
         state["tx"] = tx_v2
         state["qty"] = Decimal("5")
         r2 = sync_profile(
@@ -1267,16 +1069,5 @@ def test_snaptrade_correctable_restatement_conflict_keeps_holdings_captures_and_
 
         snap_after = session.scalars(select(HoldingSnapshot)).one()
         assert snap_after.quantity == Decimal("5")
-        assert session.query(RawCaptureBatch).count() == 4
-        versions = list(
-            session.scalars(
-                select(ProviderRecordVersion)
-                .where(ProviderRecordVersion.record_id == "st-rest-tx-1")
-                .order_by(ProviderRecordVersion.version_seq)
-            )
-        )
-        assert len(versions) == 2
-        assert versions[0].closed_reason == "restated"
-        assert versions[1].closed_reason is None
     finally:
         session.close()

@@ -72,7 +72,7 @@ def _path_resolves(token: str, document: Path, tracked_names: set[str]) -> bool:
         return True
     if "/" not in token:
         return token in tracked_names
-    bases = (ROOT, PACKAGE, ROOT / "frontend", document.parent)
+    bases = (ROOT, PACKAGE, document.parent)
     return any((base / token).exists() for base in bases)
 
 
@@ -155,37 +155,6 @@ def test_definitions_canonical_values_equal_the_code() -> None:
 
     detailed = _definition_values(r"preserves distinctly:(.*?)\(field")
     assert detailed == set(TAX_TREATMENTS)
-
-
-# --- Every data table sorts on every column -----------------------------------------------
-
-_TABLE_OPEN = re.compile(r"<table\b[^>]*>")
-_LABELED_PLAIN_HEADER = re.compile(r"<(?:th|Th)\b[^>]*>\s*[^<{\s][^<{]*</(?:th|Th)>")
-
-
-def test_labeled_table_headers_are_sortable() -> None:
-    """Replaces the README "Table convention" and the UI contract's sortable-header rule.
-
-    A header cell with a text label must be `<SortableTh>` (frontend/src/components/ui.tsx).
-    A table that is not a sortable data table says why on its own tag:
-    `<table data-sort-exempt="reason">`.
-    """
-    violations: list[str] = []
-    for source in _tracked("frontend/src/*.tsx", "frontend/src/**/*.tsx"):
-        if source.name == "ui.tsx":
-            continue
-        text = source.read_text(encoding="utf-8")
-        for header in _LABELED_PLAIN_HEADER.finditer(text):
-            opening_tags = [tag for tag in _TABLE_OPEN.finditer(text) if tag.end() <= header.start()]
-            exempt = bool(opening_tags) and "data-sort-exempt=" in opening_tags[-1].group(0)
-            if not exempt:
-                where = source.relative_to(ROOT).as_posix()
-                violations.append(f"{where}:{_line_of(text, header.start())} {header.group(0)}")
-
-    assert not violations, (
-        "Use <SortableTh> for these headers, or mark the table "
-        'data-sort-exempt="reason":\n' + "\n".join(violations)
-    )
 
 
 # --- The API listens on loopback only -----------------------------------------------------

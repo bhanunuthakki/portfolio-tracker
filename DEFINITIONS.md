@@ -13,8 +13,8 @@ standardized.
 
 - **Positioning** — the breakdown of the *current* book (latest snapshot of
   active accounts) along several axes: asset type, sector, region, account
-  tax-treatment, concentration, and per-ticker correlation. Surfaced as a
-  section on the Holdings page. Always value-weighted by current market value.
+  tax-treatment, concentration, and per-ticker correlation. Served by
+  `GET /api/v1/analytics/positioning`. Always value-weighted by current market value.
 
 - **Asset type** — coarse instrument class of a security, derived from the
   broker `type` code plus the cash-equivalent flag. Canonical values:
@@ -71,7 +71,7 @@ standardized.
   treatment** above (which may still group `Retirement / tax-advantaged` for
   display); consumers requiring Roth/HSA distinction (wealthplan tax buckets)
   must use the detailed field, never account-name inference. The rules are in
-  `services/tax_treatment.py`. The owner's choice on the Accounts page wins over
+  `services/tax_treatment.py`. The owner's saved choice wins over
   them, with `owner_choice:` evidence, and is found again after a relink by
   institution and account number (`services/account_tax.py`). Data quality
   reports `tax_choice_contradicted` when it differs from an explicit provider

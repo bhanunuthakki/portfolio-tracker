@@ -45,6 +45,10 @@ from portfolio_tracker.services.cashflow_source_coverage import (
     canonical_source_event_set_sha256,
     decision_date_basis_matches_source,
 )
+from portfolio_tracker.services.owner_rulings import (
+    ZERO_VALUE_FLOW_THROUGH,
+    zero_value_account_ids,
+)
 from portfolio_tracker.services.provider_decision_rules import RuleResolution as RuleResolution
 from portfolio_tracker.services.provider_decision_rules import (
     resolve_events as resolve_events_by_rule,
@@ -117,6 +121,8 @@ _AMBIGUOUS_CASH_SUBTYPES: frozenset[str] = frozenset({"transfer"})
 _SHARE_TRANSFER_SUBTYPES: frozenset[str] = frozenset(
     {"external_asset_transfer_in", "external_asset_transfer_out"}
 )
+_ACATS_QUANTITY_TOLERANCE = Decimal("0.0001")
+_RSU_RULES: frozenset[str] = frozenset({"rsu_vest_lapse", "rsu_net_share_delivery"})
 
 
 @dataclass(frozen=True)
@@ -768,6 +774,15 @@ def _provenance_state(
     )
 
 
+def _is_acats_duplicate_pair(
+    row_date: date, row_quantity: Decimal, acats_date: date, acats_quantity: Decimal
+) -> bool:
+    return (
+        abs((acats_date - row_date).days) <= 5
+        and abs(acats_quantity - row_quantity) <= _ACATS_QUANTITY_TOLERANCE
+    )
+
+
 def superseded_share_transfer_ids(
     transactions: Sequence[InvestmentTransaction],
 ) -> frozenset[str]:
@@ -805,7 +820,6 @@ def superseded_share_transfer_ids(
             (tx.date, abs(Decimal(tx.quantity or 0)))
         )
 
-    qty_tolerance = Decimal("0.0001")
     superseded: set[str] = set()
     used_transfer_matches: set[tuple[int, int, int]] = set()
     for tx in sorted(transactions, key=lambda t: (t.date, t.plaid_investment_transaction_id)):
@@ -821,9 +835,9 @@ def superseded_share_transfer_ids(
             for idx, (acats_date, acats_qty) in enumerate(candidates):
                 if (tx.account_id, tx.security_id, idx) in used_transfer_matches:
                     continue
-                gap = abs((acats_date - tx.date).days)
-                if gap > 5 or abs(acats_qty - quantity) > qty_tolerance:
+                if not _is_acats_duplicate_pair(tx.date, quantity, acats_date, acats_qty):
                     continue
+                gap = abs((acats_date - tx.date).days)
                 if gap < best_gap:
                     best_gap = gap
                     best_idx = idx
@@ -831,7 +845,7 @@ def superseded_share_transfer_ids(
                 used_transfer_matches.add((tx.account_id, tx.security_id, best_idx))
                 superseded.add(tx.plaid_investment_transaction_id)
         elif tx.type == InvestmentTransactionType.FEE.value and any(
-            abs((acats_date - tx.date).days) <= 5 and abs(acats_qty - quantity) <= qty_tolerance
+            _is_acats_duplicate_pair(tx.date, quantity, acats_date, acats_qty)
             for acats_date, acats_qty in candidates
         ):
             superseded.add(tx.plaid_investment_transaction_id)
@@ -862,11 +876,30 @@ def build_external_flow_ledger(
     end_date: date,
     *,
     account_ids: frozenset[int] | None = None,
+    use_published: bool = True,
 ) -> ExternalFlowLedger:
-    """Build the canonical read-only flow projection for one closed window."""
+    """Build the canonical read-only flow projection for one closed window.
+
+    With ``use_published``, a current publication that provably equals the live
+    result for this window is returned instead of rescanning provenance.
+    """
     accounts = account_ids if account_ids is not None else valued_account_ids(session)
     if not accounts:
         return ExternalFlowLedger(start_date, end_date, frozenset(), ())
+    if use_published:
+        from portfolio_tracker.services.ledger_publication import (
+            load_published_external_flow_ledger,
+        )
+
+        published = load_published_external_flow_ledger(
+            session,
+            start_date=start_date,
+            end_date=end_date,
+            account_ids=frozenset(accounts),
+            expected_input_fingerprint=get_portfolio_revision(session).input_fingerprint_sha256,
+        )
+        if published is not None:
+            return published
 
     managed_by_target, provenance_target_ids, provenance_issues, rule_resolutions = (
         _provenance_state(session, frozenset(accounts), start_date, end_date)
@@ -1128,6 +1161,163 @@ def build_external_flow_ledger(
     )
 
 
+@dataclass(frozen=True)
+class FullHistoryWindowEvidence:
+    """Facts that decide whether a full-history ledger can answer a sub-window.
+
+    Filtering full-history entries by date equals a live narrow build except
+    where the live build reads something outside its own window. Each field
+    records one of those dependencies.
+    """
+
+    # Window date of each managed target. `excluded` targets emit no entry, so
+    # their date is not recoverable from the ledger.
+    classification_dates: dict[str, date]
+    # Per rule resolution, in ledger order: the date that selects its source
+    # event into a window, and the date that selects its record transaction.
+    rule_resolution_dates: tuple[tuple[date, date], ...]
+    # Date spans over which duplicate ACATS rows were matched to each other. A
+    # window edge inside a span can change which rows count as duplicates.
+    share_transfer_match_spans: tuple[tuple[date, date], ...]
+    # False when a zero-value ruling behind an RSU rule holds for only part of
+    # the history, so a narrower window may resolve the rule differently.
+    rule_windows_stable: bool
+    # False when an active source event is undated or lies after the ledger end;
+    # the undated page classifier still reads such an event.
+    covers_all_events: bool
+
+
+def full_history_window_evidence(
+    session: Session, ledger: ExternalFlowLedger
+) -> FullHistoryWindowEvidence:
+    """Collect sub-window reuse evidence for a ledger built from ``date.min``."""
+    accounts = ledger.account_ids
+    managed_by_target, _targets, _issues, _resolutions = _provenance_state(
+        session, accounts, ledger.start_date, ledger.end_date
+    )
+    managed_dates = {
+        target_id: group[0].decision.effective_date or _source_event_date(group[0].event)
+        for target_id, group in managed_by_target.items()
+    }
+    snapshot = _load_account_provenance_snapshot(session, accounts)
+    active_events: dict[str, CashFlowSourceEvent] = {}
+    covers_all_events = True
+    if snapshot is not None:
+        for source_event_id, (event, attestation) in snapshot.events.items():
+            if (
+                attestation.superseded_at is not None
+                or attestation.superseded_by_attestation_id is not None
+            ):
+                continue
+            active_events[source_event_id] = event
+            for decision in snapshot.current_by_event.get(source_event_id, ()):
+                event_date = decision.effective_date or _source_event_date(event)
+                if not (ledger.start_date < event_date <= ledger.end_date):
+                    covers_all_events = False
+
+    transactions = {
+        tx.plaid_investment_transaction_id: tx
+        for tx in session.scalars(
+            select(InvestmentTransaction).where(InvestmentTransaction.account_id.in_(accounts))
+        ).all()
+    }
+    unstable_rulings = frozenset(
+        ruling.account_id for ruling in ZERO_VALUE_FLOW_THROUGH
+    ) - zero_value_account_ids(session, ledger.start_date, ledger.end_date)
+    unstable_accounts = frozenset(
+        session.scalars(
+            select(Account.account_id).where(
+                Account.item_id.in_(
+                    select(Account.item_id).where(Account.account_id.in_(unstable_rulings))
+                )
+            )
+        )
+    )
+    return FullHistoryWindowEvidence(
+        classification_dates={
+            target_id: managed_dates[target_id]
+            for target_id, _classification in ledger.provenance_transaction_classifications
+        },
+        rule_resolution_dates=tuple(
+            (
+                _source_event_date(active_events[resolution.source_event_id]),
+                transactions[resolution.record_transaction_id].date,
+            )
+            for resolution in ledger.rule_resolutions
+        ),
+        share_transfer_match_spans=_share_transfer_match_spans(
+            [
+                tx
+                for tx_id, tx in transactions.items()
+                if tx.date <= ledger.end_date or tx_id in managed_dates
+            ],
+            managed_dates,
+        ),
+        rule_windows_stable=not any(
+            resolution.rule in _RSU_RULES
+            and transactions[resolution.record_transaction_id].account_id in unstable_accounts
+            for resolution in ledger.rule_resolutions
+        ),
+        covers_all_events=covers_all_events,
+    )
+
+
+def _share_transfer_match_spans(
+    transactions: Sequence[InvestmentTransaction], managed_dates: dict[str, date]
+) -> tuple[tuple[date, date], ...]:
+    """Merged date spans of rows ``superseded_share_transfer_ids`` could pair.
+
+    A managed target joins a window by its decision date as well as its own
+    date, so both dates extend the span.
+    """
+
+    def row_dates(tx: InvestmentTransaction) -> tuple[date, ...]:
+        managed = managed_dates.get(tx.plaid_investment_transaction_id)
+        return (tx.date,) if managed is None else (tx.date, managed)
+
+    acats_rows: dict[tuple[int, int], list[InvestmentTransaction]] = defaultdict(list)
+    for tx in transactions:
+        if (
+            tx.type == InvestmentTransactionType.CASH.value
+            and tx.security_id is not None
+            and (tx.subtype or "").lower().strip() in _SHARE_TRANSFER_SUBTYPES
+        ):
+            acats_rows[(tx.account_id, tx.security_id)].append(tx)
+
+    spans_by_key: dict[tuple[int, int], list[tuple[date, date]]] = defaultdict(list)
+    for tx in transactions:
+        if (
+            tx.security_id is None
+            or not tx.quantity
+            or tx.type
+            not in (InvestmentTransactionType.TRANSFER.value, InvestmentTransactionType.FEE.value)
+        ):
+            continue
+        key = (tx.account_id, tx.security_id)
+        for acats in acats_rows.get(key, ()):
+            if _is_acats_duplicate_pair(
+                tx.date,
+                abs(Decimal(tx.quantity)),
+                acats.date,
+                abs(Decimal(acats.quantity or 0)),
+            ):
+                dates = row_dates(tx) + row_dates(acats)
+                spans_by_key[key].append((min(dates), max(dates)))
+
+    merged: set[tuple[date, date]] = set()
+    for spans in spans_by_key.values():
+        ordered = sorted(spans)
+        start, end = ordered[0]
+        for next_start, next_end in ordered[1:]:
+            if next_start <= end:
+                end = max(end, next_end)
+            else:
+                merged.add((start, end))
+                start, end = next_start, next_end
+        merged.add((start, end))
+    return tuple(sorted(span for span in merged if span[0] != span[1]))
+
+
 def _rule_resolution_mismatches(
     resolutions: tuple[RuleResolution, ...],
     entries: list[ExternalFlowEntry],
@@ -1253,6 +1443,29 @@ def _verify_attestation_event_set_sha256(
     return att_id not in invalid_attestation_ids
 
 
+def _project_page_classifications(
+    transactions: Sequence[InvestmentTransaction],
+    overrides: dict[str, str],
+    managed_ids: frozenset[str],
+    canonical: dict[str, str],
+) -> dict[str, str | None]:
+    """Provenance decides managed rows; override and heuristic decide the rest."""
+    return {
+        tx.plaid_investment_transaction_id: (
+            canonical.get(tx.plaid_investment_transaction_id)
+            if tx.plaid_investment_transaction_id in managed_ids
+            else effective_classification(
+                tx.type,
+                tx.subtype,
+                overrides.get(tx.plaid_investment_transaction_id),
+                amount=Decimal(tx.amount or 0),
+                name=tx.name,
+            )
+        )
+        for tx in transactions
+    }
+
+
 def effective_transaction_classifications_for_page(
     session: Session,
     transactions: Sequence[InvestmentTransaction],
@@ -1271,8 +1484,6 @@ def effective_transaction_classifications_for_page(
     page_ids = sorted(tx_by_id.keys())
 
     overrides: dict[str, str] = {}
-    target_decisions: list[CashFlowReconciliationDecision] = []
-    record_events: list[CashFlowSourceEvent] = []
     for idx in range(0, len(page_ids), 900):
         chunk = page_ids[idx : idx + 900]
         for ov in session.scalars(
@@ -1281,6 +1492,23 @@ def effective_transaction_classifications_for_page(
             )
         ).all():
             overrides[ov.plaid_investment_transaction_id] = ov.classification
+
+    from portfolio_tracker.services.ledger_publication import (
+        load_published_provenance_classifications,
+    )
+
+    published = load_published_provenance_classifications(
+        session,
+        account_ids=account_ids,
+        expected_input_fingerprint=get_portfolio_revision(session).input_fingerprint_sha256,
+    )
+    if published is not None:
+        return _project_page_classifications(transactions, overrides, *published)
+
+    target_decisions: list[CashFlowReconciliationDecision] = []
+    record_events: list[CashFlowSourceEvent] = []
+    for idx in range(0, len(page_ids), 900):
+        chunk = page_ids[idx : idx + 900]
         target_decisions.extend(
             session.scalars(
                 select(CashFlowReconciliationDecision).where(
@@ -1298,16 +1526,7 @@ def effective_transaction_classifications_for_page(
         {d.source_event_id for d in target_decisions} | {e.source_event_id for e in record_events}
     )
     if not page_event_ids or not account_ids:
-        return {
-            tx.plaid_investment_transaction_id: effective_classification(
-                tx.type,
-                tx.subtype,
-                overrides.get(tx.plaid_investment_transaction_id),
-                amount=Decimal(tx.amount or 0),
-                name=tx.name,
-            )
-            for tx in transactions
-        }
+        return _project_page_classifications(transactions, overrides, frozenset(), {})
 
     memberships_by_event: dict[
         str, dict[int, tuple[CashFlowSourceEvent, CashFlowSourceAttestation]]
@@ -1337,16 +1556,7 @@ def effective_transaction_classifications_for_page(
 
     in_scope_event_ids = sorted(memberships_by_event.keys())
     if not in_scope_event_ids:
-        return {
-            tx.plaid_investment_transaction_id: effective_classification(
-                tx.type,
-                tx.subtype,
-                overrides.get(tx.plaid_investment_transaction_id),
-                amount=Decimal(tx.amount or 0),
-                name=tx.name,
-            )
-            for tx in transactions
-        }
+        return _project_page_classifications(transactions, overrides, frozenset(), {})
 
     all_decisions: list[CashFlowReconciliationDecision] = []
     for idx in range(0, len(in_scope_event_ids), 900):
@@ -1495,20 +1705,7 @@ def effective_transaction_classifications_for_page(
             canonical.setdefault(resolution.record_transaction_id, resolution.classification)
 
     managed_ids = provenance_target_ids | frozenset(rule_record_ids)
-    return {
-        transaction.plaid_investment_transaction_id: (
-            canonical.get(transaction.plaid_investment_transaction_id)
-            if transaction.plaid_investment_transaction_id in managed_ids
-            else effective_classification(
-                transaction.type,
-                transaction.subtype,
-                overrides.get(transaction.plaid_investment_transaction_id),
-                amount=Decimal(transaction.amount or 0),
-                name=transaction.name,
-            )
-        )
-        for transaction in transactions
-    }
+    return _project_page_classifications(transactions, overrides, managed_ids, canonical)
 
 
 def effective_transaction_classifications(

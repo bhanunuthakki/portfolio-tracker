@@ -3,12 +3,12 @@
 A first-class, server-derived view of consolidated positions: each carries a
 server-computed ``percent_of_portfolio`` and per-account lots tagged with a
 five-way ``tax_treatment``. The companion `earnings-summary` client used to derive
-both locally by joining ``/api/portfolio/holdings`` with ``/api/plaid/items``;
-this endpoint moves that onto the server so the tracker owns the contract.
+both locally by joining holdings with linked-account metadata; this endpoint
+moves that onto the server so the tracker owns the contract.
 
 Single-user, localhost tool: ETag/conditional-GET and pagination are
 intentionally omitted (see `docs/api/positions-v1.md`). The route is thin — it
-reuses the consolidation in `routes/portfolio.py` and the pure assembler in
+reuses the consolidation in `services/holdings_consolidation.py` and the pure assembler in
 `services/positions_v1.py`.
 """
 

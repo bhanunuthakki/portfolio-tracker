@@ -3,7 +3,6 @@
 #
 #   bash scripts/check.sh              # every group
 #   bash scripts/check.sh python       # ruff, pyright, pytest
-#   bash scripts/check.sh frontend     # typecheck and production build
 #   bash scripts/check.sh public       # public-tree guard and its self-test
 set -euo pipefail
 
@@ -12,7 +11,7 @@ cd "$root"
 
 groups=("$@")
 if [ ${#groups[@]} -eq 0 ]; then
-  groups=(python frontend public)
+  groups=(python public)
 fi
 
 fail() {
@@ -58,13 +57,6 @@ check_python() {
     fail 'pytest.'
 }
 
-check_frontend() {
-  [ -d frontend/node_modules ] ||
-    fail 'frontend/node_modules is missing. Run: (cd frontend && npm ci)'
-  (cd frontend && step npm run typecheck && step npm run build) ||
-    fail 'frontend typecheck or build.'
-}
-
 check_public() {
   step bash scripts/check_public_tree.sh ||
     fail 'public-tree guard. Remove the listed file or value from tracked content.'
@@ -75,9 +67,8 @@ check_public() {
 for group in "${groups[@]}"; do
   case "$group" in
     python) check_python ;;
-    frontend) check_frontend ;;
     public) check_public ;;
-    *) fail "unknown group '$group'. Use: python, frontend, public." ;;
+    *) fail "unknown group '$group'. Use: python, public." ;;
   esac
 done
 printf 'All checks passed: %s\n' "${groups[*]}" >&2

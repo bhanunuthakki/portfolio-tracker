@@ -61,9 +61,9 @@ def _seed_min(session) -> int:
 
 def test_get_positioning(client, session):
     _seed_min(session)
-    resp = client.get("/api/portfolio/positioning")
+    resp = client.get("/api/v1/analytics/positioning")
     assert resp.status_code == 200
-    data = resp.json()
+    data = resp.json()["positioning"]
     assert float(data["total_value"]) == 4000.0
     by_type = {b["label"]: float(b["value"]) for b in data["by_asset_type"]}
     assert by_type["Stock"] == 3000.0
@@ -74,9 +74,9 @@ def test_get_positioning(client, session):
 
 
 def test_get_positioning_empty_book(client):
-    resp = client.get("/api/portfolio/positioning")
+    resp = client.get("/api/v1/analytics/positioning")
     assert resp.status_code == 200
-    data = resp.json()
+    data = resp.json()["positioning"]
     assert float(data["total_value"]) == 0.0
     assert data["by_asset_type"] == []
 

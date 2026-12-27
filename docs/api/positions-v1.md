@@ -2,17 +2,16 @@
 
 A first-class, server-derived view of the portfolio's current positions. It
 moves two derivations the companion `earnings-summary` client used to compute
-locally — by joining `GET /api/portfolio/holdings` with `GET /api/plaid/items`
-— onto the server, so the tracker owns the contract:
+locally — by joining holdings with linked-account metadata — onto the server, so
+the tracker owns the contract:
 
 - each position's **`percent_of_portfolio`** (market value ÷ total book), and
 - a per-account-lot **`tax_treatment`** in the detailed five-way enum
   (`taxable` / `pretax` / `roth` / `hsa` / `unknown`) inferred from the
   account `type` + `subtype` (ruling SC-1).
 
-This is the additive `/api/v1` namespace: it does not change or replace the
-existing `/api/portfolio/holdings` and `/api/plaid/items` endpoints, which keep
-working. Once the client consumes this, it can drop its local joins.
+The unversioned holdings endpoint that clients used to join against is retired.
+This resource replaces it.
 
 ## Request
 
@@ -21,7 +20,7 @@ GET /api/v1/portfolio/positions
 ```
 
 No query parameters. The endpoint reports the **latest holdings snapshot** for
-the active accounts (the same snapshot the Holdings view consolidates).
+the active accounts.
 
 ## Response `200 OK`
 
@@ -80,7 +79,7 @@ the active accounts (the same snapshot the Holdings view consolidates).
 ```
 
 All money fields are JSON strings (SQLAlchemy `Numeric` / `Decimal`) — parse as
-decimals, not floats. Whole-dollar rendering is a frontend concern; the API
+decimals, not floats. Whole-dollar rendering is a client concern; the API
 keeps full precision.
 
 ### `percent_of_portfolio`
@@ -111,7 +110,7 @@ differ when the gap is over 0.5% and over 0.0001.
 
 ### `tax_treatment` (detailed five-way, SC-1)
 
-The owner's choice for the account, set on the Accounts page, else the rules in
+The owner's choice for the account, set with `PUT /api/overrides/tax-treatment`, else the rules in
 `services/tax_treatment.py`. The coarse positioning split is derived from the same
 result. Order of evidence:
 

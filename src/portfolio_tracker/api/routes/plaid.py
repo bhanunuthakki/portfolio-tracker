@@ -1,9 +1,10 @@
 """Plaid Link bootstrap + account management endpoints.
 
-Three responsibilities:
-  1. mint a Link token for the frontend to open Plaid Link
-  2. exchange the public_token returned by Link for a permanent access_token
-  3. expose the list of currently-linked Items (and let the user unlink)
+Four responsibilities:
+  1. serve a local page that runs Plaid Link (link a login, or repair one)
+  2. mint a Link token for a client to open Plaid Link
+  3. exchange the public_token returned by Link for a permanent access_token
+  4. expose the list of currently-linked Items (and let the user unlink)
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from enum import StrEnum
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -61,6 +63,133 @@ _CLIENT_USER_IDS: dict[LinkProfile, str] = {
     LinkProfile.PRIMARY: "local-user-primary",
     LinkProfile.SPOUSE: "local-user-spouse",
 }
+
+# Provider-supplied names reach the page through `textContent` only, never as markup.
+_LINK_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plaid accounts - Portfolio Tracker</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 42rem; margin: 2rem auto;
+         padding: 0 1rem; background: #f8fafc; color: #0f172a; }
+  button { font: inherit; padding: .4rem .8rem; margin: 0 .5rem .5rem 0; cursor: pointer; }
+  li { margin-bottom: .75rem; }
+  li span { display: block; }
+  #status { min-height: 1.5rem; padding: .75rem; background: #e2e8f0; border-radius: 6px; }
+  #status.error { background: #fee2e2; color: #991b1b; }
+</style>
+</head>
+<body>
+<h1>Plaid accounts</h1>
+<button type="button" id="link-primary">Link New Account (Primary)</button>
+<button type="button" id="link-spouse">Link New Account (Spouse)</button>
+<p id="status" role="status">Ready.</p>
+<h2>Linked logins</h2>
+<ul id="items"></ul>
+<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+<script>
+const statusBox = document.getElementById("status");
+const itemList = document.getElementById("items");
+
+function showStatus(message, isError = false) {
+  statusBox.textContent = message;
+  statusBox.className = isError ? "error" : "";
+}
+
+async function request(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body?.detail === "string" ? body.detail : response.statusText;
+    throw new Error(`${response.status} ${detail}`);
+  }
+  return body;
+}
+
+async function openLink(query, onLinked) {
+  try {
+    if (!window.Plaid) throw new Error("Plaid Link did not load. Check the connection and reload.");
+    showStatus("Opening Plaid Link...");
+    const { link_token } = await request(`/api/plaid/link-token?${query}`, { method: "POST" });
+    const handler = Plaid.create({
+      token: link_token,
+      onSuccess: (publicToken, metadata) =>
+        Promise.resolve(onLinked(publicToken, metadata))
+          .catch((error) => showStatus(error.message, true)),
+      onExit: (error) => error
+        ? showStatus(error.display_message || error.error_message || "Plaid Link failed.", true)
+        : showStatus("Plaid Link closed. Nothing changed."),
+    });
+    handler.open();
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+function linkNew(profile) {
+  return openLink(`profile=${profile}`, async (publicToken, metadata) => {
+    showStatus("Saving the new login...");
+    const result = await request("/api/plaid/exchange-token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        public_token: publicToken,
+        institution_id: metadata?.institution?.institution_id ?? null,
+        institution_name: metadata?.institution?.name ?? null,
+      }),
+    });
+    showStatus(result.accounts_linked > 0
+      ? `Linked. Accounts found: ${result.accounts_linked}.`
+      : "Linked. No investment accounts yet; the next snapshot run checks again.");
+    await loadItems();
+  });
+}
+
+// Update mode keeps the stored access token, so there is no public token to exchange.
+function repair(item, name) {
+  return openLink(`profile=primary&item_id=${encodeURIComponent(item.item_id)}`,
+    () => showStatus(`${name} is re-authenticated.`));
+}
+
+function itemRow(item) {
+  const name = item.institution_name ?? "Unknown institution";
+  const row = document.createElement("li");
+  const label = document.createElement("span");
+  label.textContent = `${name} (accounts: ${item.accounts.length})`;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Repair / Re-authenticate";
+  button.addEventListener("click", () => repair(item, name));
+  row.append(label, button);
+  return row;
+}
+
+// Failures show in the list, so they never replace the result of a link that was saved.
+async function loadItems() {
+  try {
+    const items = (await request("/api/plaid/items")).filter((item) => item.source === "plaid");
+    itemList.replaceChildren(...items.map(itemRow));
+    if (items.length === 0) itemList.textContent = "No Plaid logins are linked.";
+  } catch (error) {
+    itemList.textContent = `The linked logins did not load: ${error.message}`;
+  }
+}
+
+document.getElementById("link-primary").addEventListener("click", () => linkNew("primary"));
+document.getElementById("link-spouse").addEventListener("click", () => linkNew("spouse"));
+loadItems();
+</script>
+</body>
+</html>
+"""
+
+
+@router.get("/link", response_class=HTMLResponse)
+def link_page() -> HTMLResponse:
+    """Local page that links a new Plaid login or repairs an existing one."""
+    return HTMLResponse(_LINK_PAGE_HTML)
 
 
 @router.post("/link-token", response_model=LinkTokenOut)
