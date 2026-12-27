@@ -20,14 +20,20 @@ last thing its provider observed, dated.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.models import Account, HoldingSnapshot, Item
+from portfolio_tracker.models import (
+    Account,
+    AccountValuationObservation,
+    HoldingSnapshot,
+    Item,
+    is_non_investment_subtype,
+)
 from portfolio_tracker.services.account_tax import account_tax_treatments
 from portfolio_tracker.services.v1_common import (
     W_NO_CANONICAL_LINK,
@@ -39,6 +45,7 @@ from portfolio_tracker.services.v1_common import (
 )
 
 EXCLUSION_OPERATOR: str = "operator_excluded"
+EXCLUSION_NON_INVESTMENT: str = "non_investment_account"
 
 
 class AccountV1(BaseModel):
@@ -104,6 +111,38 @@ def _account_snapshot_values(
     }
 
 
+def _latest_empty_observations(
+    session: Session,
+) -> dict[int, tuple[date, date]]:
+    """Latest verified-empty ($0, complete) valuation observation per account.
+
+    Returns ``{account_id: (as_of_date, fetched_date)}`` so an active investment
+    account that synced cleanly with zero holdings reports ``value=0`` rather than
+    ``None`` (which is indistinguishable from a missing valuation).
+    """
+    rows = session.execute(
+        select(
+            AccountValuationObservation.account_id,
+            AccountValuationObservation.as_of_date,
+            AccountValuationObservation.fetched_at,
+        )
+        .where(AccountValuationObservation.is_complete.is_(True))
+        .where(AccountValuationObservation.is_empty.is_(True))
+        .where(AccountValuationObservation.total_value == 0)
+        .order_by(
+            AccountValuationObservation.account_id,
+            AccountValuationObservation.fetched_at.desc(),
+            AccountValuationObservation.as_of_date.desc(),
+        )
+    ).all()
+    out: dict[int, tuple[date, date]] = {}
+    for account_id, obs_as_of, fetched_at in rows:
+        aid = int(account_id)
+        if aid not in out and obs_as_of is not None and fetched_at is not None:
+            out[aid] = (obs_as_of, fetched_at.date())
+    return out
+
+
 def build_accounts_result(
     session: Session,
     *,
@@ -114,6 +153,7 @@ def build_accounts_result(
         select(Account, Item).join(Item, Item.item_id == Account.item_id).order_by(Account.name)
     ).all()
     values = _account_snapshot_values(session)
+    empty_obs = _latest_empty_observations(session)
     account_tax = account_tax_treatments(session)
 
     accounts: list[AccountV1] = []
@@ -125,18 +165,46 @@ def build_accounts_result(
     last_sync: datetime | None = None
     as_of: date | None = None
 
-    # as_of = latest snapshot date across INCLUDED accounts (matches the
+    # as_of = latest snapshot date across INCLUDED investment accounts (matches the
     # holdings/positions consolidation rule).
     for account, item in rows:
-        if item.is_data_active and account.account_id in values:
+        if (
+            item.is_data_active
+            and not is_non_investment_subtype(account.subtype)
+            and account.account_id in values
+        ):
             d = values[account.account_id][0]
             as_of = d if as_of is None or d > as_of else as_of
+    if as_of is None:
+        for account, item in rows:
+            if (
+                item.is_data_active
+                and not is_non_investment_subtype(account.subtype)
+                and account.account_id in empty_obs
+            ):
+                d = empty_obs[account.account_id][0]
+                as_of = d if as_of is None or d > as_of else as_of
 
     for account, item in rows:
         detail = account_tax[account.account_id]
         holdings_as_of, value = values.get(account.account_id, (None, None))
+        non_investment = is_non_investment_subtype(account.subtype)
+        is_included = item.is_data_active and not non_investment
+        if holdings_as_of is None and value is None and account.account_id in empty_obs:
+            obs_as_of, obs_fetched_date = empty_obs[account.account_id]
+            value = Decimal("0")
+            # A verified-empty account synced on/after the book's as_of date within a
+            # weekend/holiday window is current (not lagging).
+            if (
+                as_of is not None
+                and obs_fetched_date >= as_of
+                and obs_as_of >= as_of - timedelta(days=4)
+            ):
+                holdings_as_of = as_of
+            else:
+                holdings_as_of = obs_as_of
         acct_warnings: list[V1Warning] = []
-        if item.is_data_active:
+        if is_included:
             included.append(account.account_id)
             canonical: int | None = account.account_id
             exclusion_reason = None
@@ -147,6 +215,10 @@ def build_accounts_result(
                 last_sync = item.last_refreshed_at
             if holdings_as_of is not None and as_of is not None and holdings_as_of < as_of:
                 lagging.append(account.account_id)
+        elif non_investment and item.is_data_active:
+            excluded.append(account.account_id)
+            canonical = None
+            exclusion_reason = EXCLUSION_NON_INVESTMENT
         else:
             excluded.append(account.account_id)
             canonical = None
@@ -172,7 +244,7 @@ def build_accounts_result(
                 scope=f"account:{account.account_id}",
             )
             acct_warnings.append(warning)
-            if item.is_data_active:
+            if is_included:
                 global_warnings.append(warning)
         accounts.append(
             AccountV1(
@@ -186,7 +258,7 @@ def build_accounts_result(
                 subtype=account.subtype,
                 mask=account.mask,
                 active=item.is_data_active,
-                included_in_totals=item.is_data_active,
+                included_in_totals=is_included,
                 exclusion_reason=exclusion_reason,
                 tax_treatment=detail.treatment,
                 tax_treatment_evidence=detail.evidence,
