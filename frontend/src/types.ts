@@ -40,7 +40,31 @@ export interface AccountTaxOverrideOut {
   updated_at: string;
 }
 
-export type CostBasisSource = "manual" | "inferred_acats" | "inferred_1099";
+export type CostBasisOverrideSource = "manual" | "inferred_acats" | "inferred_1099";
+export type CostBasisSource = "broker_lots" | CostBasisOverrideSource;
+
+export type CostBasisUnreliableReason =
+  | "missing_cost_basis"
+  | "non_positive_cost_basis"
+  | "implausibly_low_cost_basis"
+  | "override_quantity_drift"
+  | "open_tax_lots_quantity_mismatch"
+  | "partial_missing_cost_basis";
+
+export interface CostBasisOverrideOut {
+  account_id: number;
+  security_id: number;
+  account_name: string;
+  ticker: string | null;
+  security_name: string | null;
+  total_cost_basis: string;
+  notes: string | null;
+  source: CostBasisOverrideSource;
+  acquired_at: string | null;
+  basis_quantity: string | null;
+  as_of_date: string | null;
+  updated_at: string;
+}
 
 export interface HoldingByAccountOut {
   account_id: number;
@@ -50,6 +74,7 @@ export interface HoldingByAccountOut {
   cost_basis: string | null;
   cost_basis_source: CostBasisSource | null;
   cost_basis_unreliable: boolean;
+  cost_basis_unreliable_reason: CostBasisUnreliableReason | null;
 }
 
 export interface ConsolidatedHoldingOut {
@@ -65,6 +90,7 @@ export interface ConsolidatedHoldingOut {
   accounts: HoldingByAccountOut[];
   currency: string;
   has_unreliable_cost_basis: boolean;
+  cost_basis_unreliable_reason: CostBasisUnreliableReason | null;
 }
 
 export interface DataQualityFindingOut {

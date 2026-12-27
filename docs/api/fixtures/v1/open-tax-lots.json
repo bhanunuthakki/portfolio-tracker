@@ -1,0 +1,125 @@
+{
+  "coverage": {
+    "positions_held": 3,
+    "positions_held_with_lots": 2,
+    "positions_matched": 1,
+    "positions_not_held": 0,
+    "positions_quantity_mismatch": 1
+  },
+  "lots": [
+    {
+      "account_id": 1,
+      "acquisition_date": "2024-03-04",
+      "adjusted_cost_basis": "5400.000000",
+      "as_of_date": "2026-07-22",
+      "broker_format": "canonical",
+      "cost_basis": null,
+      "covered": true,
+      "import_batch_id": "fixture-open-tax-lots-1",
+      "lot_id": 1,
+      "notes": null,
+      "quantity": "60.0000000000",
+      "security_id": 1,
+      "source": "broker_csv",
+      "term": "long",
+      "ticker": "AAAA",
+      "wash_sale_disallowed": null
+    },
+    {
+      "account_id": 1,
+      "acquisition_date": "2026-02-02",
+      "adjusted_cost_basis": "4000.000000",
+      "as_of_date": "2026-07-22",
+      "broker_format": "canonical",
+      "cost_basis": null,
+      "covered": true,
+      "import_batch_id": "fixture-open-tax-lots-1",
+      "lot_id": 2,
+      "notes": null,
+      "quantity": "40.0000000000",
+      "security_id": 1,
+      "source": "broker_csv",
+      "term": "short",
+      "ticker": "AAAA",
+      "wash_sale_disallowed": null
+    },
+    {
+      "account_id": 3,
+      "acquisition_date": "2025-10-06",
+      "adjusted_cost_basis": "4550.000000",
+      "as_of_date": "2026-07-22",
+      "broker_format": "canonical",
+      "cost_basis": "4500.000000",
+      "covered": true,
+      "import_batch_id": "fixture-open-tax-lots-1",
+      "lot_id": 3,
+      "notes": null,
+      "quantity": "45.0000000000",
+      "security_id": 2,
+      "source": "broker_csv",
+      "term": "short",
+      "ticker": "BBBB",
+      "wash_sale_disallowed": "50.000000"
+    }
+  ],
+  "meta": {
+    "account_coverage": {
+      "excluded_account_ids": [
+        4
+      ],
+      "included_account_ids": [
+        1,
+        2,
+        3
+      ],
+      "lagging_account_ids": []
+    },
+    "as_of": "2026-07-23",
+    "currency": "USD",
+    "generated_at": "2026-07-23T06:00:00Z",
+    "is_partial": false,
+    "is_stale": false,
+    "last_successful_sync_at": "2026-07-22T12:00:00",
+    "links": {
+      "accounts": "/api/v1/accounts",
+      "data_quality": "/api/v1/data-quality",
+      "positions": "/api/v1/portfolio/positions"
+    },
+    "methodology": "open_tax_lots.imported",
+    "methodology_version": "1",
+    "schema_version": "1.5.0",
+    "source_providers": [
+      "plaid",
+      "snaptrade"
+    ],
+    "warnings": []
+  },
+  "positions": [
+    {
+      "account_id": 1,
+      "adjusted_cost_basis": "9400.000000",
+      "held_quantity": "100.0000000000",
+      "holdings_as_of": "2026-07-23",
+      "lot_count": 2,
+      "lot_quantity": "100.0000000000",
+      "lots_as_of": "2026-07-22",
+      "quantity_delta": "0E-10",
+      "security_id": 1,
+      "status": "matched",
+      "ticker": "AAAA"
+    },
+    {
+      "account_id": 3,
+      "adjusted_cost_basis": "4550.000000",
+      "held_quantity": "50.0000000000",
+      "holdings_as_of": "2026-07-23",
+      "lot_count": 1,
+      "lot_quantity": "45.0000000000",
+      "lots_as_of": "2026-07-22",
+      "quantity_delta": "-5.0000000000",
+      "security_id": 2,
+      "status": "quantity_mismatch",
+      "ticker": "BBBB"
+    }
+  ]
+}

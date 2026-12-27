@@ -92,25 +92,29 @@ class HoldingByAccountOut(BaseModel):
     cost_basis: Decimal | None
     # Where the cost basis came from:
     #   None              — Plaid/SnapTrade-reported (broker truth)
+    #   'broker_lots'     — summed from imported open tax lots
     #   'manual'          — user-entered override
     #   'inferred_acats'  — derived from ACATS pair-matching
     #   'inferred_1099'   — reserved
     # Surfaced so the UI can badge inferred / manual rows distinctly.
     cost_basis_source: str | None = None
-    # True when broker-reported cost basis looks implausibly low vs market
-    # value (e.g. $15 reported for a $13,000 position). Indicates the broker
-    # didn't transmit a full cost figure — common for ACATS-in positions or
-    # buys older than Plaid's 24-month retention. Never set when an override
-    # is in place (the override IS the truth in that case).
+    # True when the basis can't be trusted: the broker sent none, a
+    # non-positive one, or an implausibly low one (e.g. $15 reported for a
+    # $13,000 position — common for ACATS-in positions or buys older than
+    # Plaid's 24-month retention), or an override / the imported lots cover a
+    # different quantity than is held now. The reason codes are the constants
+    # in `services/cost_basis.py`.
     cost_basis_unreliable: bool = False
+    cost_basis_unreliable_reason: str | None = None
 
 
 class ConsolidatedHoldingOut(BaseModel):
     """A position rolled up across all accounts that hold the same security.
 
     `weighted_avg_cost_per_share` is `total_cost_basis / total_quantity` —
-    the actual blended per-share cost across the user's accounts. None when
-    we don't have cost basis from any account or when total_quantity is 0.
+    the actual blended per-share cost across the user's accounts. It and
+    `unrealized_pnl` are None when any contributing account has no cost basis
+    (`total_cost_basis` is then a partial sum) or when total_quantity is 0.
 
     Returns continue to be computed at the per-account level inside
     the `services/performance.py` pipeline; this consolidation is a
@@ -128,10 +132,13 @@ class ConsolidatedHoldingOut(BaseModel):
     weighted_avg_cost_per_share: Decimal | None
     unrealized_pnl: Decimal | None
     accounts: list[HoldingByAccountOut]
-    # True iff any contributing account has cost_basis_unreliable=True. Lets
-    # the UI dim the consolidated P&L cell with a single boolean rather than
-    # walking the accounts list.
+    # True when any contributing account has cost_basis_unreliable=True, or
+    # when only some accounts have a cost basis. Lets the UI dim the
+    # consolidated P&L cell with a single boolean rather than walking the
+    # accounts list. The reason is 'partial_missing_cost_basis' for the latter,
+    # else the first unreliable account's.
     has_unreliable_cost_basis: bool = False
+    cost_basis_unreliable_reason: str | None = None
     currency: str
 
 
@@ -542,6 +549,10 @@ class CostBasisOverrideIn(BaseModel):
     # fallback (synthetic SPY buy anchored at earliest snapshot date).
     # Most useful for ACATS-in shares acquired years before tracking began.
     acquired_at: date | None = None
+    # Shares the total covers, and the snapshot date they were read from.
+    # Omitted → filled from the latest holdings snapshot of this position.
+    basis_quantity: Decimal | None = None
+    as_of_date: date | None = None
 
 
 class CostBasisOverrideOut(BaseModel):
@@ -557,6 +568,8 @@ class CostBasisOverrideOut(BaseModel):
     # 'manual' | 'inferred_acats' | 'inferred_1099'
     source: str = "manual"
     acquired_at: date | None = None
+    basis_quantity: Decimal | None = None
+    as_of_date: date | None = None
     updated_at: datetime
 
 

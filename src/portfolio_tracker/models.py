@@ -518,6 +518,12 @@ class CostBasisOverride(Base):
     Alpha for shares acquired before the system started tracking them.
     NULL means "unknown — fall back to earliest snapshot date as proxy",
     which preserves the prior behavior.
+
+    `basis_quantity` is the share count the total was entered for, and
+    `as_of_date` the snapshot it was read from. A total stops being right once
+    shares are bought or sold, so consumers compare `basis_quantity` with the
+    held quantity (`services/cost_basis.py`). NULL on rows written before
+    migration 0036: those cannot be checked.
     """
 
     __tablename__ = "cost_basis_overrides"
@@ -537,6 +543,56 @@ class CostBasisOverride(Base):
         server_default="manual",
     )
     acquired_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    basis_quantity: Mapped[Decimal | None] = mapped_column(Numeric(18, 10), nullable=True)
+    as_of_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class OpenTaxLot(Base):
+    """One open tax lot imported from a broker's unrealized gain/loss export.
+
+    Lots for an (account, security) pair win over `cost_basis_overrides` and the
+    broker snapshot (`services/cost_basis.py`). An import replaces the pair's
+    rows as a set, so every row of a pair shares one `import_batch_id`.
+
+    `adjusted_cost_basis` is the total used for P&L (after wash-sale and other
+    broker adjustments); `cost_basis` is the original total when the file states
+    both. `quantity` and both totals are negative for a short lot.
+    """
+
+    __tablename__ = "open_tax_lots"
+    __table_args__ = (Index("ix_open_tax_lots_account_security", "account_id", "security_id"),)
+
+    lot_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.account_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    security_id: Mapped[int] = mapped_column(
+        ForeignKey("securities.security_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 10), nullable=False)
+    acquisition_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    adjusted_cost_basis: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    covered: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    wash_sale_disallowed: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    # "short" | "long" | "unknown"
+    term: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="broker_csv", server_default="broker_csv"
+    )
+    broker_format: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
+    import_batch_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

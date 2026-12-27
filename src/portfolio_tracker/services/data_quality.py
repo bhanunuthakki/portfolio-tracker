@@ -37,12 +37,22 @@ from portfolio_tracker.models import (
     TickerOverride,
 )
 from portfolio_tracker.schemas import DataQualityFindingOut, DataQualityReportOut
+from portfolio_tracker.services import cost_basis
 from portfolio_tracker.services.account_ledger import (
     assess_portfolio_window,
+    is_cash_equivalent_security,
+    is_option_security,
     transaction_quantity_delta,
 )
-from portfolio_tracker.services.account_tax import contradicted_tax_choices
-from portfolio_tracker.services.active_items import active_account_ids
+from portfolio_tracker.services.account_tax import (
+    account_tax_treatments,
+    contradicted_tax_choices,
+)
+from portfolio_tracker.services.active_items import (
+    active_account_ids,
+    unrefreshed_account_ids,
+    valued_account_ids,
+)
 from portfolio_tracker.services.external_flow_ledger import superseded_share_transfer_ids
 from portfolio_tracker.services.market_day import snapshot_market_days
 from portfolio_tracker.services.option_contracts import option_from_occ
@@ -57,6 +67,7 @@ from portfolio_tracker.services.performance import (
 )
 from portfolio_tracker.services.provider_withdrawals import latest_withdrawn_record_ids
 from portfolio_tracker.services.splits import load_split_factors
+from portfolio_tracker.services.tax_treatment import TaxTreatmentDetail, is_sheltered
 
 # --- severity values --------------------------------------------------------
 
@@ -67,6 +78,12 @@ ERROR = "error"
 # --- finding categories -----------------------------------------------------
 
 MISSING_COST_BASIS = "missing_cost_basis"
+IMPLAUSIBLE_COST_BASIS = "implausible_cost_basis"
+SHORT_OPTION_MISSING_COST_BASIS = "short_option_missing_cost_basis"
+STALE_COST_BASIS_OVERRIDE = "stale_cost_basis_override"
+STALE_OPEN_TAX_LOTS = "stale_open_tax_lots"
+ACCOUNT_TAX_UNKNOWN = "account_tax_unknown"
+ACCOUNT_TAX_LOW_CONFIDENCE = "account_tax_low_confidence"
 UNTICKERED_SECURITY = "untickered_security"
 NO_HISTORICAL_PRICES = "no_historical_prices"
 ANOMALOUS_BACKFILL_DAY = "anomalous_backfill_day"
@@ -80,6 +97,15 @@ OWNER_RULING_CONTRADICTED = "owner_ruling_contradicted"
 TAX_CHOICE_CONTRADICTED = "tax_choice_contradicted"
 PROVIDER_WITHDRAWN_TRANSACTIONS = "provider_withdrawn_transactions"
 UNEXPLAINED_SHARE_CHANGE = "unexplained_share_change"
+
+# Why a stored basis is stale (`reason` in the finding context).
+_QUANTITY_CHANGED = "quantity_changed"
+_POSITION_CLOSED = "position_closed"
+
+_IMPORT_LOTS_HINT = (
+    "import the broker's open-lot file with `python -m "
+    "portfolio_tracker.jobs.import_open_tax_lots preview`"
+)
 
 # A share change worth less than this is rounding or a small reinvestment.
 UNEXPLAINED_SHARE_CHANGE_MIN_VALUE: Decimal = Decimal(100)
@@ -119,7 +145,7 @@ def build_report(session: Session, today: date | None = None) -> DataQualityRepo
     ) - timedelta(days=7)
 
     findings: list[DataQualityFindingOut] = []
-    findings.extend(_find_missing_cost_basis(session))
+    findings.extend(_find_cost_basis_issues(session))
     findings.extend(_find_untickered_securities(session))
     findings.extend(_find_securities_without_prices(session))
     findings.extend(_find_anomalous_backfill_days(session, backfill_end))
@@ -131,6 +157,7 @@ def build_report(session: Session, today: date | None = None) -> DataQualityRepo
     findings.extend(_find_unconfirmed_option_direction(session))
     findings.extend(_find_contradicted_owner_rulings(session, today or date.today()))
     findings.extend(_find_contradicted_tax_choices(session))
+    findings.extend(_find_unconfirmed_account_tax(session))
     findings.extend(_find_withdrawn_provider_rows(session))
     findings.extend(_find_unexplained_share_changes(session, backfill_end))
 
@@ -148,37 +175,89 @@ def build_report(session: Session, today: date | None = None) -> DataQualityRepo
 # --- finders ---------------------------------------------------------------
 
 
-def _find_missing_cost_basis(session: Session) -> list[DataQualityFindingOut]:
-    """Per-account holdings where the broker didn't provide cost basis AND
-    the user hasn't set a manual override.
-    """
+@dataclass(frozen=True)
+class _CostBasisBook:
+    """What the cost-basis finders compare: the latest holdings and stored bases."""
+
+    snapshot_date: date
+    holdings: dict[cost_basis.PositionKey, tuple[HoldingSnapshot, Account, Security]]
+    overrides: dict[cost_basis.PositionKey, cost_basis.OverrideBasis]
+    lots: dict[cost_basis.PositionKey, cost_basis.LotsBasis]
+    tax: dict[int, TaxTreatmentDetail]
+    unrefreshed: frozenset[int]
+
+    def severity(self, account_id: int, market_value: Decimal | None) -> str:
+        """A wrong basis changes a tax bill only where gains are taxed. An
+        unknown treatment counts as taxable until the owner says otherwise."""
+        taxed = self.tax[account_id].treatment in ("taxable", "unknown")
+        material = abs(market_value or Decimal(0)) >= cost_basis.MATERIAL_VALUE
+        return WARNING if taxed and material else INFO
+
+
+def _load_cost_basis_book(session: Session) -> _CostBasisBook | None:
     accts = active_account_ids(session)
     if not accts:
-        return []
+        return None
     latest_date = session.execute(
         select(func.max(HoldingSnapshot.snapshot_date)).where(HoldingSnapshot.account_id.in_(accts))
     ).scalar_one_or_none()
     if latest_date is None:
-        return []
-
-    overridden_keys = {
-        (ov.account_id, ov.security_id)
-        for ov in session.execute(select(CostBasisOverride)).scalars().all()
-    }
-
+        return None
     rows = session.execute(
         select(HoldingSnapshot, Account, Security)
         .join(Account, Account.account_id == HoldingSnapshot.account_id)
         .join(Security, Security.security_id == HoldingSnapshot.security_id)
         .where(HoldingSnapshot.snapshot_date == latest_date)
         .where(HoldingSnapshot.account_id.in_(accts))
-        .where(HoldingSnapshot.cost_basis.is_(None))
-        .where(HoldingSnapshot.quantity > 0)
+        .order_by(Account.account_id, Security.security_id)
     ).all()
+    return _CostBasisBook(
+        snapshot_date=latest_date,
+        holdings={(h.account_id, h.security_id): (h, a, s) for h, a, s in rows},
+        overrides={
+            k: v for k, v in cost_basis.load_override_bases(session).items() if k[0] in accts
+        },
+        lots={k: v for k, v in cost_basis.load_lots_bases(session).items() if k[0] in accts},
+        tax=account_tax_treatments(session),
+        unrefreshed=unrefreshed_account_ids(session, latest_date),
+    )
 
+
+def _find_cost_basis_issues(session: Session) -> list[DataQualityFindingOut]:
+    book = _load_cost_basis_book(session)
+    if book is None:
+        return []
+    return [
+        *_find_missing_cost_basis(book),
+        *_find_wrong_broker_cost_basis(book),
+        *_find_stale_cost_basis_overrides(session, book),
+        *_find_stale_open_tax_lots(session, book),
+    ]
+
+
+def _position_context(h: HoldingSnapshot, a: Account, s: Security) -> dict[str, str]:
+    return {
+        "ticker": s.ticker or "unknown",
+        "account_id": str(a.account_id),
+        "account_name": a.name,
+        "security_id": str(s.security_id),
+        "security_name": s.name or "",
+        "quantity": str(h.quantity),
+        "institution_value": str(h.institution_value or ""),
+        "institution_price": str(h.institution_price or ""),
+        "override_endpoint": "/api/overrides/cost-basis",
+    }
+
+
+def _find_missing_cost_basis(book: _CostBasisBook) -> list[DataQualityFindingOut]:
+    """Per-account holdings where the broker didn't provide cost basis AND
+    neither an override nor imported lots supply it.
+    """
     findings: list[DataQualityFindingOut] = []
-    for h, a, s in rows:
-        if (a.account_id, s.security_id) in overridden_keys:
+    for key, (h, a, s) in book.holdings.items():
+        if h.cost_basis is not None or h.quantity <= 0:
+            continue
+        if key in book.overrides or key in book.lots:
             continue
         ticker = s.ticker or "unknown"
         current_price = float(h.institution_price) if h.institution_price is not None else None
@@ -188,7 +267,10 @@ def _find_missing_cost_basis(session: Session) -> list[DataQualityFindingOut]:
         findings.append(
             DataQualityFindingOut(
                 category=MISSING_COST_BASIS,
-                severity=INFO,
+                # Cash has no gain to tax.
+                severity=INFO
+                if is_cash_equivalent_security(s)
+                else book.severity(a.account_id, h.institution_value),
                 title=f"{ticker} in {a.name}: no cost basis from broker",
                 detail=(
                     f"{float(h.quantity):,.2f} shares of {ticker} ({s.name or 'unnamed'}) "
@@ -203,20 +285,193 @@ def _find_missing_cost_basis(session: Session) -> list[DataQualityFindingOut]:
                     "Enter it as TOTAL DOLLARS PAID. Once set, weighted-avg "
                     "cost and unrealized P&L will populate."
                 ),
+                context=_position_context(h, a, s),
+            )
+        )
+    return findings
+
+
+def _find_wrong_broker_cost_basis(book: _CostBasisBook) -> list[DataQualityFindingOut]:
+    """Broker figures that are present but can't be right, and short options
+    without their opening proceeds.
+    """
+    findings: list[DataQualityFindingOut] = []
+    for key, (h, a, s) in book.holdings.items():
+        if key in book.overrides or key in book.lots or is_cash_equivalent_security(s):
+            continue
+        reason = cost_basis.broker_basis_issue(
+            h.cost_basis, h.institution_value, h.quantity, is_option=is_option_security(s)
+        )
+        if reason is None or (reason == cost_basis.MISSING and h.quantity > 0):
+            continue  # a long without any basis is `_find_missing_cost_basis`
+        ticker = s.ticker or "unknown"
+        value = float(h.institution_value or 0)
+        if reason == cost_basis.MISSING:
+            category = SHORT_OPTION_MISSING_COST_BASIS
+            title = f"{ticker} in {a.name}: short option without cost basis"
+            detail = (
+                f"You are short this option (current value ${value:,.0f}), but the broker "
+                f"didn't report the premium you received, so its unrealized P&L can't be "
+                f"computed."
+            )
+            action = f"To supply the premium, {_IMPORT_LOTS_HINT}."
+        else:
+            category = IMPLAUSIBLE_COST_BASIS
+            title = f"{ticker} in {a.name}: broker cost basis looks wrong"
+            detail = (
+                f"The broker reports a total cost basis of ${float(h.cost_basis or 0):,.2f} for a "
+                f"position worth ${value:,.0f}. Brokers send zero or a tiny figure when they "
+                f"don't know the cost, usually after an account transfer. Unrealized P&L is "
+                f"overstated until this is corrected."
+            )
+            action = f"Enter the total dollars paid as an override, or {_IMPORT_LOTS_HINT}."
+        findings.append(
+            DataQualityFindingOut(
+                category=category,
+                severity=book.severity(a.account_id, h.institution_value),
+                title=title,
+                detail=detail,
+                recommended_action=action,
+                context={**_position_context(h, a, s), "reason": reason},
+            )
+        )
+    return findings
+
+
+def _find_stale_cost_basis_overrides(
+    session: Session, book: _CostBasisBook
+) -> list[DataQualityFindingOut]:
+    """Overrides whose shares were since bought, sold, or closed out.
+
+    Compares quantities, so it works when the broker sends no cost basis at all.
+    """
+    findings: list[DataQualityFindingOut] = []
+    for key, override in sorted(book.overrides.items()):
+        row = book.holdings.get(key)
+        if row is None or row[0].quantity == 0:
+            finding = _closed_position_finding(
+                session, book, key, STALE_COST_BASIS_OVERRIDE, "cost-basis override"
+            )
+            if finding is not None:
+                findings.append(finding)
+            continue
+        covered = override.basis_quantity
+        if key in book.lots or covered is None:
+            continue  # lots win over the override, or there is nothing to compare
+        h, a, s = row
+        if not cost_basis.quantity_diverged(h.quantity, covered):
+            continue
+        ticker = s.ticker or "unknown"
+        findings.append(
+            DataQualityFindingOut(
+                category=STALE_COST_BASIS_OVERRIDE,
+                severity=book.severity(a.account_id, h.institution_value),
+                title=f"{ticker} in {a.name}: cost-basis override is out of date",
+                detail=(
+                    f"The override was set for {float(covered):,.4f} shares"
+                    f"{f' on {override.as_of_date}' if override.as_of_date else ''}, but the "
+                    f"account now holds {float(h.quantity):,.4f}. Its total no longer matches "
+                    f"the position, so cost basis and unrealized P&L are wrong."
+                ),
+                recommended_action=(
+                    "On the Holdings page, update the total for the current shares (after a "
+                    "split, only the share count changes). Or " + _IMPORT_LOTS_HINT + "."
+                ),
                 context={
-                    "ticker": ticker,
-                    "account_id": str(a.account_id),
-                    "account_name": a.name,
-                    "security_id": str(s.security_id),
-                    "security_name": s.name or "",
-                    "quantity": str(h.quantity),
-                    "institution_value": str(h.institution_value or ""),
-                    "institution_price": str(h.institution_price or ""),
-                    "override_endpoint": "/api/overrides/cost-basis",
+                    **_position_context(h, a, s),
+                    "basis_quantity": str(covered),
+                    "override_source": override.source,
+                    "reason": _QUANTITY_CHANGED,
                 },
             )
         )
     return findings
+
+
+def _find_stale_open_tax_lots(
+    session: Session, book: _CostBasisBook
+) -> list[DataQualityFindingOut]:
+    """Imported lots that no longer add up to the held quantity."""
+    findings: list[DataQualityFindingOut] = []
+    for key, lots in sorted(book.lots.items()):
+        row = book.holdings.get(key)
+        if row is None or row[0].quantity == 0:
+            finding = _closed_position_finding(
+                session, book, key, STALE_OPEN_TAX_LOTS, "imported open tax lots"
+            )
+            if finding is not None:
+                findings.append(finding)
+            continue
+        h, a, s = row
+        if not cost_basis.quantity_diverged(h.quantity, lots.quantity):
+            continue
+        ticker = s.ticker or "unknown"
+        findings.append(
+            DataQualityFindingOut(
+                category=STALE_OPEN_TAX_LOTS,
+                severity=book.severity(a.account_id, h.institution_value),
+                title=f"{ticker} in {a.name}: open tax lots don't match the position",
+                detail=(
+                    f"The {lots.lot_count} lot(s) imported as of {lots.as_of_date} add up to "
+                    f"{float(lots.quantity):,.4f}, but the account now holds "
+                    f"{float(h.quantity):,.4f}. Cost basis and unrealized P&L are wrong until "
+                    f"the lots are imported again."
+                ),
+                recommended_action=(
+                    "Download a new unrealized gain/loss file from the broker and "
+                    + _IMPORT_LOTS_HINT
+                    + "."
+                ),
+                context={
+                    **_position_context(h, a, s),
+                    "lots_quantity": str(lots.quantity),
+                    "reason": _QUANTITY_CHANGED,
+                },
+            )
+        )
+    return findings
+
+
+def _closed_position_finding(
+    session: Session,
+    book: _CostBasisBook,
+    key: cost_basis.PositionKey,
+    category: str,
+    what: str,
+) -> DataQualityFindingOut | None:
+    """A stored basis for a position no longer held. Harmless today, but it
+    would silently apply to the same security if it were bought again."""
+    account_id, security_id = key
+    if account_id in book.unrefreshed:
+        return None  # absent because the connection didn't refresh, not because it closed
+    account = session.get(Account, account_id)
+    security = session.get(Security, security_id)
+    if account is None or security is None:
+        return None
+    ticker = security.ticker or "unknown"
+    action = (
+        "Delete the override."
+        if category == STALE_COST_BASIS_OVERRIDE
+        else "Import the account's current lots with --replace-account to clear closed positions."
+    )
+    return DataQualityFindingOut(
+        category=category,
+        severity=INFO,
+        title=f"{ticker} in {account.name}: {what} left on a closed position",
+        detail=(
+            f"{account.name} held no {ticker} on {book.snapshot_date}, but the app "
+            f"still stores its {what}. If you buy {ticker} there again, the old cost would be used."
+        ),
+        recommended_action=action,
+        context={
+            "ticker": ticker,
+            "account_id": str(account_id),
+            "account_name": account.name,
+            "security_id": str(security_id),
+            "security_name": security.name or "",
+            "reason": _POSITION_CLOSED,
+        },
+    )
 
 
 def _find_untickered_securities(session: Session) -> list[DataQualityFindingOut]:
@@ -701,6 +956,53 @@ def _find_contradicted_tax_choices(session: Session) -> list[DataQualityFindingO
     return findings
 
 
+def _find_unconfirmed_account_tax(session: Session) -> list[DataQualityFindingOut]:
+    """Accounts whose tax type is unknown, or guessed from an ownership label."""
+    details = account_tax_treatments(session)
+    names = {
+        account_id: name
+        for account_id, name in session.execute(select(Account.account_id, Account.name)).all()
+    }
+    findings: list[DataQualityFindingOut] = []
+    for account_id in sorted(valued_account_ids(session)):
+        detail = details[account_id]
+        if detail.confidence != "low" and detail.treatment != "unknown":
+            continue
+        name = names[account_id]
+        unknown = detail.treatment == "unknown"
+        # A 529 or an ISA is identified, but none of the choices describes it.
+        named_plan = unknown and is_sheltered(detail) is True
+        findings.append(
+            DataQualityFindingOut(
+                category=ACCOUNT_TAX_UNKNOWN if unknown else ACCOUNT_TAX_LOW_CONFIDENCE,
+                severity=WARNING if unknown and not named_plan else INFO,
+                title=f"{name}: tax type {'unknown' if unknown else 'not confirmed'}",
+                detail=(
+                    "The provider names a tax-advantaged plan that taxable, pre-tax, Roth and "
+                    "HSA don't describe, so its value is reported as unknown."
+                    if named_plan
+                    else "The provider doesn't say how this account is taxed, so its value is "
+                    "left out of every tax bucket and reported as unknown."
+                    if unknown
+                    else f"The account is treated as {detail.treatment} only because its name "
+                    f"shows an owner and no tax shelter."
+                ),
+                recommended_action=(
+                    "No action is needed unless one of the tax types on the Accounts page fits."
+                    if named_plan
+                    else "Confirm the tax type on the Accounts page."
+                ),
+                context={
+                    "account_id": str(account_id),
+                    "account_name": name,
+                    "tax_treatment": detail.treatment,
+                    "confidence": detail.confidence,
+                },
+            )
+        )
+    return findings
+
+
 def _excluded_transaction_ids(session: Session) -> set[str]:
     """Rows the owner removed on purpose, where that table exists."""
     if not inspect(session.connection()).has_table("transaction_exclusions"):
@@ -1065,14 +1367,15 @@ def _find_overrides_disagreeing_with_broker(
         .where(HoldingSnapshot.account_id.in_(accts))
     ).all()
     by_key = {(row[0], row[1]): row[2:] for row in snap_rows}
+    lots = cost_basis.load_lots_bases(session)
 
     findings: list[DataQualityFindingOut] = []
     for ov in overrides:
         row = by_key.get((ov.account_id, ov.security_id))
         if row is None:
-            # Override exists but position no longer held — not a quality
-            # issue, just a stale override. Skip silently.
-            continue
+            continue  # no longer held: `_find_stale_cost_basis_overrides` reports it
+        if (ov.account_id, ov.security_id) in lots:
+            continue  # imported lots win over both sides
         broker_cb, qty, value, ticker, security_name, account_name = row
         if broker_cb is None:
             continue  # broker still doesn't have it; override is the only source

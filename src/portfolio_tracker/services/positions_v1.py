@@ -43,6 +43,8 @@ class PositionLotV1(BaseModel):
     market_value: Decimal | None
     cost_basis: Decimal | None
     cost_basis_source: str | None
+    cost_basis_unreliable: bool = False
+    cost_basis_unreliable_reason: str | None = None
     tax_treatment: str
 
 
@@ -56,7 +58,11 @@ class PositionV1(BaseModel):
     quantity_unit: QuantityUnit = "shares"
     contract_quantity: Decimal | None = None
     market_value: Decimal | None
+    # A partial sum when the reason is "partial_missing_cost_basis"; then
+    # unrealized_pnl is None.
     cost_basis: Decimal | None
+    cost_basis_unreliable: bool = False
+    cost_basis_unreliable_reason: str | None = None
     unrealized_pnl: Decimal | None
     option_contract: OptionContract | None = None
     # Signed share of the net book in percent; liabilities can be negative
@@ -117,6 +123,8 @@ def build_positions_result(
                     market_value=a.institution_value,
                     cost_basis=a.cost_basis,
                     cost_basis_source=a.cost_basis_source,
+                    cost_basis_unreliable=a.cost_basis_unreliable,
+                    cost_basis_unreliable_reason=a.cost_basis_unreliable_reason,
                     tax_treatment=treatment,
                 )
             )
@@ -144,6 +152,8 @@ def build_positions_result(
                 option_contract=c.option_contract,
                 market_value=c.total_value,
                 cost_basis=c.total_cost_basis,
+                cost_basis_unreliable=c.has_unreliable_cost_basis,
+                cost_basis_unreliable_reason=c.cost_basis_unreliable_reason,
                 unrealized_pnl=c.unrealized_pnl,
                 percent_of_portfolio=percent,
                 accounts=lots,

@@ -67,7 +67,8 @@ portfolio.
   numbers aren't trusted past their data.
 
 **Data quality** (`/api/portfolio/data-quality`)
-- Surfaces missing cost basis, untickered securities, missing prices,
+- Surfaces missing, implausible and out-of-date cost basis, accounts with an
+  unconfirmed tax type, untickered securities, missing prices,
   anomalous backfill days, stale items, sparse forward snapshots,
   overlapping aggregator connections, missing policy-ticker benchmarks,
   stored rows that Plaid withdrew, and share changes that no recorded trade
@@ -286,6 +287,11 @@ Some institutions don't expose `cost_basis` (notably SoFi via Plaid). The
   receiving broker's first-snapshot proxy. Leave blank if unknown; the
   fallback (`min(earliest_snapshot, earliest_activity)`) preserves the
   prior behavior.
+  An override records the share count it was entered for and is flagged when
+  the holding changes.
+- **Open tax lots** — import a broker's unrealized gain/loss CSV with
+  `jobs.import_open_tax_lots`; its lots win over an override. See
+  [operations.md](docs/api/operations.md).
 - **Ticker override** — for un-tickered securities (mutual funds with
   internal codes, foreign listings), enter a yfinance-compatible symbol,
   re-run `jobs.prices`.

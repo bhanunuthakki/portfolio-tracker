@@ -14,6 +14,7 @@ Resources:
   * ``GET /api/v1/position-snapshots``   — historical observed holdings
   * ``GET /api/v1/weekly-values``        — retained historical value levels by basis
   * ``GET /api/v1/securities``           — security master + Classification
+  * ``GET /api/v1/open-tax-lots``        — imported open lots, reconciled to holdings
   * ``GET /api/v1/data-quality``         — machine-readable data-quality findings
   * ``GET /api/v1/valuation-observations/{key}`` — sanitized valuation provenance
   * ``GET /api/v1/analytics/positioning``— Positioning cuts + equity fraction
@@ -105,6 +106,10 @@ from portfolio_tracker.services.v1_history import (
     build_position_snapshots_page,
     build_securities_result,
     build_transactions_page,
+)
+from portfolio_tracker.services.v1_open_tax_lots import (
+    OpenTaxLotsV1Result,
+    build_open_tax_lots_result,
 )
 from portfolio_tracker.services.v1_snapshot import (
     PortfolioSnapshotV1,
@@ -296,6 +301,18 @@ def securities_v1(session: Annotated[Session, Depends(get_session)]) -> Securiti
     """The security master: identifiers, cash-equivalent status, asset type,
     and sector/region Classification with source."""
     return build_securities_result(session)
+
+
+@router.get("/open-tax-lots", response_model=OpenTaxLotsV1Result)
+def open_tax_lots_v1(
+    session: Annotated[Session, Depends(get_session)],
+    account_id: int | None = Query(default=None),
+    ticker: str | None = Query(default=None, min_length=1, max_length=64),
+) -> OpenTaxLotsV1Result:
+    """Open tax lots imported from broker exports, and whether each position's
+    lots still add up to the quantity held. A held position without lots is
+    counted, not listed."""
+    return build_open_tax_lots_result(session, account_id=account_id, ticker=ticker)
 
 
 class DataQualityV1Result(BaseModel):

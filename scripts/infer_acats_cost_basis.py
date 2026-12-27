@@ -298,6 +298,7 @@ def _upsert_override(session: Session, plan: InferredOverride) -> None:
                 total_cost_basis=plan.total_cost_basis,
                 notes=plan.notes,
                 source="inferred_acats",
+                basis_quantity=plan.transferred_qty,
             )
         )
     else:
@@ -308,6 +309,8 @@ def _upsert_override(session: Session, plan: InferredOverride) -> None:
             existing.total_cost_basis = plan.total_cost_basis
             existing.notes = plan.notes
             existing.source = "inferred_acats"
+            existing.basis_quantity = plan.transferred_qty
+            existing.as_of_date = None
 
 
 def _skip(in_leg: AcatsLeg, reason: str) -> InferredOverride:

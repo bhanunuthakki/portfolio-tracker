@@ -73,6 +73,50 @@ def test_rehearsal_is_read_only_and_proves_the_run_log_is_additive(
     assert rehearse(db).plan_digest == plan.plan_digest
 
 
+def test_open_tax_lots_revision_is_additive_and_keeps_existing_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _db_at(tmp_path, monkeypatch, "0035")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO cost_basis_overrides (account_id, security_id, total_cost_basis, source, "
+        "updated_at) VALUES (1, 1, 100, 'manual', '2026-01-01 00:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO items (item_id, source, institution_name, is_data_active) "
+        "VALUES (1, 'plaid', 'Example', 1)"
+    )
+    conn.execute(
+        "INSERT INTO accounts (account_id, item_id, plaid_account_id, name, type, currency) "
+        "VALUES (1, 1, 'a', 'Example', 'investment', 'USD')"
+    )
+    conn.execute(
+        "INSERT INTO securities (security_id, plaid_security_id, ticker, is_cash_equivalent) "
+        "VALUES (1, 's', 'AAAA', 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    plan = rehearse(db)
+
+    assert plan.classification == "additive", (plan.changed, plan.integrity, plan.error)
+    assert plan.revisions[0] == "0036"
+    assert "open_tax_lots" in plan.added_tables
+    assert {
+        "cost_basis_overrides.as_of_date",
+        "cost_basis_overrides.basis_quantity",
+    } <= set(plan.added_columns)
+    assert "ix_open_tax_lots_account_security" in plan.added_indexes
+
+    apply(db, expected_plan_digest=plan.plan_digest)
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT total_cost_basis, basis_quantity, as_of_date FROM cost_basis_overrides"
+    ).fetchone()
+    conn.close()
+    assert row == (100, None, None)
+
+
 def test_apply_needs_the_previewed_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = _db_at(tmp_path, monkeypatch, PREVIOUS)
 
