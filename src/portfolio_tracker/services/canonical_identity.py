@@ -12,6 +12,8 @@ Linking rules (strict, zero silent guesses):
 
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -25,8 +27,10 @@ from portfolio_tracker.models import (
     CanonicalAccount,
     Instrument,
     Item,
+    OperationRun,
     Security,
 )
+from portfolio_tracker.services.evidence import canonical_sha256
 from portfolio_tracker.services.option_contracts import (
     OptionContract,
     option_from_occ,
@@ -161,13 +165,19 @@ def sync_canonical_identities(session: Session) -> CanonicalIdentitySyncResult:
     for ext_key, link in sorted(existing_links.items()):
         is_active = acct_item_active.get(ext_key, False)
         if is_active and link.valid_to is not None and link.closed_reason == "item_inactive":
+            prior_canonical_account_id = int(link.canonical_account_id)
+            prior_valid_from = link.valid_from
+            prior_ended_at = link.valid_to
+            prior_closed_reason = link.closed_reason
+            acct, item = acct_by_ext_key[ext_key]
             if link.canonical_account_id not in active_canonical_ids:
+                reallocated = False
                 link.valid_to = None
                 link.closed_reason = None
                 link.is_primary = True
                 active_canonical_ids.add(link.canonical_account_id)
             else:
-                acct, item = acct_by_ext_key[ext_key]
+                reallocated = True
                 new_ca = CanonicalAccount(
                     display_name=acct.name,
                     institution_name=item.institution_name,
@@ -183,6 +193,39 @@ def sync_canonical_identities(session: Session) -> CanonicalIdentitySyncResult:
                 link.is_primary = True
                 acct.canonical_account_ref_id = new_ca.canonical_account_id
                 active_canonical_ids.add(new_ca.canonical_account_id)
+
+            run_id = uuid.uuid4().hex
+            receipt_payload = {
+                "account_id": int(acct.account_id),
+                "canonical_account_id": int(link.canonical_account_id),
+                "prior_canonical_account_id": prior_canonical_account_id,
+                "prior_closed_reason": prior_closed_reason,
+                "prior_ended_at": prior_ended_at.isoformat(),
+                "prior_valid_from": prior_valid_from.isoformat() if prior_valid_from else None,
+                "provider": str(link.provider),
+                "reactivated_at": now.isoformat(),
+                "reallocated": reallocated,
+            }
+            plan_digest = canonical_sha256(
+                {
+                    "operation": "canonical_link_reactivated",
+                    "run_id": run_id,
+                    **receipt_payload,
+                }
+            )
+            session.add(
+                OperationRun(
+                    run_id=run_id,
+                    operation="canonical_link_reactivated",
+                    idempotency_key=f"canonical_link_reactivated:{run_id}",
+                    plan_digest=plan_digest,
+                    status="succeeded",
+                    requested_at=now,
+                    finished_at=now,
+                    receipt_json=json.dumps(receipt_payload, sort_keys=True, separators=(",", ":")),
+                    error_code=None,
+                )
+            )
 
     canonical_by_inst_mask: dict[tuple[str, str], list[CanonicalAccount]] = {}
     for ca in session.scalars(

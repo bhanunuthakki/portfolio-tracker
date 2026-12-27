@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -96,6 +97,41 @@ def _account_day_digest16(row: LedgerAccountDay) -> str:
             "totals_exact_json": row.totals_exact_json,
         }
     )[:16]
+
+
+def _external_flows_digest_sha256(rows: Iterable[PublishedExternalFlow]) -> str:
+    """Canonical SHA-256 over all semantic columns of ``published_external_flows``."""
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            row.effective_date.isoformat(),
+            str(row.flow_id),
+            -1 if row.account_id is None else int(row.account_id),
+            str(row.classification),
+            _q_micros_str(row.signed_amount_micros),
+            str(row.publication_revision),
+            str(row.entry_json),
+        ),
+    )
+    items = [
+        {
+            "publication_revision": str(row.publication_revision),
+            "effective_date": row.effective_date.isoformat(),
+            "flow_id": str(row.flow_id),
+            "account_id": int(row.account_id) if row.account_id is not None else None,
+            "classification": str(row.classification),
+            "signed_amount_micros": _q_micros_str(row.signed_amount_micros),
+            "entry_json": str(row.entry_json),
+        }
+        for row in ordered
+    ]
+    return canonical_sha256(
+        {
+            "v": "published_external_flows.v1",
+            "count": len(items),
+            "flows": items,
+        }
+    )
 
 
 def _compute_publication_integrity_sha256(
@@ -397,6 +433,8 @@ def publish_ledger(
             "receipt_sha256": prov_check.receipt_sha256,
         },
         "day_row_digests_hex16": day_digests_by_acct,
+        "external_flows_count": len(flow_rows),
+        "external_flows_digest_sha256": _external_flows_digest_sha256(flow_rows),
     }
 
     pub_first_day = resolved_start if accts else None
@@ -517,6 +555,24 @@ def load_published_ledger(
     if not isinstance(day_digests_raw, dict):
         return None
     day_digests_by_acct = cast(dict[str, str], day_digests_raw)
+
+    expected_flows_count = meta.get("external_flows_count")
+    expected_flows_digest = meta.get("external_flows_digest_sha256")
+    if (
+        isinstance(expected_flows_count, bool)
+        or not isinstance(expected_flows_count, int)
+        or expected_flows_count < 0
+        or not isinstance(expected_flows_digest, str)
+        or len(expected_flows_digest) != 64
+    ):
+        return None
+
+    stored_flows = session.scalars(select(PublishedExternalFlow)).all()
+    if (
+        len(stored_flows) != expected_flows_count
+        or _external_flows_digest_sha256(stored_flows) != expected_flows_digest
+    ):
+        return None
 
     published_accts = frozenset(int(a) for a in json.loads(pub.account_ids_json))
     if not account_ids <= published_accts:

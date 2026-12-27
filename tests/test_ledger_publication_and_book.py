@@ -698,6 +698,7 @@ def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materi
         CashFlowSourceEvent,
         LedgerAccountDay,
         LedgerPublication,
+        PublishedExternalFlow,
     )
     from portfolio_tracker.services.ledger_publication import ProvenanceIntegrityError
 
@@ -748,12 +749,52 @@ def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materi
         )
         assert fallback.day(accts["roth"].account_id, _FRESH).value == true_val
 
+        # 2b. Republish clean, then tamper directly with a published_external_flows row
+        #     -> loader detects flow digest mismatch and falls back to live cleanly.
+        publish_ledger(session, start_date=win_start, end_date=_FRESH)
+        session.commit()
+        clear_all_revision_caches()
+        assert session.query(PublishedExternalFlow).count() >= 1
+        assert (
+            load_published_ledger(
+                session,
+                start_date=win_start,
+                end_date=_FRESH,
+                account_ids=acct_ids,
+                expected_input_fingerprint=rev.input_fingerprint_sha256,
+            )
+            is not None
+        )
+        session.execute(
+            text("UPDATE published_external_flows SET signed_amount_micros = 999999999000000")
+        )
+        session.commit()
+        clear_all_revision_caches()
+        assert (
+            load_published_ledger(
+                session,
+                start_date=win_start,
+                end_date=_FRESH,
+                account_ids=acct_ids,
+                expected_input_fingerprint=rev.input_fingerprint_sha256,
+            )
+            is None
+        )
+        flow_fallback = build_account_ledger(
+            session, _FRESH, _FRESH, account_ids=acct_ids, use_published=True
+        )
+        assert flow_fallback.day(accts["roth"].account_id, _FRESH).value == true_val
+
         # 3. Republish clean, then tamper with LedgerPublication.metadata_json -> loader rejects
         publish_ledger(session, start_date=win_start, end_date=_FRESH)
         session.commit()
         pub_row = session.get(LedgerPublication, 1)
         assert pub_row is not None
-        pub_row.metadata_json = pub_row.metadata_json.replace("true", "false", 1) if "true" in pub_row.metadata_json else pub_row.metadata_json + " "
+        pub_row.metadata_json = (
+            pub_row.metadata_json.replace("true", "false", 1)
+            if "true" in pub_row.metadata_json
+            else pub_row.metadata_json + " "
+        )
         session.commit()
         assert (
             load_published_ledger(
@@ -766,7 +807,17 @@ def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materi
             is None
         )
 
+        # Republish clean so we can assert pre/post publication state is preserved on refusal.
+        publish_ledger(session, start_date=win_start, end_date=_FRESH)
+        session.commit()
+        pre_day_count = session.query(LedgerAccountDay).count()
+        assert pre_day_count > 0
+        pre_pub = session.get(LedgerPublication, 1)
+        assert pre_pub is not None
+        pre_pub_rev = pre_pub.publication_revision
+
         # 4. Corrupt attestation digest -> publish_ledger refuses with ProvenanceIntegrityError
+        #    without modifying existing LedgerAccountDay rows or LedgerPublication.
         att = session.query(CashFlowSourceAttestation).first()
         assert att is not None
         orig_sha = att.source_event_set_sha256
@@ -774,10 +825,15 @@ def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materi
         session.commit()
         with pytest.raises(ProvenanceIntegrityError, match="attestations_invalid=1"):
             publish_ledger(session, start_date=win_start, end_date=_FRESH)
+        assert session.query(LedgerAccountDay).count() == pre_day_count
+        pub_after_att = session.get(LedgerPublication, 1)
+        assert pub_after_att is not None
+        assert pub_after_att.publication_revision == pre_pub_rev
         att.source_event_set_sha256 = orig_sha
         session.commit()
 
         # 5. Corrupt decision payload digest -> publish_ledger refuses with ProvenanceIntegrityError
+        #    without modifying existing LedgerAccountDay rows or LedgerPublication.
         ev = CashFlowSourceEvent(
             source_event_id="e" * 64,
             attestation_id=att.attestation_id,
@@ -814,6 +870,158 @@ def test_published_ledger_refuses_corrupt_provenance_and_rejects_tampered_materi
         session.commit()
         with pytest.raises(ProvenanceIntegrityError, match="decisions_invalid=1"):
             publish_ledger(session, start_date=win_start, end_date=_FRESH)
-        assert session.query(LedgerAccountDay).count() >= 0
+        assert session.query(LedgerAccountDay).count() == pre_day_count
+        pub_after_dec = session.get(LedgerPublication, 1)
+        assert pub_after_dec is not None
+        assert pub_after_dec.publication_revision == pre_pub_rev
+    finally:
+        session.close()
+
+
+def test_canonical_link_reactivation_records_value_free_operation_run_audit() -> None:
+    """Reactivating a closed AccountProviderLink writes a value-free OperationRun receipt
+    both when reusing the original CanonicalAccount and when reallocating on collision."""
+    import json
+
+    from portfolio_tracker.models import AccountProviderLink, OperationRun
+
+    clear_all_revision_caches()
+    session = _make_session()
+    try:
+        item1 = Item(
+            source="plaid",
+            plaid_item_id="react-item-1",
+            institution_name="Broker R",
+            is_data_active=True,
+            last_refreshed_at=_SYNC_AT,
+        )
+        session.add(item1)
+        session.flush()
+        acct1 = Account(
+            item_id=item1.item_id,
+            plaid_account_id="react-acct-1",
+            name="Broker R Brokerage",
+            mask="4242",
+            type="investment",
+            subtype="brokerage",
+        )
+        session.add(acct1)
+        session.commit()
+
+        # Initial link creation produces zero reactivation audit rows.
+        sync_canonical_identities(session)
+        session.commit()
+        orig_ca_id = acct1.canonical_account_ref_id
+        assert orig_ca_id is not None
+        assert (
+            session.query(OperationRun).filter_by(operation="canonical_link_reactivated").count()
+            == 0
+        )
+
+        # Deactivate item -> closes link, still zero reactivation audit rows.
+        item1.is_data_active = False
+        session.commit()
+        sync_canonical_identities(session)
+        session.commit()
+        link1 = session.query(AccountProviderLink).filter_by(account_id=acct1.account_id).one()
+        assert link1.valid_to is not None
+        assert link1.closed_reason == "item_inactive"
+        assert (
+            session.query(OperationRun).filter_by(operation="canonical_link_reactivated").count()
+            == 0
+        )
+
+        # Case 1: Reactivate item1 cleanly -> reuses orig_ca_id and logs OperationRun receipt.
+        item1.is_data_active = True
+        session.commit()
+        sync_canonical_identities(session)
+        session.commit()
+        session.refresh(link1)
+        assert link1.valid_to is None
+        assert link1.canonical_account_id == orig_ca_id
+
+        runs_after_reuse = (
+            session.query(OperationRun)
+            .filter_by(operation="canonical_link_reactivated")
+            .order_by(OperationRun.requested_at)
+            .all()
+        )
+        assert len(runs_after_reuse) == 1
+        assert runs_after_reuse[0].status == "succeeded"
+        assert runs_after_reuse[0].receipt_json is not None
+        rec1 = json.loads(runs_after_reuse[0].receipt_json)
+        assert rec1["account_id"] == acct1.account_id
+        assert rec1["canonical_account_id"] == orig_ca_id
+        assert rec1["prior_canonical_account_id"] == orig_ca_id
+        assert rec1["prior_closed_reason"] == "item_inactive"
+        assert rec1["provider"] == "plaid"
+        assert rec1["reallocated"] is False
+        assert rec1["prior_ended_at"]
+        assert rec1["reactivated_at"]
+        assert "react-acct-1" not in runs_after_reuse[0].receipt_json
+
+        # Case 2: Deactivate item1, relink another active account claiming orig_ca_id,
+        # then reactivate item1 -> allocates a new CanonicalAccount and logs reallocated=True.
+        item1.is_data_active = False
+        session.commit()
+        sync_canonical_identities(session)
+        session.commit()
+
+        item2 = Item(
+            source="plaid",
+            plaid_item_id="react-item-2",
+            institution_name="Broker R",
+            is_data_active=True,
+            last_refreshed_at=_SYNC_AT,
+        )
+        session.add(item2)
+        session.flush()
+        acct2 = Account(
+            item_id=item2.item_id,
+            plaid_account_id="react-acct-2",
+            name="Broker R Brokerage Relinked",
+            mask="4242",
+            type="investment",
+            subtype="brokerage",
+        )
+        session.add(acct2)
+        session.commit()
+        sync_canonical_identities(session)
+        session.commit()
+        assert acct2.canonical_account_ref_id == orig_ca_id
+
+        item1.is_data_active = True
+        session.commit()
+        sync_canonical_identities(session)
+        session.commit()
+        session.refresh(link1)
+        assert link1.valid_to is None
+        assert link1.canonical_account_id != orig_ca_id
+
+        runs_after_realloc = (
+            session.query(OperationRun)
+            .filter_by(operation="canonical_link_reactivated")
+            .order_by(OperationRun.requested_at)
+            .all()
+        )
+        assert len(runs_after_realloc) == 2
+        realloc_receipts = [
+            json.loads(r.receipt_json) for r in runs_after_realloc if r.receipt_json is not None
+        ]
+        reallocated_rows = [r for r in realloc_receipts if r["reallocated"] is True]
+        assert len(reallocated_rows) == 1
+        assert reallocated_rows[0]["prior_canonical_account_id"] == orig_ca_id
+        assert reallocated_rows[0]["canonical_account_id"] == link1.canonical_account_id
+
+        # Verify /api/v1/sync-runs surfaces the audit operation cleanly.
+        app = create_app()
+        app.dependency_overrides[get_session] = lambda: (yield session)
+        client = TestClient(app)
+        sr_resp = client.get("/api/v1/sync-runs")
+        assert sr_resp.status_code == 200
+        assert any(
+            r["kind"] == "operation" and r["name"] == "canonical_link_reactivated"
+            for r in sr_resp.json()["runs"]
+        )
     finally:
         session.close()
