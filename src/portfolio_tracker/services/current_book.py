@@ -23,7 +23,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from portfolio_tracker.models import Account, HoldingSnapshot, Item, Security
+from portfolio_tracker.models import (
+    Account,
+    HoldingSnapshot,
+    Item,
+    Security,
+    is_non_investment_subtype,
+)
 from portfolio_tracker.services.account_ledger import (
     FAULT_TOLERANCE_SHARE,
     LEDGER_ERROR_BUDGET_EXCEEDED,
@@ -163,7 +169,21 @@ def build_current_book(
     latest_rows: Sequence[tuple[HoldingSnapshot, Account, Security]] | None = None,
 ) -> CurrentBookV1:
     """Build the canonical ``CurrentBookV1`` over the latest ledger market day."""
-    active_ids = active_account_ids(session)
+    raw_active_ids = active_account_ids(session)
+    non_inv_ids: set[int] = (
+        {
+            int(aid)
+            for aid, sub in session.execute(
+                select(Account.account_id, Account.subtype).where(
+                    Account.account_id.in_(raw_active_ids)
+                )
+            ).all()
+            if is_non_investment_subtype(sub)
+        }
+        if raw_active_ids
+        else set()
+    )
+    active_ids = raw_active_ids - non_inv_ids
     empty_buckets = {bucket: _ZERO for bucket in TAX_TREATMENTS}
     if not active_ids:
         return CurrentBookV1(

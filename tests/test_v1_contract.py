@@ -255,3 +255,103 @@ def test_health_empty_db(client):
     assert data["database_ok"] is True
     assert data["active_account_count"] == 0
     assert data["latest_snapshot_date"] is None
+
+
+def test_non_investment_checking_excluded_and_verified_empty_investment_reports_zero(
+    client, session
+):
+    """Non-investment checking accounts under a brokerage login are excluded from totals,
+    while active investment accounts with a verified complete $0 observation report value=0
+    (and do not falsely fail decision-ready checks or CurrentBookV1)."""
+    from portfolio_tracker.models import AccountValuationSourceKind
+    from portfolio_tracker.services.account_valuations import (
+        NewAccountValuationObservation,
+        record_account_valuation_observation,
+    )
+    from portfolio_tracker.services.current_book import build_current_book
+
+    item = _mk_item(session, source="snaptrade", name="Robinhood")
+    funded = _mk_account(
+        session, item, pid="a1", name="Individual", type_="investment", subtype="INDIVIDUAL"
+    )
+    empty_401k = _mk_account(
+        session, item, pid="a2", name="Empty 401K", type_="investment", subtype="401K"
+    )
+    stale_empty = _mk_account(
+        session, item, pid="a3", name="Stale Empty", type_="investment", subtype="investmentAccount"
+    )
+    checking = _mk_account(
+        session, item, pid="a4", name="RH Spending", type_="investment", subtype="CHECKING"
+    )
+    aapl = _mk_security(session, pid="s1", ticker="AAPL")
+    _snap(session, funded, aapl, d=_FRESH, qty="10", value="5000")
+
+    # Verified empty observation fetched on _FRESH (as_of_date = _FRESH - 1d, weekend window)
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=empty_401k.account_id,
+            as_of_date=_FRESH - timedelta(days=1),
+            as_of_at=None,
+            total_value=Decimal("0"),
+            cash_value=Decimal("0"),
+            currency="USD",
+            source_kind=AccountValuationSourceKind.PROVIDER_API,
+            source_provider="snaptrade",
+            source_reference="test:empty",
+            source_record_id="a2",
+            source_payload_sha256="0" * 64,
+            fetched_at=datetime(_FRESH.year, _FRESH.month, _FRESH.day, 13, 0, tzinfo=UTC),
+            is_complete=True,
+            is_empty=True,
+        ),
+    )
+    # Stale empty observation fetched 10 days ago must still be flagged lagging
+    old_d = _FRESH - timedelta(days=10)
+    record_account_valuation_observation(
+        session,
+        NewAccountValuationObservation(
+            account_id=stale_empty.account_id,
+            as_of_date=old_d,
+            as_of_at=None,
+            total_value=Decimal("0"),
+            cash_value=Decimal("0"),
+            currency="USD",
+            source_kind=AccountValuationSourceKind.PROVIDER_API,
+            source_provider="snaptrade",
+            source_reference="test:stale_empty",
+            source_record_id="a3",
+            source_payload_sha256="1" * 64,
+            fetched_at=datetime(old_d.year, old_d.month, old_d.day, 13, 0, tzinfo=UTC),
+            is_complete=True,
+            is_empty=True,
+        ),
+    )
+    session.commit()
+
+    data = client.get("/api/v1/portfolio-snapshot").json()
+    by_id = {a["account_id"]: a for a in data["accounts"]}
+
+    # Checking account excluded from totals
+    chk = by_id[checking.account_id]
+    assert chk["included_in_totals"] is False
+    assert chk["exclusion_reason"] == "non_investment_account"
+    assert checking.account_id in data["meta"]["account_coverage"]["excluded_account_ids"]
+    assert checking.account_id not in data["meta"]["account_coverage"]["included_account_ids"]
+
+    # Verified current empty 401K reports 0.0 and is NOT lagging
+    emp = by_id[empty_401k.account_id]
+    assert emp["included_in_totals"] is True
+    assert float(emp["value"]) == 0.0
+    assert emp["holdings_as_of"] == _FRESH.isoformat()
+    assert empty_401k.account_id not in data["meta"]["account_coverage"]["lagging_account_ids"]
+
+    # Stale empty investment account reports 0.0 but IS still flagged lagging
+    stl = by_id[stale_empty.account_id]
+    assert float(stl["value"]) == 0.0
+    assert stl["holdings_as_of"] == old_d.isoformat()
+    assert stale_empty.account_id in data["meta"]["account_coverage"]["lagging_account_ids"]
+
+    # CurrentBookV1 excludes checking account so it never triggers missing-valuation failure
+    book = build_current_book(session)
+    assert all(a.account_id != checking.account_id for a in book.accounts)
