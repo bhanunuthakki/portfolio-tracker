@@ -220,7 +220,7 @@ def build_portfolio_snapshot(
         is_stale=meta.is_stale,
         rows=rows,
     )
-    book = build_current_book(session)
+    book = build_current_book(session, latest_rows=rows)
     return PortfolioSnapshotV1(
         meta=meta,
         accounts=accounts_result.accounts,

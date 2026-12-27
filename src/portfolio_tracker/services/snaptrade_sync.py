@@ -5,8 +5,8 @@ Features:
     `SnapTradeRemoteUserConflictError`) instead of FastAPI HTTP exceptions.
   * Per-account network fetch isolation when multiple accounts exist on a
     profile so one failing account does not abort healthy sibling accounts.
-  * Dual-write of immutable `RawCaptureBatch`, `HoldingCaptureRow`, and
-    `ProviderRecordVersion` diffs alongside the existing normalized tables.
+  * Two-stage per-account savepoints so one account's failed normalized or
+    attestation write never discards its identities or a sibling's rows.
 """
 
 from __future__ import annotations
@@ -41,10 +41,6 @@ from portfolio_tracker.services.account_valuations import (
     NewAccountValuationObservation,
     canonical_account_balance_source_sha256,
     record_account_valuation_observation,
-)
-from portfolio_tracker.services.capture_store import (
-    record_holdings_capture,
-    record_transactions_capture_and_diff,
 )
 from portfolio_tracker.services.evidence import canonical_sha256
 from portfolio_tracker.services.provider_transaction_corrections import (
@@ -206,12 +202,11 @@ def sync_profile(
     transaction_correction_approvals: Mapping[str, ProviderTransactionCorrectionApproval]
     | None = None,
     refresh_daily_values: bool = True,
-    run_id: str | None = None,
     isolate_account_errors: bool = False,
     credentials_loader: Callable[[Session, SnapTradeProfile], SnapTradeUserCredentials | None]
     | None = None,
 ) -> SyncResultOut:
-    """Sync one SnapTrade profile with immutable capture dual-writes."""
+    """Sync one SnapTrade profile into the normalized tables."""
     loader = credentials_loader or load_credentials
     creds = loader(session, profile)
     if creds is None:
@@ -307,20 +302,17 @@ def sync_profile(
         for acct_sync in auth_sync.accounts:
             item_has_investment_accounts = True
             if isolate_account_errors:
-                # Stage A: persist account/security identities + immutable raw captures
-                # and version diffs in their own savepoint so forensic evidence (such as
-                # a restated ProviderRecordVersion) survives even if downstream normalized
-                # or attestation writes fail.
+                # Stage A: persist account/security identities in their own savepoint so
+                # they survive even if downstream normalized or attestation writes fail.
                 try:
                     with session.begin_nested():
-                        staged = _persist_account_captures_stage(
+                        staged = _persist_account_identity_stage(
                             session,
                             auth=auth,
                             item=item,
                             acct_sync=acct_sync,
                             today=today,
                             backfill_start=backfill_start,
-                            run_id=run_id,
                         )
                 except Exception as exc:
                     item_holdings_available = False
@@ -337,7 +329,7 @@ def sync_profile(
 
                 # Stage B: persist normalized holdings, valuation, new transactions, and
                 # attestation (with its own inner savepoint for correctable conflicts so
-                # valid holdings & captures commit while the conflict is still reported).
+                # valid holdings commit while the conflict is still reported).
                 try:
                     with session.begin_nested():
                         (
@@ -384,14 +376,13 @@ def sync_profile(
                 else:
                     accounts_synced += 1
             else:
-                staged = _persist_account_captures_stage(
+                staged = _persist_account_identity_stage(
                     session,
                     auth=auth,
                     item=item,
                     acct_sync=acct_sync,
                     today=today,
                     backfill_start=backfill_start,
-                    run_id=run_id,
                 )
                 (
                     acct_holdings_ok,
@@ -444,14 +435,12 @@ class _StagedAccountPersistence:
     account_id: int
     acct_sync: _PrefetchedAccountSync
     holdings_available: bool
-    total_value: object
-    cash_value: object
     holdings_security_to_id: dict[str, int]
     snaptrade_security_to_id: dict[str, int]
     history_gaps: tuple[ProviderHistoryGap, ...]
 
 
-def _persist_account_captures_stage(
+def _persist_account_identity_stage(
     session: Session,
     *,
     auth: SnapTradeBrokerageAuthorization,
@@ -459,31 +448,13 @@ def _persist_account_captures_stage(
     acct_sync: _PrefetchedAccountSync,
     today: date,
     backfill_start: date,
-    run_id: str | None,
 ) -> _StagedAccountPersistence:
-    snaptrade_account_id = acct_sync.snaptrade_account_id
     plaid_shaped_account = acct_sync.plaid_shaped_account
     holdings_resp = acct_sync.holdings_resp
-    fetched_at = acct_sync.holdings_fetched_at
     activities = acct_sync.activities
-    activities_captured_at = acct_sync.activities_captured_at
 
     account = upsert_account(session, item.item_id, plaid_shaped_account)
     holdings_available = _holdings_are_available(auth, plaid_shaped_account)
-    holdings_account = next(
-        (
-            provider_account
-            for provider_account in holdings_resp.accounts
-            if provider_account.plaid_account_id == snaptrade_account_id
-        ),
-        None,
-    )
-    total_value = plaid_shaped_account.provider_total_value
-    cash_value = (
-        holdings_account.provider_available_cash
-        if holdings_account is not None and holdings_account.provider_available_cash is not None
-        else plaid_shaped_account.provider_available_cash
-    )
 
     holdings_security_to_id: dict[str, int] = {}
     for sec in holdings_resp.securities:
@@ -495,22 +466,6 @@ def _persist_account_captures_stage(
         snaptrade_security_to_id[sec.plaid_security_id] = stored_security.security_id
     session.flush()
 
-    # Append immutable holdings capture (never deletes prior same-day captures).
-    record_holdings_capture(
-        session,
-        provider="snaptrade",
-        account_id=account.account_id,
-        provider_account_id=snaptrade_account_id,
-        captured_at=fetched_at,
-        holdings=holdings_resp.holdings if holdings_available else (),
-        security_ids_by_provider_id=holdings_security_to_id,
-        cash_value=cash_value,
-        cash_semantics="settled",
-        total_value=total_value,
-        is_complete=holdings_available,
-        run_id=run_id,
-    )
-
     history_gaps = _transaction_history_gaps(
         auth,
         plaid_shaped_account,
@@ -518,31 +473,10 @@ def _persist_account_captures_stage(
         coverage_end=today,
     )
 
-    # Append immutable transaction capture + single-pass restatement/withdrawal diff.
-    # Dates inside provider-disclosed history gaps (or disabled/unsynced connections)
-    # are excluded from withdrawal closure so gaps never look like broker withdrawals.
-    record_transactions_capture_and_diff(
-        session,
-        provider="snaptrade",
-        account_id=account.account_id,
-        provider_account_id=snaptrade_account_id,
-        window_start=backfill_start,
-        window_end=today,
-        captured_at=activities_captured_at,
-        transactions=activities.transactions,
-        reported_total=activities.total_transactions,
-        is_complete=bool(activities.delivery and activities.delivery.is_complete),
-        run_id=run_id,
-        excluded_withdrawal_ranges=[(g.start, g.end) for g in history_gaps],
-    )
-    session.flush()
-
     return _StagedAccountPersistence(
         account_id=account.account_id,
         acct_sync=acct_sync,
         holdings_available=holdings_available,
-        total_value=total_value,
-        cash_value=cash_value,
         holdings_security_to_id=holdings_security_to_id,
         snaptrade_security_to_id=snaptrade_security_to_id,
         history_gaps=history_gaps,
@@ -720,8 +654,8 @@ def _persist_account_normalized_stage(
     except ProviderTransactionConflictError as error:
         if error.correction_plan is None:
             raise
-        # Correctable conflict: preserve valid holdings, valuation, new transactions,
-        # and immutable raw captures/restated versions; caller records or raises conflict.
+        # Correctable conflict: preserve valid holdings, valuation, and new
+        # transactions; caller records or raises conflict.
         return holdings_available, holdings_written, transactions_written, 0, error
     descriptions_preserved += attestation_result.preserved_description_count
     session.flush()

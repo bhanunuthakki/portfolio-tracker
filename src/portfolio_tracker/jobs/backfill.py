@@ -61,7 +61,6 @@ from portfolio_tracker.provider_delivery import (
     ProviderPayloadError,
     canonical_normalized_record_set_sha256,
 )
-from portfolio_tracker.services.capture_store import record_transactions_capture_and_diff
 from portfolio_tracker.services.provider_transaction_corrections import (
     ProviderTransactionCorrectionApproval,
 )
@@ -317,18 +316,6 @@ def _backfill_item_with_delivery_receipt(
     settlement_dates_moved = 0
     for provider_account_id, account_id in sorted(plaid_account_to_id.items()):
         account_transactions = txs_by_provider_account[provider_account_id]
-        record_transactions_capture_and_diff(
-            session,
-            provider="plaid",
-            account_id=account_id,
-            provider_account_id=provider_account_id,
-            window_start=start_date,
-            window_end=end_date,
-            captured_at=captured_at,
-            transactions=account_transactions,
-            reported_total=len(account_transactions),
-            is_complete=True,
-        )
         try:
             written = persist_provider_account_attestation_with_correction_approvals(
                 session,

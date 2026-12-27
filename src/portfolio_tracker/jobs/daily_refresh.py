@@ -319,7 +319,6 @@ def _run_locked(*, dq_state_path: Path | None = None) -> int:
                             session,
                             profile,
                             refresh_daily_values=False,
-                            run_id=run_id,
                             isolate_account_errors=True,
                         )
                     else:
