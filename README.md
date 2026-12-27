@@ -238,14 +238,13 @@ The contract is at <http://127.0.0.1:8000/docs>; start with `GET /api/v1/health`
 
 ### Linking accounts
 
-- **Plaid**: `POST /api/plaid/link-token` mints a Link token. Plaid Link runs in a
-  browser, and this repository does not ship a Link client: open the token in your
-  own, then send the public token to `POST /api/plaid/exchange-token`. Pass `item_id`
-  to the first call to repair an existing link.
+- **Plaid**: open <http://127.0.0.1:8000/api/plaid/link> (`/api/plaid/link`) to link a new
+  account or repair a broken login. The API serves the page; there is no frontend build.
 - **SnapTrade**: `POST /api/snaptrade/connection-portal-url` returns a portal URL.
   Open it, connect the brokerage, then call `POST /api/snaptrade/sync`.
 
-Both take `profile=primary` or `profile=spouse` for separate logins.
+Both support separate logins: a button for each on the Plaid page, and
+`profile=primary` or `profile=spouse` on the SnapTrade routes.
 
 ### Pulling data
 
